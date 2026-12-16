@@ -37,7 +37,11 @@ export type ContentFreeBaileysLogger = {
 
 export type RecentInboundMessageStore = {
 	remember(key: Record<string, unknown>, content: unknown): void;
-	getMessage(key: { readonly remoteJid?: string; readonly id?: string }): Promise<unknown>;
+	getMessage(key: {
+		readonly remoteJid?: string;
+		readonly id?: string;
+		readonly fromMe?: boolean;
+	}): Promise<unknown>;
 };
 
 export type WhatsAppInboundForwardOutcome =
@@ -187,14 +191,25 @@ export function createContentFreeBaileysLogger(sink: ContentFreeLogSink): Conten
 	return logger;
 }
 
+/** Baileys resends what getMessage returns, so a received message must never answer a fromMe key. */
+function whatsappMessageCacheId(key: {
+	readonly remoteJid?: unknown;
+	readonly id?: unknown;
+	readonly fromMe?: unknown;
+}): string | undefined {
+	const remoteJid = typeof key.remoteJid === "string" ? key.remoteJid : undefined;
+	const id = typeof key.id === "string" ? key.id : undefined;
+	if (!remoteJid || !id) return undefined;
+	return `${remoteJid}:${id}:${key.fromMe === true ? "me" : "them"}`;
+}
+
 export function createRecentInboundMessageStore(maxEntries = 64): RecentInboundMessageStore {
 	const cache = new Map<string, unknown>();
 	return {
 		remember(key, content) {
-			const remoteJid = typeof key.remoteJid === "string" ? key.remoteJid : undefined;
-			const id = typeof key.id === "string" ? key.id : undefined;
-			if (!remoteJid || !id || content === undefined) return;
-			const cacheId = `${remoteJid}:${id}`;
+			if (content === undefined) return;
+			const cacheId = whatsappMessageCacheId(key);
+			if (!cacheId) return;
 			if (cache.has(cacheId)) cache.delete(cacheId);
 			cache.set(cacheId, content);
 			while (cache.size > maxEntries) {
@@ -204,8 +219,8 @@ export function createRecentInboundMessageStore(maxEntries = 64): RecentInboundM
 			}
 		},
 		async getMessage(key) {
-			if (!key.remoteJid || !key.id) return undefined;
-			const cacheId = `${key.remoteJid}:${key.id}`;
+			const cacheId = whatsappMessageCacheId(key);
+			if (!cacheId) return undefined;
 			const content = cache.get(cacheId);
 			if (content === undefined) return undefined;
 			cache.delete(cacheId);
