@@ -63,9 +63,7 @@ function removePidfile(): void {
 }
 
 type PidStatus =
-	| { state: "running"; pid: number }
-	| { state: "stale"; pid: number }
-	| { state: "missing" };
+	{ state: "running"; pid: number } | { state: "stale"; pid: number } | { state: "missing" };
 
 function readPidStatus(): PidStatus {
 	if (!fs.existsSync(PIDFILE_PATH)) return { state: "missing" };

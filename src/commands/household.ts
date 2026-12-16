@@ -102,13 +102,7 @@ export async function probeHouseholdBridgeHealth(
 }
 
 type HouseholdPreflightGate =
-	| "bindings"
-	| "consent"
-	| "bridge"
-	| "provider"
-	| "media"
-	| "data-control"
-	| "reminders";
+	"bindings" | "consent" | "bridge" | "provider" | "media" | "data-control" | "reminders";
 
 export interface HouseholdPreflightResult {
 	report: ReturnType<typeof buildReport>;

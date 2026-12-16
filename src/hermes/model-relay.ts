@@ -825,8 +825,7 @@ function relayCredentialReferenceGate(
 }
 
 type RelayAuthStoreValidation =
-	| { ok: true; normalizedContent: string }
-	| { ok: false; missing: string[] };
+	{ ok: true; normalizedContent: string } | { ok: false; missing: string[] };
 
 function validateRelayAuthStore(
 	content: string,

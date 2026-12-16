@@ -70,8 +70,7 @@ export interface BrowserWriteCommitter {
 }
 
 export type BrowserWriteSessionValidationResult =
-	| { readonly ok: true }
-	| { readonly ok: false; readonly code: string; readonly reason: string };
+	{ readonly ok: true } | { readonly ok: false; readonly code: string; readonly reason: string };
 
 export type BrowserWriteSessionValidator = (input: {
 	readonly record: TelclaudeMcpBrowserWriteSideEffectRecord;
@@ -1237,8 +1236,7 @@ function attachmentRefForDelivery(
 }
 
 type TelclaudeMcpDeliverySideEffectRecord =
-	| TelclaudeMcpOutboundSideEffectRecord
-	| TelclaudeMcpScheduledOutboundSideEffectRecord;
+	TelclaudeMcpOutboundSideEffectRecord | TelclaudeMcpScheduledOutboundSideEffectRecord;
 
 function deliveryReceiptSucceeded(status: string): boolean {
 	return status === "sent" || status === "delivered" || status === "read";

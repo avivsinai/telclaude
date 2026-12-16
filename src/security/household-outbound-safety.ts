@@ -2,11 +2,7 @@ export const HOUSEHOLD_OUTBOUND_SAFETY_CLASSIFIER_VERSION = "household_outbound_
 export const HOUSEHOLD_OUTBOUND_SAFETY_MAX_SCALARS = 8_000;
 
 export type HouseholdOutboundSafetyReasonCode =
-	| "financial"
-	| "credential"
-	| "external_link"
-	| "scam_action"
-	| "classifier_fail_closed";
+	"financial" | "credential" | "external_link" | "scam_action" | "classifier_fail_closed";
 
 export type HouseholdOutboundSafetyClassification = {
 	readonly classifierVersion: typeof HOUSEHOLD_OUTBOUND_SAFETY_CLASSIFIER_VERSION;

@@ -83,8 +83,7 @@ export interface BrowserActPreparedSessionBinding {
 }
 
 export type BrowserActPreparedSessionValidation =
-	| { readonly ok: true }
-	| { readonly ok: false; readonly code: string; readonly reason: string };
+	{ readonly ok: true } | { readonly ok: false; readonly code: string; readonly reason: string };
 
 export class BrowserActSurfaceError extends Error {
 	readonly code: string;

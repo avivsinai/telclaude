@@ -18,9 +18,7 @@ export const BROWSER_COMPUTER_BROKER_ATTESTATION_PATH =
 const BROWSER_COMPUTER_BROKER_ATTESTATION_SCOPE = "operator";
 
 type BrowserComputerBrokerAttestationProbeId =
-	| "browser.profiles"
-	| "computer.broker"
-	| "network.egress-broker";
+	"browser.profiles" | "computer.broker" | "network.egress-broker";
 
 type BrowserComputerBrokerEvidenceLike = {
 	readonly schemaVersion: string;

@@ -11,8 +11,7 @@ export function safeJsonParse<T = unknown>(text: string): T | null {
 }
 
 export type ApiResult<T> =
-	| { ok: true; status: number; data: T }
-	| { ok: false; status: number; error: string };
+	{ ok: true; status: number; data: T } | { ok: false; status: number; error: string };
 
 export type HttpStatusError = Error & {
 	status: number;

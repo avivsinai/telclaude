@@ -56,8 +56,7 @@ export interface ApiServerEnqueueRequest {
  * handle (optional). `accepted: false` means the queue refused it.
  */
 export type ApiServerEnqueueOutcome =
-	| { readonly accepted: true; readonly deliveryId?: string }
-	| { readonly accepted: false };
+	{ readonly accepted: true; readonly deliveryId?: string } | { readonly accepted: false };
 
 /**
  * Injected internal-sink function. The relay wires this to the api-server

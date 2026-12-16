@@ -429,10 +429,7 @@ export type CardStateMap = {
 export type CardState<K extends CardKind = CardKind> = CardStateMap[K];
 
 export type ApprovalCardAction =
-	| { type: "approve" }
-	| { type: "deny" }
-	| { type: "explain" }
-	| { type: "refresh" };
+	{ type: "approve" } | { type: "deny" } | { type: "explain" } | { type: "refresh" };
 
 export type ApprovalScopeCardAction =
 	| { type: "approve-once" }
@@ -474,16 +471,10 @@ export type HeartbeatCardAction = { type: "view-log" } | { type: "refresh" };
 export type SkillDraftCardAction = { type: "promote" } | { type: "reject" } | { type: "refresh" };
 
 export type SkillsMenuCardAction =
-	| { type: "open-drafts" }
-	| { type: "reload" }
-	| { type: "refresh" };
+	{ type: "open-drafts" } | { type: "reload" } | { type: "refresh" };
 
 export type SocialMenuCardAction =
-	| { type: "queue" }
-	| { type: "run" }
-	| { type: "log" }
-	| { type: "ask" }
-	| { type: "refresh" };
+	{ type: "queue" } | { type: "run" } | { type: "log" } | { type: "ask" } | { type: "refresh" };
 
 export type SessionCardAction = { type: "reset" } | { type: "view-history" } | { type: "refresh" };
 

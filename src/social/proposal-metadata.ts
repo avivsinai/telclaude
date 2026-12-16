@@ -302,8 +302,7 @@ export function getSocialDraft(id: string): SocialDraftRecord | null {
 }
 
 export type SocialDraftMutationResult =
-	| { ok: true; draft: SocialDraftRecord }
-	| { ok: false; reason: string };
+	{ ok: true; draft: SocialDraftRecord } | { ok: false; reason: string };
 
 export function updateSocialDraftText(params: {
 	id: string;

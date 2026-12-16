@@ -23,12 +23,7 @@ import type { PermissionTier } from "../config/config.js";
  * - `interrupted`: runner crashed or relay restarted while job was running.
  */
 export type BackgroundJobStatus =
-	| "queued"
-	| "running"
-	| "completed"
-	| "failed"
-	| "cancelled"
-	| "interrupted";
+	"queued" | "running" | "completed" | "failed" | "cancelled" | "interrupted";
 
 /**
  * Payload kinds. `command` shells out; `noop` is used for testing so we can
