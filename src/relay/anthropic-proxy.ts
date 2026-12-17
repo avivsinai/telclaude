@@ -20,6 +20,8 @@ const logger = getChildLogger({ module: "anthropic-proxy" });
 
 const PROXY_PREFIX = "/v1/anthropic-proxy";
 const ANTHROPIC_ORIGIN = "https://api.anthropic.com";
+// Upstream base with the path separator in the literal, so the host can never be extended.
+const ANTHROPIC_BASE_URL = "https://api.anthropic.com/";
 const RATE_LIMIT_PER_MINUTE = Number(process.env.TELCLAUDE_ANTHROPIC_PROXY_RPM ?? 120);
 const OAUTH_REFRESH_TIMEOUT_MS = 30_000;
 const UPSTREAM_HEADERS_TIMEOUT_MS = Number(
@@ -622,7 +624,7 @@ export async function handleAnthropicProxyRequest(
 	}
 
 	const normalizedPath = `${normalized.pathname}${normalized.search}`;
-	const targetUrl = `${ANTHROPIC_ORIGIN}${normalizedPath}`;
+	const targetUrl = `${ANTHROPIC_BASE_URL}${normalizedPath.slice(1)}`;
 	const method = req.method ?? "POST";
 	const headers = sanitizeRequestHeaders(req.headers, authHeader);
 
