@@ -8,15 +8,26 @@ import { pipeline } from "node:stream/promises";
 
 import { getChildLogger } from "../logging.js";
 import { getVaultClient, isVaultAvailable } from "../vault-daemon/client.js";
-import { forwardResponseHeaders } from "./proxy-headers.js";
+import {
+	filterRequestHeaders,
+	forwardResponseHeaders,
+	readBoundedErrorBody,
+	scrubReflectedSecrets,
+} from "./proxy-headers.js";
 import { SlidingWindowRateLimiter } from "./shared-rate-limiter.js";
 
 const logger = getChildLogger({ module: "anthropic-proxy" });
 
 const PROXY_PREFIX = "/v1/anthropic-proxy";
-const TOKEN_ENDPOINT_PATH = "/v1/token/anthropic";
 const ANTHROPIC_ORIGIN = "https://api.anthropic.com";
 const RATE_LIMIT_PER_MINUTE = Number(process.env.TELCLAUDE_ANTHROPIC_PROXY_RPM ?? 120);
+const OAUTH_REFRESH_TIMEOUT_MS = 30_000;
+const UPSTREAM_HEADERS_TIMEOUT_MS = Number(
+	process.env.TELCLAUDE_ANTHROPIC_PROXY_HEADERS_TIMEOUT_MS ?? 60_000,
+);
+const UPSTREAM_STREAM_IDLE_TIMEOUT_MS = Number(
+	process.env.TELCLAUDE_ANTHROPIC_PROXY_IDLE_TIMEOUT_MS ?? 120_000,
+);
 
 // OAuth constants (matches Claude Code CLI flow)
 const TOKEN_URL = "https://platform.claude.com/v1/oauth/token";
@@ -120,21 +131,28 @@ async function refreshVaultOAuthCredentials(
 		return null;
 	}
 
+	// SECURITY: Do NOT swallow vault.store() failure. Anthropic refresh tokens are
+	// single-use; failing to persist the rotated token must fail loudly rather than
+	// silently continuing with an unpersisted credential in memory.
 	const client = getVaultClient();
-	try {
-		await client.store({
-			protocol: "secret",
-			target: "anthropic-oauth",
-			credential: { type: "opaque", value: JSON.stringify(refreshed) },
-			label: "Anthropic OAuth (auto-refreshed)",
-		});
-		logger.info(
-			{ expiresAt: new Date(refreshed.expiresAt).toISOString() },
-			"OAuth token refreshed and saved to vault",
+	const storeResp = await client.store({
+		protocol: "secret",
+		target: "anthropic-oauth",
+		credential: { type: "opaque", value: JSON.stringify(refreshed) },
+		label: "Anthropic OAuth (auto-refreshed)",
+	});
+	if (storeResp.type !== "store" || !storeResp.ok) {
+		logger.error(
+			{ responseType: storeResp.type },
+			"failed to persist refreshed Anthropic OAuth credentials to vault",
 		);
-	} catch (storeErr) {
-		logger.warn({ error: String(storeErr) }, "failed to persist refreshed OAuth to vault");
+		throw new Error("Failed to persist refreshed Anthropic OAuth credentials to vault");
 	}
+
+	logger.info(
+		{ expiresAt: new Date(refreshed.expiresAt).toISOString() },
+		"OAuth token refreshed and saved to vault",
+	);
 
 	return refreshed;
 }
@@ -142,20 +160,41 @@ async function refreshVaultOAuthCredentials(
 async function refreshOAuthCredentialsViaPlatform(
 	creds: OAuthCredentials,
 ): Promise<OAuthCredentials | null> {
-	const refreshResp = await fetch(TOKEN_URL, {
-		method: "POST",
-		headers: { "Content-Type": "application/json" },
-		body: JSON.stringify({
-			grant_type: "refresh_token",
-			refresh_token: creds.refreshToken,
-			client_id: process.env.CLAUDE_CODE_OAUTH_CLIENT_ID ?? CLIENT_ID,
-			scope: creds.scopes?.join(" ") ?? OAUTH_SCOPES,
-		}),
-	});
+	const controller = new AbortController();
+	const timeoutId = setTimeout(
+		() => controller.abort(new Error("Anthropic OAuth refresh timed out")),
+		OAUTH_REFRESH_TIMEOUT_MS,
+	);
+	timeoutId.unref?.();
+
+	let refreshResp: Response;
+	try {
+		refreshResp = await fetch(TOKEN_URL, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				grant_type: "refresh_token",
+				refresh_token: creds.refreshToken,
+				client_id: process.env.CLAUDE_CODE_OAUTH_CLIENT_ID ?? CLIENT_ID,
+				scope: creds.scopes?.join(" ") ?? OAUTH_SCOPES,
+			}),
+			// SECURITY: Never follow redirects on OAuth token endpoints (prevents refresh_token leakage).
+			redirect: "manual",
+			signal: controller.signal,
+		});
+	} finally {
+		clearTimeout(timeoutId);
+	}
 
 	if (!refreshResp.ok) {
-		const errText = await refreshResp.text();
-		logger.warn({ status: refreshResp.status, body: errText }, "OAuth token refresh failed");
+		const errText = scrubReflectedSecrets(await refreshResp.text(), [
+			creds.refreshToken,
+			creds.accessToken,
+		]);
+		logger.warn(
+			{ status: refreshResp.status, body: errText.slice(0, 500) },
+			"OAuth token refresh failed",
+		);
 		return null;
 	}
 
@@ -230,49 +269,6 @@ async function getVaultOAuthCredentials(options: {
 	return refreshed;
 }
 
-async function getFileOAuthCredentials(): Promise<OAuthCredentials | null> {
-	const authDir = process.env.TELCLAUDE_AUTH_DIR;
-	const credentialsCandidates = [
-		process.env.CLAUDE_CODE_CREDENTIALS_PATH,
-		authDir ? path.join(authDir, ".credentials.json") : null,
-		authDir ? path.join(authDir, ".claude", ".credentials.json") : null,
-		path.join(process.env.HOME ?? os.homedir(), ".claude", ".credentials.json"),
-	].filter((candidate): candidate is string => Boolean(candidate));
-
-	for (const credentialsPath of credentialsCandidates) {
-		try {
-			const raw = fs.readFileSync(credentialsPath, "utf8");
-			const parsed = JSON.parse(raw) as Record<string, unknown>;
-			const creds = findOAuthCredentials(parsed);
-			if (!creds) continue;
-
-			const now = Date.now();
-			if (creds.expiresAt > now + TOKEN_REFRESH_MARGIN_MS) {
-				return creds;
-			}
-
-			const refreshed = await refreshOAuthCredentialsViaPlatform(creds);
-			if (!refreshed) {
-				return creds;
-			}
-
-			const fileObj = parsed.claudeAiOauth
-				? { ...parsed, claudeAiOauth: refreshed }
-				: { ...parsed, ...refreshed };
-			fs.writeFileSync(credentialsPath, JSON.stringify(fileObj), {
-				encoding: "utf8",
-				mode: 0o600,
-			});
-			logger.info("OAuth token refreshed (file fallback)");
-			return refreshed;
-		} catch {
-			// Ignore missing/invalid credentials file
-		}
-	}
-
-	return null;
-}
-
 function getEnvOauthAccessToken(): string | null {
 	return process.env.CLAUDE_CODE_OAUTH_TOKEN || process.env.ANTHROPIC_AUTH_TOKEN || null;
 }
@@ -286,23 +282,6 @@ async function getVaultAnthropicOauthAccessToken(options: {
 
 	const vaultCreds = await getVaultOAuthCredentials(options);
 	return vaultCreds?.accessToken ?? null;
-}
-
-export async function getAnthropicOauthAccessToken(): Promise<string | null> {
-	const vaultAccessToken = await getVaultAnthropicOauthAccessToken({
-		allowExpiredFallback: true,
-	});
-	if (vaultAccessToken) {
-		return vaultAccessToken;
-	}
-
-	const envToken = getEnvOauthAccessToken();
-	if (envToken) {
-		return envToken;
-	}
-
-	const fileCreds = await getFileOAuthCredentials();
-	return fileCreds?.accessToken ?? null;
 }
 
 /**
@@ -362,6 +341,7 @@ export function startAnthropicOauthRefreshScheduler(
 export function resetAnthropicOauthState(): void {
 	cachedOAuth = null;
 	pendingRefresh = null;
+	rateLimiter.stopCleanup();
 }
 
 function findOAuthCredentials(obj: Record<string, unknown>): OAuthCredentials | null {
@@ -435,29 +415,8 @@ async function buildAuthHeader(): Promise<AuthHeader | null> {
 				}
 				// Expired — attempt refresh
 				try {
-					const refreshResp = await fetch(TOKEN_URL, {
-						method: "POST",
-						headers: { "Content-Type": "application/json" },
-						body: JSON.stringify({
-							grant_type: "refresh_token",
-							refresh_token: creds.refreshToken,
-							client_id: process.env.CLAUDE_CODE_OAUTH_CLIENT_ID ?? CLIENT_ID,
-							scope: creds.scopes?.join(" ") ?? OAUTH_SCOPES,
-						}),
-					});
-					if (refreshResp.ok) {
-						const data = (await refreshResp.json()) as {
-							access_token: string;
-							refresh_token?: string;
-							expires_in: number;
-						};
-						// Update file
-						const updated = {
-							...creds,
-							accessToken: data.access_token,
-							refreshToken: data.refresh_token ?? creds.refreshToken,
-							expiresAt: now + data.expires_in * 1000,
-						};
+					const updated = await refreshOAuthCredentialsViaPlatform(creds);
+					if (updated) {
 						const fileObj = parsed.claudeAiOauth
 							? { ...parsed, claudeAiOauth: updated }
 							: { ...parsed, ...updated };
@@ -466,7 +425,7 @@ async function buildAuthHeader(): Promise<AuthHeader | null> {
 							mode: 0o600,
 						});
 						logger.info("OAuth token refreshed (file fallback)");
-						return oauthAuthHeader(data.access_token, "file-oauth-refreshed");
+						return oauthAuthHeader(updated.accessToken, "file-oauth-refreshed");
 					}
 				} catch {
 					// Refresh failed, try expired token anyway
@@ -515,30 +474,7 @@ function extractToken(
 }
 
 function sanitizeRequestHeaders(headers: http.IncomingHttpHeaders, authHeader: AuthHeader) {
-	const filtered: Record<string, string> = {};
-	const blocked = new Set([
-		"connection",
-		"keep-alive",
-		"proxy-authenticate",
-		"proxy-authorization",
-		"te",
-		"trailer",
-		"transfer-encoding",
-		"upgrade",
-		"host",
-		"content-length",
-		"authorization",
-		"x-api-key",
-		"accept-encoding", // Don't forward; fetch() handles compression internally
-	]);
-
-	for (const [key, value] of Object.entries(headers)) {
-		if (!key) continue;
-		const lower = key.toLowerCase();
-		if (blocked.has(lower)) continue;
-		if (value === undefined) continue;
-		filtered[key] = Array.isArray(value) ? value.join(",") : value;
-	}
+	const filtered = filterRequestHeaders(headers);
 
 	filtered[authHeader.name] = authHeader.value;
 	if (authHeader.extraHeaders) {
@@ -559,10 +495,12 @@ function extractBearerToken(headerValue: string | string[] | undefined): string 
 	const raw = Array.isArray(headerValue) ? headerValue[0] : headerValue;
 	if (!raw) return null;
 	const trimmed = raw.trim();
-	if (!trimmed) return null;
-	const match = trimmed.match(/^Bearer\s+(.+)$/i);
-	if (!match) return null;
-	return match[1]?.trim() ?? null;
+	if (trimmed.length < 7) return null;
+	if (trimmed.slice(0, 6).toLowerCase() !== "bearer") return null;
+	const sep = trimmed.charCodeAt(6);
+	if (sep !== 0x20 && sep !== 0x09) return null;
+	const token = trimmed.slice(7).trim();
+	return token.length > 0 ? token : null;
 }
 
 /**
@@ -591,65 +529,16 @@ export function isAnthropicProxyRequest(url: string): boolean {
 	return url === PROXY_PREFIX || url.startsWith(`${PROXY_PREFIX}/`);
 }
 
-export function isAnthropicTokenRequest(url: string): boolean {
-	return url === TOKEN_ENDPOINT_PATH;
-}
-
-function extractRelayProxyToken(req: http.IncomingMessage): string | null {
-	const proxyToken = req.headers["x-proxy-token"];
-	if (Array.isArray(proxyToken)) {
-		return proxyToken[0]?.trim() ?? null;
-	}
-	return proxyToken?.trim() ?? null;
-}
-
-export async function handleAnthropicTokenRequest(
-	req: http.IncomingMessage,
-	res: http.ServerResponse,
-): Promise<void> {
-	const remoteAddress = normalizeRemoteAddress(req.socket.remoteAddress ?? null);
-	if (!isPrivateIp(remoteAddress)) {
-		logger.warn({ remoteAddress }, "[anthropic-token] blocked non-private client");
-		res.writeHead(403, { "Content-Type": "application/json" });
-		res.end(JSON.stringify({ error: "Forbidden." }));
-		return;
-	}
-
-	const proxyToken = process.env.ANTHROPIC_PROXY_TOKEN;
-	if (!proxyToken) {
-		logger.warn("[anthropic-token] missing ANTHROPIC_PROXY_TOKEN");
-		res.writeHead(500, { "Content-Type": "application/json" });
-		res.end(JSON.stringify({ error: "Proxy token not configured." }));
-		return;
-	}
-
-	const incomingToken = extractRelayProxyToken(req);
-	if (!incomingToken || !constantTimeEqual(incomingToken, proxyToken)) {
-		logger.warn(
-			{ remoteAddress, method: req.method, url: req.url },
-			"[anthropic-token] invalid proxy token",
-		);
-		res.writeHead(401, { "Content-Type": "application/json" });
-		res.end(JSON.stringify({ error: "Unauthorized." }));
-		return;
-	}
-
-	const accessToken = await getAnthropicOauthAccessToken();
-	if (!accessToken) {
-		logger.warn("[anthropic-token] missing Anthropic OAuth access token");
-		res.writeHead(500, { "Content-Type": "application/json" });
-		res.end(JSON.stringify({ error: "Anthropic OAuth token not configured." }));
-		return;
-	}
-
-	res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
-	res.end(accessToken);
+function extractInjectedSecretValue(authHeader: AuthHeader): string {
+	return authHeader.value.replace(/^Bearer\s+/i, "");
 }
 
 export async function handleAnthropicProxyRequest(
 	req: http.IncomingMessage,
 	res: http.ServerResponse,
 ): Promise<void> {
+	rateLimiter.startCleanup();
+
 	const remoteAddress = normalizeRemoteAddress(req.socket.remoteAddress ?? null);
 	if (!isPrivateIp(remoteAddress)) {
 		logger.warn({ remoteAddress }, "[anthropic-proxy] blocked non-private client");
@@ -744,31 +633,102 @@ export async function handleAnthropicProxyRequest(
 		"proxying to Anthropic",
 	);
 	const webBody = hasBody ? Readable.toWeb(req) : undefined;
+	const controller = new AbortController();
+	let timedOut = false;
+	const headersTimeoutId = setTimeout(() => {
+		timedOut = true;
+		controller.abort(new Error("Upstream headers timeout"));
+	}, UPSTREAM_HEADERS_TIMEOUT_MS);
+	headersTimeoutId.unref?.();
+
+	const onClientClose = () => {
+		if (!res.writableEnded) {
+			controller.abort(new Error("Client disconnected"));
+		}
+	};
+	res.once("close", onClientClose);
+
 	let upstream: Response;
 	try {
 		upstream = await fetch(targetUrl, {
 			method,
 			headers,
 			body: webBody,
+			// SECURITY: Disable automatic redirects to prevent credential leakage to redirect targets.
+			redirect: "manual",
+			signal: controller.signal,
 			// Required for streaming request bodies in Node fetch.
 			...(hasBody ? { duplex: "half" } : {}),
 		});
 	} catch (err) {
-		logger.warn({ error: String(err) }, "[anthropic-proxy] upstream fetch failed");
-		res.writeHead(502, { "Content-Type": "application/json" });
-		res.end(JSON.stringify({ error: "Upstream request failed." }));
+		res.off("close", onClientClose);
+		logger.warn(
+			{ error: scrubReflectedSecrets(String(err), [extractInjectedSecretValue(authHeader)]) },
+			"[anthropic-proxy] upstream fetch failed",
+		);
+		if (timedOut) {
+			res.writeHead(504, { "Content-Type": "application/json" });
+			res.end(JSON.stringify({ error: "Upstream request timed out." }));
+		} else {
+			res.writeHead(502, { "Content-Type": "application/json" });
+			res.end(JSON.stringify({ error: "Upstream request failed." }));
+		}
 		return;
+	} finally {
+		clearTimeout(headersTimeoutId);
 	}
 
 	res.statusCode = upstream.status;
+
+	// SECURITY: Scrub reflected credentials from 4xx/5xx error responses before returning to client.
+	if (upstream.status >= 400) {
+		forwardResponseHeaders(upstream, res, { stripContentLength: true });
+		try {
+			const rawBody = await readBoundedErrorBody(upstream);
+			const scrubbed = scrubReflectedSecrets(rawBody, [
+				extractInjectedSecretValue(authHeader),
+				incomingToken,
+			]);
+			res.setHeader("Content-Length", Buffer.byteLength(scrubbed));
+			res.end(scrubbed);
+		} catch (err) {
+			logger.warn({ error: String(err) }, "[anthropic-proxy] failed reading upstream error body");
+			if (!res.headersSent) {
+				res.writeHead(502, { "Content-Type": "application/json" });
+				res.end(JSON.stringify({ error: "Upstream response failed." }));
+			} else {
+				res.end();
+			}
+		} finally {
+			res.off("close", onClientClose);
+		}
+		return;
+	}
+
 	forwardResponseHeaders(upstream, res);
 
 	if (!upstream.body) {
+		res.off("close", onClientClose);
 		res.end();
 		return;
 	}
 
 	const nodeStream = Readable.fromWeb(upstream.body as import("stream/web").ReadableStream);
+	// Idle watchdog: aborts only if the stream stalls completely (does not cut active SSE turns).
+	let idleTimer: ReturnType<typeof setTimeout> | null = null;
+	const resetIdleTimer = () => {
+		if (idleTimer) clearTimeout(idleTimer);
+		if (UPSTREAM_STREAM_IDLE_TIMEOUT_MS > 0 && Number.isFinite(UPSTREAM_STREAM_IDLE_TIMEOUT_MS)) {
+			idleTimer = setTimeout(() => {
+				controller.abort(new Error("Upstream stream idle timeout"));
+				nodeStream.destroy(new Error("Upstream stream idle timeout"));
+			}, UPSTREAM_STREAM_IDLE_TIMEOUT_MS);
+			idleTimer.unref?.();
+		}
+	};
+	resetIdleTimer();
+	nodeStream.on("data", resetIdleTimer);
+
 	try {
 		await pipeline(nodeStream, res);
 	} catch (err) {
@@ -779,5 +739,8 @@ export async function handleAnthropicProxyRequest(
 		} else {
 			res.end();
 		}
+	} finally {
+		if (idleTimer) clearTimeout(idleTimer);
+		res.off("close", onClientClose);
 	}
 }

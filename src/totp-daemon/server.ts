@@ -200,6 +200,9 @@ async function stopServer(
 	});
 }
 
+// Max request size (64KB - TOTP requests are small JSON payloads)
+const MAX_REQUEST_SIZE = 64 * 1024;
+
 /**
  * Handle a new client connection.
  */
@@ -207,28 +210,68 @@ function handleConnection(socket: Socket): void {
 	const clientId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 	logger.debug({ clientId }, "client connected");
 
-	let buffer = "";
+	let buffer: Buffer = Buffer.alloc(0);
+	let closed = false;
+	let queue: Promise<void> = Promise.resolve();
 
-	socket.on("data", async (data) => {
-		buffer += data.toString();
+	socket.on("data", (chunk) => {
+		if (closed) return;
+		const data = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
 
-		// Process complete lines (newline-delimited JSON)
-		const lines = buffer.split("\n");
-		buffer = lines.pop() ?? ""; // Keep incomplete line in buffer
-
-		for (const line of lines) {
-			if (!line.trim()) continue;
-
-			const response = await processLine(line, clientId);
-			socket.write(`${JSON.stringify(response)}\n`);
+		// SECURITY: Check byte length BEFORE appending to prevent memory exhaustion
+		if (buffer.length + data.length > MAX_REQUEST_SIZE) {
+			closed = true;
+			logger.warn(
+				{ clientId, bufferSize: buffer.length, incomingBytes: data.length },
+				"request too large, closing connection",
+			);
+			if (!socket.destroyed && socket.writable) {
+				socket.write(`${JSON.stringify({ type: "error", error: "Request too large" })}\n`);
+				socket.end();
+			}
+			return;
 		}
+
+		buffer = Buffer.concat([buffer, data]);
+
+		// Extract all complete newline-delimited frames synchronously before queuing
+		const lines: string[] = [];
+		let newlineIdx = buffer.indexOf(0x0a);
+		while (newlineIdx !== -1) {
+			const lineBuf = buffer.subarray(0, newlineIdx);
+			buffer = buffer.subarray(newlineIdx + 1);
+			const line = lineBuf.toString("utf8");
+			if (line.trim()) {
+				lines.push(line);
+			}
+			newlineIdx = buffer.indexOf(0x0a);
+		}
+
+		if (lines.length === 0) return;
+
+		// SECURITY: Serialize per-socket line processing so responses never interleave
+		queue = queue
+			.then(async () => {
+				for (const line of lines) {
+					if (closed || socket.destroyed) return;
+					const response = await processLine(line, clientId);
+					if (!closed && !socket.destroyed && socket.writable) {
+						socket.write(`${JSON.stringify(response)}\n`);
+					}
+				}
+			})
+			.catch((err) => {
+				logger.error({ clientId, error: String(err) }, "unexpected error processing socket line");
+			});
 	});
 
 	socket.on("error", (err) => {
+		closed = true;
 		logger.debug({ clientId, error: String(err) }, "socket error");
 	});
 
 	socket.on("close", () => {
+		closed = true;
 		logger.debug({ clientId }, "client disconnected");
 	});
 }
@@ -242,10 +285,11 @@ async function processLine(line: string, clientId: string): Promise<TOTPResponse
 		const request = TOTPRequestSchema.parse(parsed);
 		return await handleRequest(request, clientId);
 	} catch (err) {
-		logger.warn({ clientId, error: String(err), line: line.slice(0, 100) }, "invalid request");
+		// SECURITY: Never log raw input lines - they may contain TOTP codes or user identifiers
+		logger.warn({ clientId, error: String(err), lineLength: line.length }, "invalid request");
 		return {
 			type: "error",
-			error: `Invalid request: ${String(err)}`,
+			error: "Invalid request",
 		};
 	}
 }

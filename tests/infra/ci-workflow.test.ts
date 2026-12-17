@@ -9,15 +9,14 @@ function readWorkflow(): string {
 }
 
 describe("CI workflow", () => {
-	it("allows manual deploy dispatch while keeping deploy verify-gated on main", () => {
+	it("runs Verify on ubuntu-latest and delegates production deploys to william GitOps", () => {
 		const workflow = readWorkflow();
-		const deployStart = workflow.indexOf("  deploy:");
-		const deployJob = workflow.slice(deployStart);
 
 		expect(workflow).toContain("  workflow_dispatch:");
-		expect(deployJob).toContain("needs: [verify]");
-		expect(deployJob).toContain("github.event_name == 'workflow_dispatch'");
-		expect(deployJob).toContain("github.ref == 'refs/heads/main'");
-		expect(deployJob).toContain("cancel-in-progress: false");
+		expect(workflow).toContain("  verify:");
+		expect(workflow).toContain("    runs-on: ubuntu-latest");
+		expect(workflow).toContain("telclaude-gitops-deploy.timer");
+		expect(workflow).not.toContain("  deploy:");
+		expect(workflow).not.toContain("self-hosted");
 	});
 });

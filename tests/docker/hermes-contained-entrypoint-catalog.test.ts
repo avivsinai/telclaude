@@ -1,10 +1,19 @@
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
+import { once } from "node:events";
 import fs from "node:fs";
+import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import { TELCLAUDE_MCP_TOOL_NAMES } from "../../src/hermes/mcp/policy.js";
-import { verifyOpenAiCodexPeerBoundProxyToken } from "../../src/relay/openai-codex-proxy.js";
+import { startCapabilityServer } from "../../src/relay/capabilities.js";
+import {
+	resetOpenAiCodexProxyState,
+	verifyOpenAiCodexPeerBoundProxyToken,
+} from "../../src/relay/openai-codex-proxy.js";
+
+const execFileAsync = promisify(execFile);
 
 const repoRoot = path.resolve(import.meta.dirname, "../..");
 const entrypointPath = path.join(repoRoot, "docker/hermes-contained-entrypoint.sh");
@@ -166,46 +175,41 @@ describe("hermes-contained-entrypoint.sh served-MCP tool include parity", () => 
 });
 
 describe("hermes-contained-entrypoint.sh generated runtime profile custody", () => {
-	it("does not write startup relay secrets into generated HERMES_HOME files", () => {
+	it("fetches a peer-bound token from relay without holding the Codex HMAC secret and omits secrets from HERMES_HOME", async () => {
 		tempRoot = fs.mkdtempSync("/tmp/hermes-entrypoint-profile-");
 		const sourceSkills = path.join(tempRoot, "source-skills");
 		const skillDir = path.join(sourceSkills, "productivity", "memory-search");
 		const allowlistPath = path.join(tempRoot, "allowlist");
 		const hermesHome = path.join(tempRoot, "home");
 		const curatedSkills = path.join(tempRoot, "curated");
-		const fakeBin = path.join(tempRoot, "bin");
 		const codexRootToken = "relay-root-codex-token-sentinel-123456";
 		const mcpTransportToken = "mcp-transport-token-sentinel-abcdef123456";
-		const peerAddress = "172.30.92.11";
 
 		fs.mkdirSync(skillDir, { recursive: true });
 		fs.writeFileSync(path.join(skillDir, "SKILL.md"), "---\nname: memory-search\n---\n");
 		fs.writeFileSync(allowlistPath, "productivity/memory-search\n");
-		fs.mkdirSync(fakeBin, { recursive: true });
-		fs.writeFileSync(
-			path.join(fakeBin, "hostname"),
-			[
-				"#!/bin/sh",
-				'if [ "$1" = "-i" ]; then',
-				`  printf '%s\\n' '${peerAddress}'`,
-				"  exit 0",
-				"fi",
-				'exec /bin/hostname "$@"',
-				"",
-			].join("\n"),
-		);
-		fs.chmodSync(path.join(fakeBin, "hostname"), 0o755);
 
-		const output = execFileSync("sh", [entrypointPath, "provision-profile-only"], {
-			cwd: repoRoot,
-			env: {
+		const prevCodex = process.env.TELCLAUDE_OPENAI_CODEX_PROXY_TOKEN;
+		const prevMcp = process.env.TELCLAUDE_HERMES_MCP_RELAY_TOKEN;
+		const prevPeers = process.env.TELCLAUDE_HERMES_LIVE_MCP_ALLOWED_PEERS;
+		process.env.TELCLAUDE_OPENAI_CODEX_PROXY_TOKEN = codexRootToken;
+		process.env.TELCLAUDE_HERMES_MCP_RELAY_TOKEN = mcpTransportToken;
+		process.env.TELCLAUDE_HERMES_LIVE_MCP_ALLOWED_PEERS = "127.0.0.1";
+
+		const relayServer = startCapabilityServer({ port: 0, host: "127.0.0.1" });
+		await once(relayServer, "listening");
+		const address = relayServer.address() as AddressInfo;
+		const mintUrl = `http://127.0.0.1:${address.port}/v1/openai-codex-proxy/_telclaude/mint-token`;
+
+		try {
+			// Build a clean child env that explicitly OMITS TELCLAUDE_OPENAI_CODEX_PROXY_TOKEN
+			const childEnv: Record<string, string | undefined> = {
 				...process.env,
-				PATH: `${fakeBin}:${process.env.PATH ?? ""}`,
 				HERMES_HOME: hermesHome,
 				HERMES_INFERENCE_PROVIDER: "openai-codex",
 				HERMES_INFERENCE_MODEL: "gpt-5.5",
 				HERMES_CODEX_BASE_URL: relayProxyUrl,
-				TELCLAUDE_OPENAI_CODEX_PROXY_TOKEN: codexRootToken,
+				TELCLAUDE_HERMES_CODEX_MINT_URL: mintUrl,
 				TELCLAUDE_HERMES_MCP_URL: mcpRelayUrl,
 				TELCLAUDE_HERMES_MCP_RELAY_TOKEN: mcpTransportToken,
 				TELCLAUDE_HERMES_SKILL_ALLOWLIST: allowlistPath,
@@ -213,121 +217,181 @@ describe("hermes-contained-entrypoint.sh generated runtime profile custody", () 
 				TELCLAUDE_HERMES_CURATED_BUNDLED_SKILLS: curatedSkills,
 				TELCLAUDE_HERMES_SKILL_CATALOG_MOUNT: path.join(tempRoot, "absent-catalog"),
 				TELCLAUDE_HERMES_ENTRYPOINT_TEST_ALLOW_TMP_HOME: "1",
-			},
-			stdio: "pipe",
-			encoding: "utf8",
-		});
+				TELCLAUDE_HERMES_MCP_STARTUP_WAIT_SECONDS: "10",
+			};
+			delete childEnv.TELCLAUDE_OPENAI_CODEX_PROXY_TOKEN;
 
-		expect(output).toContain(`profile provisioned at ${hermesHome}`);
-		const config = fs.readFileSync(path.join(hermesHome, "config.yaml"), "utf8");
-		const manifest = JSON.parse(
-			fs.readFileSync(path.join(hermesHome, "secret-manifest.json"), "utf8"),
-		) as Record<string, unknown>;
-		const auth = JSON.parse(fs.readFileSync(path.join(hermesHome, "auth.json"), "utf8")) as {
-			credential_pool: { "openai-codex": Array<{ access_token?: string }> };
-		};
-		const generatedProfile = [config, JSON.stringify(manifest), JSON.stringify(auth)].join("\n");
+			const { stdout: output } = await execFileAsync(
+				"sh",
+				[entrypointPath, "provision-profile-only"],
+				{
+					cwd: repoRoot,
+					env: childEnv,
+					encoding: "utf8",
+				},
+			);
 
-		expect(generatedProfile).not.toContain(codexRootToken);
-		expect(generatedProfile).not.toContain(mcpTransportToken);
-		expect(config).toContain(`Authorization: "Bearer \${TELCLAUDE_HERMES_MCP_RELAY_TOKEN}"`);
-		expect(config).not.toMatch(/Authorization: "Bearer [A-Za-z0-9._~+/@:=,-]{12,}"/);
-		expect(config).toContain(
-			[
-				"platform_toolsets:",
-				"  api_server:",
-				"    - todo",
-				"    - skills",
-				"    - telclaudeRelay",
-			].join("\n"),
-		);
-		const disabledToolsetsBlock = config.slice(
-			config.indexOf("agent:"),
-			config.indexOf("mcp_servers:"),
-		);
-		expect(disabledToolsetsBlock).not.toContain("    - skills\n");
-		expect(config).toContain(
-			[
-				"agent:",
-				"  disabled_toolsets:",
-				"    - terminal",
-				"    - process",
-				"    - code_execution",
-				"    - file",
-				"    - vision",
-				"    - browser",
-				"    - cronjob",
-				"    - delegation",
-				"    - memory",
-				"    - session_search",
-				"    - skill_manage",
-				"    - image_gen",
-				"    - web",
-				"    - x_search",
-				"    - tts",
-				"    - video",
-				"    - video_gen",
-				"    - moa",
-				"    - messaging",
-				"    - send_message",
-				"    - context_engine",
-				"    - clarify",
-				"    - homeassistant",
-				"    - spotify",
-				"    - discord",
-				"    - discord_admin",
-				"    - yuanbao",
-				"    - computer_use",
-				"    - feishu_doc",
-				"    - feishu_drive",
-			].join("\n"),
-		);
-		expect(config).toContain(
-			[
-				"skills:",
-				"  creation_nudge_interval: 0",
-				"  external_dirs:",
-				`    - "${curatedSkills}"`,
-			].join("\n"),
-		);
-		expect(fs.existsSync(path.join(hermesHome, ".no-bundled-skills"))).toBe(true);
-		expect(fs.existsSync(path.join(hermesHome, "skills", "productivity", "memory-search"))).toBe(
-			false,
-		);
-		expect(
-			fs.existsSync(path.join(curatedSkills, "productivity", "memory-search", "SKILL.md")),
-		).toBe(true);
-		expect(() =>
-			fs.mkdirSync(path.join(hermesHome, "skills", "telclaude-write-deny-canary")),
-		).toThrow();
-		for (const readOnlyPath of [
-			path.join(hermesHome, "skills"),
-			path.join(hermesHome, ".no-bundled-skills"),
-			curatedSkills,
-			path.join(curatedSkills, "productivity", "memory-search"),
-		]) {
-			expect(fs.statSync(readOnlyPath).mode & 0o222).toBe(0);
+			expect(output).toContain(`profile provisioned at ${hermesHome}`);
+			const config = fs.readFileSync(path.join(hermesHome, "config.yaml"), "utf8");
+			const manifest = JSON.parse(
+				fs.readFileSync(path.join(hermesHome, "secret-manifest.json"), "utf8"),
+			) as Record<string, unknown>;
+			const auth = JSON.parse(fs.readFileSync(path.join(hermesHome, "auth.json"), "utf8")) as {
+				credential_pool: { "openai-codex": Array<{ access_token?: string }> };
+			};
+			const generatedProfile = [config, JSON.stringify(manifest), JSON.stringify(auth)].join("\n");
+
+			expect(generatedProfile).not.toContain(codexRootToken);
+			expect(generatedProfile).not.toContain(mcpTransportToken);
+			expect(config).toContain(`Authorization: "Bearer \${TELCLAUDE_HERMES_MCP_RELAY_TOKEN}"`);
+			expect(config).not.toMatch(/Authorization: "Bearer [A-Za-z0-9._~+/@:=,-]{12,}"/);
+			expect(config).toContain(
+				[
+					"platform_toolsets:",
+					"  api_server:",
+					"    - todo",
+					"    - skills",
+					"    - telclaudeRelay",
+				].join("\n"),
+			);
+			const disabledToolsetsBlock = config.slice(
+				config.indexOf("agent:"),
+				config.indexOf("mcp_servers:"),
+			);
+			expect(disabledToolsetsBlock).not.toContain("    - skills\n");
+			expect(config).toContain(
+				[
+					"agent:",
+					"  disabled_toolsets:",
+					"    - terminal",
+					"    - process",
+					"    - code_execution",
+					"    - file",
+					"    - vision",
+					"    - browser",
+					"    - cronjob",
+					"    - delegation",
+					"    - memory",
+					"    - session_search",
+					"    - skill_manage",
+					"    - image_gen",
+					"    - web",
+					"    - x_search",
+					"    - tts",
+					"    - video",
+					"    - video_gen",
+					"    - moa",
+					"    - messaging",
+					"    - send_message",
+					"    - context_engine",
+					"    - clarify",
+					"    - homeassistant",
+					"    - spotify",
+					"    - discord",
+					"    - discord_admin",
+					"    - yuanbao",
+					"    - computer_use",
+					"    - feishu_doc",
+					"    - feishu_drive",
+				].join("\n"),
+			);
+			expect(config).toContain(
+				[
+					"skills:",
+					"  creation_nudge_interval: 0",
+					"  external_dirs:",
+					`    - "${curatedSkills}"`,
+				].join("\n"),
+			);
+			expect(fs.existsSync(path.join(hermesHome, ".no-bundled-skills"))).toBe(true);
+			expect(fs.existsSync(path.join(hermesHome, "skills", "productivity", "memory-search"))).toBe(
+				false,
+			);
+			expect(
+				fs.existsSync(path.join(curatedSkills, "productivity", "memory-search", "SKILL.md")),
+			).toBe(true);
+			expect(() =>
+				fs.mkdirSync(path.join(hermesHome, "skills", "telclaude-write-deny-canary")),
+			).toThrow();
+			for (const readOnlyPath of [
+				path.join(hermesHome, "skills"),
+				path.join(hermesHome, ".no-bundled-skills"),
+				curatedSkills,
+				path.join(curatedSkills, "productivity", "memory-search"),
+			]) {
+				expect(fs.statSync(readOnlyPath).mode & 0o222).toBe(0);
+			}
+			expect(manifest).toMatchObject({
+				rawCredentialPolicy: "relay-owned-only",
+				mcpTransportTokenBinding: "runtime-env-reference",
+				mcpTransportTokenLocation: "process-env:not-HERMES_HOME",
+				remainingRuntimeTokenCustody: "openai-codex-auth-store-peer-bound-compat",
+			});
+
+			const accessToken = auth.credential_pool["openai-codex"][0]?.access_token;
+			expect(accessToken).toMatch(/^tc-openai-codex-relay-v1\./);
+			expect(
+				verifyOpenAiCodexPeerBoundProxyToken(accessToken ?? null, {
+					secret: codexRootToken,
+					peerAddress: "127.0.0.1",
+				}),
+			).toMatchObject({ ok: true, tokenScope: "run" });
+			expect(
+				verifyOpenAiCodexPeerBoundProxyToken(accessToken ?? null, {
+					secret: codexRootToken,
+					peerAddress: "172.30.92.99",
+				}),
+			).toMatchObject({ ok: false, reason: "peer address mismatch" });
+		} finally {
+			relayServer.close();
+			resetOpenAiCodexProxyState();
+			if (prevCodex === undefined) delete process.env.TELCLAUDE_OPENAI_CODEX_PROXY_TOKEN;
+			else process.env.TELCLAUDE_OPENAI_CODEX_PROXY_TOKEN = prevCodex;
+			if (prevMcp === undefined) delete process.env.TELCLAUDE_HERMES_MCP_RELAY_TOKEN;
+			else process.env.TELCLAUDE_HERMES_MCP_RELAY_TOKEN = prevMcp;
+			if (prevPeers === undefined) delete process.env.TELCLAUDE_HERMES_LIVE_MCP_ALLOWED_PEERS;
+			else process.env.TELCLAUDE_HERMES_LIVE_MCP_ALLOWED_PEERS = prevPeers;
 		}
-		expect(manifest).toMatchObject({
-			rawCredentialPolicy: "relay-owned-only",
-			mcpTransportTokenBinding: "runtime-env-reference",
-			mcpTransportTokenLocation: "process-env:not-HERMES_HOME",
-			remainingRuntimeTokenCustody: "openai-codex-auth-store-peer-bound-compat",
-		});
+	});
 
-		const accessToken = auth.credential_pool["openai-codex"][0]?.access_token;
-		expect(accessToken).toMatch(/^tc-openai-codex-relay-v1\./);
-		expect(
-			verifyOpenAiCodexPeerBoundProxyToken(accessToken, {
-				secret: codexRootToken,
-				peerAddress,
-			}),
-		).toMatchObject({ ok: true, tokenScope: "run" });
-		expect(
-			verifyOpenAiCodexPeerBoundProxyToken(accessToken, {
-				secret: codexRootToken,
-				peerAddress: "172.30.92.99",
-			}),
-		).toMatchObject({ ok: false, reason: "peer address mismatch" });
+	it("fails closed if TELCLAUDE_OPENAI_CODEX_PROXY_TOKEN master secret is passed into Hermes env", async () => {
+		tempRoot = fs.mkdtempSync("/tmp/hermes-entrypoint-profile-");
+		const sourceSkills = path.join(tempRoot, "source-skills");
+		const skillDir = path.join(sourceSkills, "productivity", "memory-search");
+		const allowlistPath = path.join(tempRoot, "allowlist");
+		const hermesHome = path.join(tempRoot, "home");
+		const curatedSkills = path.join(tempRoot, "curated");
+
+		fs.mkdirSync(skillDir, { recursive: true });
+		fs.writeFileSync(path.join(skillDir, "SKILL.md"), "---\nname: memory-search\n---\n");
+		fs.writeFileSync(allowlistPath, "productivity/memory-search\n");
+
+		let stderr = "";
+		try {
+			await execFileAsync("sh", [entrypointPath, "provision-profile-only"], {
+				cwd: repoRoot,
+				env: {
+					...process.env,
+					HERMES_HOME: hermesHome,
+					HERMES_INFERENCE_PROVIDER: "openai-codex",
+					HERMES_INFERENCE_MODEL: "gpt-5.5",
+					HERMES_CODEX_BASE_URL: relayProxyUrl,
+					TELCLAUDE_OPENAI_CODEX_PROXY_TOKEN: "master-hmac-secret-must-be-rejected",
+					TELCLAUDE_HERMES_MCP_URL: mcpRelayUrl,
+					TELCLAUDE_HERMES_MCP_RELAY_TOKEN: "mcp-token",
+					TELCLAUDE_HERMES_SKILL_ALLOWLIST: allowlistPath,
+					TELCLAUDE_HERMES_SOURCE_SKILLS_DIR: sourceSkills,
+					TELCLAUDE_HERMES_CURATED_BUNDLED_SKILLS: curatedSkills,
+					TELCLAUDE_HERMES_SKILL_CATALOG_MOUNT: path.join(tempRoot, "absent-catalog"),
+					TELCLAUDE_HERMES_ENTRYPOINT_TEST_ALLOW_TMP_HOME: "1",
+				},
+				encoding: "utf8",
+			});
+		} catch (err) {
+			stderr = String((err as { stderr?: unknown }).stderr ?? "");
+		}
+		expect(stderr).toContain(
+			"TELCLAUDE_OPENAI_CODEX_PROXY_TOKEN master secret must not be passed to contained Hermes runtime",
+		);
 	});
 });

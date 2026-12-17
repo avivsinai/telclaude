@@ -14,13 +14,19 @@ import {
 	openAiCodexRelayProofTokenSha256,
 	signOpenAiCodexRelayProof,
 } from "./openai-codex-relay-proof.js";
-import { forwardResponseHeaders } from "./proxy-headers.js";
+import {
+	filterRequestHeaders,
+	forwardResponseHeaders,
+	readBoundedErrorBody,
+	scrubReflectedSecrets,
+} from "./proxy-headers.js";
 import { SlidingWindowRateLimiter } from "./shared-rate-limiter.js";
 
 const logger = getChildLogger({ module: "openai-codex-proxy" });
 
 export const PROXY_PREFIX = "/v1/openai-codex-proxy";
 const PROXY_PROOF_LATEST_PATH = `${PROXY_PREFIX}/_telclaude/relay-proof/latest`;
+export const PROXY_MINT_TOKEN_PATH = `${PROXY_PREFIX}/_telclaude/mint-token`;
 const PEER_BOUND_PROXY_TOKEN_PREFIX = "tc-openai-codex-relay-v1";
 export const OPENAI_CODEX_CONTAINED_RELAY_TOKEN_TTL_MS = 5 * 60_000;
 // Upper bound for an agent-requested per-job codex relay token TTL. The agent
@@ -31,7 +37,16 @@ const CODEX_ORIGIN = "https://chatgpt.com";
 const CODEX_BASE_PATH = "/backend-api/codex";
 const CODEX_VAULT_TARGET = process.env.TELCLAUDE_OPENAI_CODEX_VAULT_TARGET ?? "openai-codex";
 const PROXY_TOKEN_ENV = "TELCLAUDE_OPENAI_CODEX_PROXY_TOKEN";
+const HERMES_MCP_RELAY_TOKEN_ENV = "TELCLAUDE_HERMES_MCP_RELAY_TOKEN";
+const HERMES_ALLOWED_PEERS_ENV = "TELCLAUDE_HERMES_LIVE_MCP_ALLOWED_PEERS";
 const RATE_LIMIT_PER_MINUTE = Number(process.env.TELCLAUDE_OPENAI_CODEX_PROXY_RPM ?? 120);
+const UPSTREAM_HEADERS_TIMEOUT_MS = Number(
+	process.env.TELCLAUDE_OPENAI_CODEX_PROXY_HEADERS_TIMEOUT_MS ?? 60_000,
+);
+const UPSTREAM_STREAM_IDLE_TIMEOUT_MS = Number(
+	process.env.TELCLAUDE_OPENAI_CODEX_PROXY_IDLE_TIMEOUT_MS ?? 120_000,
+);
+const MAX_MINT_REQUEST_BODY_BYTES = 4096;
 const MODEL_RELAY_OBSERVED_PEER_HEADER = "x-telclaude-model-relay-observed-peer-address";
 const RAW_MODEL_PROVIDER_CREDENTIAL_PATTERN =
 	/\b(?:sk-ant|sk-proj|sk-[A-Za-z0-9])[A-Za-z0-9_-]{8,}\b/;
@@ -83,6 +98,8 @@ export async function handleOpenAiCodexProxyRequest(
 	req: http.IncomingMessage,
 	res: http.ServerResponse,
 ): Promise<void> {
+	rateLimiter.startCleanup();
+
 	const remoteAddress = normalizeRemoteAddress(req.socket.remoteAddress ?? null);
 	const observedPeerAddress = normalizeObservedPeerAddress(remoteAddress);
 	if (observedPeerAddress) {
@@ -100,6 +117,15 @@ export async function handleOpenAiCodexProxyRequest(
 			writeJson(res, 429, { error: "Rate limited." });
 			return;
 		}
+	}
+
+	// Bootstrap mint endpoint for contained Hermes runtimes: authenticates with
+	// TELCLAUDE_HERMES_MCP_RELAY_TOKEN + peer IP allowlist so Hermes containers
+	// NEVER hold the TELCLAUDE_OPENAI_CODEX_PROXY_TOKEN HMAC master secret.
+	const requestPath = (req.url ?? "").split("?")[0] ?? "";
+	if (requestPath === PROXY_MINT_TOKEN_PATH) {
+		await handleHermesBootstrapTokenMint(req, res, observedPeerAddress);
+		return;
 	}
 
 	const proxyToken = process.env[PROXY_TOKEN_ENV];
@@ -182,18 +208,47 @@ export async function handleOpenAiCodexProxyRequest(
 		{ method, path: normalizedPath, authSource: authHeader.source },
 		"proxying to OpenAI Codex subscription backend",
 	);
+	const injectedSecret = authHeader.value.replace(/^Bearer\s+/i, "");
+	const controller = new AbortController();
+	let timedOut = false;
+	const headersTimeoutId = setTimeout(() => {
+		timedOut = true;
+		controller.abort(new Error("Upstream headers timeout"));
+	}, UPSTREAM_HEADERS_TIMEOUT_MS);
+	headersTimeoutId.unref?.();
+
+	const onClientClose = () => {
+		if (!res.writableEnded) {
+			controller.abort(new Error("Client disconnected"));
+		}
+	};
+	res.once("close", onClientClose);
+
 	let upstream: Response;
 	try {
 		upstream = await fetch(targetUrl, {
 			method,
 			headers,
 			body: requestBody,
+			// SECURITY: Never follow redirects on authenticated upstream model calls.
+			redirect: "manual",
+			signal: controller.signal,
 			...(hasBody ? { duplex: "half" } : {}),
 		});
 	} catch (err) {
-		logger.warn({ error: String(err) }, "[openai-codex-proxy] upstream fetch failed");
-		writeJson(res, 502, { error: "Upstream request failed." });
+		res.off("close", onClientClose);
+		logger.warn(
+			{ error: scrubReflectedSecrets(String(err), [injectedSecret]) },
+			"[openai-codex-proxy] upstream fetch failed",
+		);
+		if (timedOut) {
+			writeJson(res, 504, { error: "Upstream request timed out." });
+		} else {
+			writeJson(res, 502, { error: "Upstream request failed." });
+		}
 		return;
+	} finally {
+		clearTimeout(headersTimeoutId);
 	}
 
 	res.statusCode = upstream.status;
@@ -220,17 +275,61 @@ export async function handleOpenAiCodexProxyRequest(
 			);
 		}
 	}
+
+	// SECURITY: Scrub reflected credentials from 4xx/5xx error responses before returning to client.
+	if (upstream.status >= 400) {
+		forwardResponseHeaders(upstream, res, { stripContentLength: true });
+		if (observedPeerAddress) {
+			res.setHeader(MODEL_RELAY_OBSERVED_PEER_HEADER, observedPeerAddress);
+		}
+		try {
+			const rawBody = await readBoundedErrorBody(upstream);
+			const scrubbed = scrubReflectedSecrets(rawBody, [injectedSecret, incomingToken]);
+			res.setHeader("Content-Length", Buffer.byteLength(scrubbed));
+			res.end(scrubbed);
+		} catch (err) {
+			logger.warn(
+				{ error: String(err) },
+				"[openai-codex-proxy] failed reading upstream error body",
+			);
+			if (!res.headersSent) {
+				writeJson(res, 502, { error: "Upstream response failed." });
+			} else {
+				res.end();
+			}
+		} finally {
+			res.off("close", onClientClose);
+		}
+		return;
+	}
+
 	forwardResponseHeaders(upstream, res);
 	if (observedPeerAddress) {
 		res.setHeader(MODEL_RELAY_OBSERVED_PEER_HEADER, observedPeerAddress);
 	}
 
 	if (!upstream.body) {
+		res.off("close", onClientClose);
 		res.end();
 		return;
 	}
 
 	const nodeStream = Readable.fromWeb(upstream.body as import("stream/web").ReadableStream);
+	// Idle watchdog: aborts only if the SSE stream stalls completely.
+	let idleTimer: ReturnType<typeof setTimeout> | null = null;
+	const resetIdleTimer = () => {
+		if (idleTimer) clearTimeout(idleTimer);
+		if (UPSTREAM_STREAM_IDLE_TIMEOUT_MS > 0 && Number.isFinite(UPSTREAM_STREAM_IDLE_TIMEOUT_MS)) {
+			idleTimer = setTimeout(() => {
+				controller.abort(new Error("Upstream stream idle timeout"));
+				nodeStream.destroy(new Error("Upstream stream idle timeout"));
+			}, UPSTREAM_STREAM_IDLE_TIMEOUT_MS);
+			idleTimer.unref?.();
+		}
+	};
+	resetIdleTimer();
+	nodeStream.on("data", resetIdleTimer);
+
 	try {
 		await pipeline(nodeStream, res);
 	} catch (err) {
@@ -240,7 +339,137 @@ export async function handleOpenAiCodexProxyRequest(
 		} else {
 			res.end();
 		}
+	} finally {
+		if (idleTimer) clearTimeout(idleTimer);
+		res.off("close", onClientClose);
 	}
+}
+
+async function handleHermesBootstrapTokenMint(
+	req: http.IncomingMessage,
+	res: http.ServerResponse,
+	observedPeerAddress: string | undefined,
+): Promise<void> {
+	if (req.method !== "POST") {
+		writeJson(res, 405, { error: "Method not allowed." });
+		return;
+	}
+	if (!observedPeerAddress) {
+		writeJson(res, 403, { error: "Forbidden." });
+		return;
+	}
+	const allowedPeersRaw = process.env[HERMES_ALLOWED_PEERS_ENV]?.trim();
+	if (!allowedPeersRaw) {
+		logger.warn(
+			{ observedPeerAddress },
+			"[openai-codex-proxy] blocked Hermes token mint because TELCLAUDE_HERMES_LIVE_MCP_ALLOWED_PEERS is not configured",
+		);
+		writeJson(res, 403, { error: "Forbidden." });
+		return;
+	}
+	const allowedPeers = new Set(
+		allowedPeersRaw
+			.split(",")
+			.map((entry) => normalizeObservedPeerAddress(entry))
+			.filter((entry): entry is string => Boolean(entry)),
+	);
+	if (allowedPeers.size === 0 || !allowedPeers.has(observedPeerAddress)) {
+		logger.warn(
+			{ observedPeerAddress },
+			"[openai-codex-proxy] blocked Hermes token mint from non-allowlisted peer",
+		);
+		writeJson(res, 403, { error: "Forbidden." });
+		return;
+	}
+
+	const expectedMcpToken = process.env[HERMES_MCP_RELAY_TOKEN_ENV]?.trim();
+	if (!expectedMcpToken) {
+		logger.warn(
+			"[openai-codex-proxy] Hermes token mint requested but TELCLAUDE_HERMES_MCP_RELAY_TOKEN is not configured",
+		);
+		writeJson(res, 500, { error: "Hermes relay token not configured." });
+		return;
+	}
+	const presentedToken = extractBearerToken(req.headers.authorization);
+	if (!presentedToken || !constantTimeEqual(presentedToken, expectedMcpToken)) {
+		logger.warn(
+			{ observedPeerAddress },
+			"[openai-codex-proxy] rejected Hermes token mint with invalid relay bearer",
+		);
+		writeJson(res, 401, { error: "Unauthorized." });
+		return;
+	}
+
+	const signingSecret = process.env[PROXY_TOKEN_ENV];
+	if (!signingSecret) {
+		logger.warn(
+			"[openai-codex-proxy] Hermes token mint requested but proxy signing secret is not configured",
+		);
+		writeJson(res, 500, { error: "Codex relay proxy token not configured." });
+		return;
+	}
+
+	let rawBody: Buffer;
+	try {
+		rawBody = await readRequestBodyLimited(req, MAX_MINT_REQUEST_BODY_BYTES);
+	} catch {
+		writeJson(res, 413, { error: "Request body too large." });
+		return;
+	}
+
+	let parsed: { tokenScope?: unknown; runId?: unknown; ttlMs?: unknown };
+	try {
+		parsed = JSON.parse(rawBody.toString("utf8") || "{}") as {
+			tokenScope?: unknown;
+			runId?: unknown;
+			ttlMs?: unknown;
+		};
+	} catch {
+		writeJson(res, 400, { error: "Invalid JSON." });
+		return;
+	}
+
+	const rawScope = parsed.tokenScope ?? "run";
+	if (rawScope !== "run" && rawScope !== "server") {
+		writeJson(res, 400, { error: "Invalid tokenScope." });
+		return;
+	}
+	const tokenScope: OpenAiCodexPeerBoundProxyTokenScope = rawScope;
+	const runId =
+		typeof parsed.runId === "string" && parsed.runId.trim()
+			? parsed.runId.trim()
+			: `hermes-contained-${crypto.randomUUID()}`;
+
+	const ttlMs =
+		tokenScope === "server"
+			? null
+			: Math.min(
+					Math.max(
+						typeof parsed.ttlMs === "number" && Number.isFinite(parsed.ttlMs)
+							? parsed.ttlMs
+							: OPENAI_CODEX_CONTAINED_RELAY_TOKEN_TTL_MS,
+						60_000,
+					),
+					OPENAI_CODEX_RELAY_TOKEN_MAX_TTL_MS,
+				);
+
+	const token = mintOpenAiCodexPeerBoundProxyToken({
+		secret: signingSecret,
+		peerAddress: observedPeerAddress,
+		runId,
+		tokenScope,
+		ttlMs,
+	});
+	logger.info(
+		{ observedPeerAddress, tokenScope, runId },
+		"minted peer-bound OpenAI Codex relay token for contained Hermes runtime",
+	);
+	writeJson(res, 200, {
+		token,
+		tokenScope,
+		peerAddress: observedPeerAddress,
+		expiresInMs: ttlMs,
+	});
 }
 
 function handleRelayProofRequest(
@@ -432,37 +661,16 @@ function isAllowedCodexProxyRequest(method: string, normalizedPath: string): boo
 	);
 }
 
+const CODEX_EXTRA_BLOCKED_HEADERS = new Set([
+	"chatgpt-account-id",
+	"openai-organization",
+	"openai-project",
+	"user-agent",
+	"originator",
+]);
+
 function sanitizeRequestHeaders(headers: http.IncomingHttpHeaders, authHeader: AuthHeader) {
-	const filtered: Record<string, string> = {};
-	const blocked = new Set([
-		"connection",
-		"keep-alive",
-		"proxy-authenticate",
-		"proxy-authorization",
-		"te",
-		"trailer",
-		"transfer-encoding",
-		"upgrade",
-		"host",
-		"content-length",
-		"authorization",
-		"x-api-key",
-		"accept-encoding",
-		"cookie",
-		"set-cookie",
-		"chatgpt-account-id",
-		"openai-organization",
-		"openai-project",
-		"origin",
-		"referer",
-	]);
-	for (const [key, value] of Object.entries(headers)) {
-		if (!key) continue;
-		const lower = key.toLowerCase();
-		if (blocked.has(lower)) continue;
-		if (value === undefined) continue;
-		filtered[key] = Array.isArray(value) ? value.join(",") : value;
-	}
+	const filtered = filterRequestHeaders(headers, CODEX_EXTRA_BLOCKED_HEADERS);
 	filtered[authHeader.name] = authHeader.value;
 	if (authHeader.extraHeaders) {
 		for (const [key, value] of Object.entries(authHeader.extraHeaders)) {
@@ -484,10 +692,12 @@ function extractBearerToken(headerValue: string | string[] | undefined): string 
 	const raw = singleHeaderValue(headerValue);
 	if (!raw) return null;
 	const trimmed = raw.trim();
-	if (!trimmed) return null;
-	const match = trimmed.match(/^Bearer\s+(.+)$/i);
-	if (!match) return null;
-	return match[1]?.trim() ?? null;
+	if (trimmed.length < 7) return null;
+	if (trimmed.slice(0, 6).toLowerCase() !== "bearer") return null;
+	const sep = trimmed.charCodeAt(6);
+	if (sep !== 0x20 && sep !== 0x09) return null;
+	const token = trimmed.slice(7).trim();
+	return token.length > 0 ? token : null;
 }
 
 function singleHeaderValue(headerValue: string | string[] | undefined): string | null {

@@ -36,17 +36,12 @@ describe("Tailscale broker Serve overlay", () => {
 		expect(overlay).not.toContain("docker.sock");
 	});
 
-	it("wires the overlay into William Deploy and leaves GitHub-hosted Verify off the socket", () => {
+	it("leaves GitHub-hosted Verify off the tailscaled socket and delegates deploy to GitOps", () => {
 		const workflow = readDockerFile(".github/workflows/ci.yml");
-		const deployStart = workflow.indexOf("  deploy:");
-		expect(deployStart).toBeGreaterThan(-1);
-		const deployJob = workflow.slice(deployStart);
-		const verifyStart = workflow.indexOf("  verify:");
-		const verifyJob = verifyStart < 0 ? "" : workflow.slice(verifyStart, deployStart);
 
-		expect(deployJob).toContain("-f docker-compose.tailscale-broker.yml");
-		expect(deployJob).toContain("-f docker-compose.browser.yml -f docker-compose.tailscale-broker.yml");
-		expect(verifyJob).not.toContain("docker-compose.tailscale-broker.yml");
+		expect(workflow).toContain("  verify:");
+		expect(workflow).not.toContain("docker-compose.tailscale-broker.yml");
+		expect(workflow).not.toContain("self-hosted");
 	});
 
 	it("allows the relay AppArmor profile to connect to tailscaled.sock", () => {

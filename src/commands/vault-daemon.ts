@@ -38,6 +38,9 @@ export function registerVaultDaemonCommand(program: Command): void {
 				});
 
 				console.log(`Vault daemon listening on ${handle.socketPath}`);
+				for (const scopedPath of handle.scopedSocketPaths) {
+					console.log(`Vault daemon scoped socket listening on ${scopedPath}`);
+				}
 
 				await runDaemon({
 					onShutdown: async () => {

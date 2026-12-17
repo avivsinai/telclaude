@@ -2,7 +2,8 @@
  * Tests for vault store encryption and persistence.
  */
 
-import { mkdirSync, rmSync, statSync } from "node:fs";
+import { createCipheriv, randomBytes, scryptSync } from "node:crypto";
+import { mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
@@ -289,5 +290,163 @@ describe("VaultStore", () => {
 
 		const entry = await store.get("http", "local-service.lan:8080");
 		expect(entry?.scheme).toBe("http");
+	});
+
+	it("fails closed on corrupted vault.json without overwriting or returning empty vault", async () => {
+		const store = new VaultStore({
+			filePath: TEST_FILE,
+			encryptionKey: TEST_KEY,
+		});
+		await store.store("http", "api.keep.com", { type: "bearer", token: "must-not-vanish" });
+
+		// Corrupt vault.json
+		const corruptBytes = "{ not valid json !!!";
+		writeFileSync(TEST_FILE, corruptBytes, "utf8");
+
+		const reader = new VaultStore({
+			filePath: TEST_FILE,
+			encryptionKey: TEST_KEY,
+		});
+		await expect(reader.get("http", "api.keep.com")).rejects.toThrow(/Vault file corrupted/i);
+		await expect(
+			reader.store("http", "api.new.com", { type: "bearer", token: "should-not-overwrite" }),
+		).rejects.toThrow(/Vault file corrupted/i);
+
+		// Original corrupt file must remain intact on disk for manual recovery
+		expect(readFileSync(TEST_FILE, "utf8")).toBe(corruptBytes);
+	});
+
+	it("binds AES-256-GCM AAD (v2) to storage key and salt, preventing cross-key swap and downgrade", async () => {
+		const store = new VaultStore({
+			filePath: TEST_FILE,
+			encryptionKey: TEST_KEY,
+		});
+		await store.store("http", "api.alpha.com", { type: "bearer", token: "alpha-secret" });
+		await store.store("http", "api.beta.com", { type: "bearer", token: "beta-secret" });
+
+		const raw = JSON.parse(readFileSync(TEST_FILE, "utf8")) as {
+			version: number;
+			salt: string;
+			entries: Record<string, { v?: number; iv: string; data: string; tag: string }>;
+		};
+		expect(raw.entries["http:api.alpha.com"]?.v).toBe(2);
+		expect(raw.entries["http:api.beta.com"]?.v).toBe(2);
+
+		// 1. Cross-key swap of v2 ciphertext must fail AAD authentication
+		const swapped = structuredClone(raw);
+		swapped.entries["http:api.beta.com"] = swapped.entries["http:api.alpha.com"];
+		writeFileSync(TEST_FILE, JSON.stringify(swapped, null, 2), "utf8");
+
+		const swappedStore = new VaultStore({ filePath: TEST_FILE, encryptionKey: TEST_KEY });
+		expect(await swappedStore.get("http", "api.beta.com")).toBeNull();
+
+		// 2. Downgrade attack (stripping v: 2) must fail GCM authentication
+		const downgraded = structuredClone(raw);
+		delete downgraded.entries["http:api.alpha.com"].v;
+		writeFileSync(TEST_FILE, JSON.stringify(downgraded, null, 2), "utf8");
+
+		const downgradedStore = new VaultStore({ filePath: TEST_FILE, encryptionKey: TEST_KEY });
+		expect(await downgradedStore.get("http", "api.alpha.com")).toBeNull();
+	});
+
+	it("reads legacy v1 entries transparently, rejects v1 cross-key swap, and upgrades to v2 on write", async () => {
+		// Construct a genuine legacy v1 vault file (no `v` field, no AAD)
+		const salt = randomBytes(16);
+		const saltB64 = salt.toString("base64");
+		const key = scryptSync(TEST_KEY, salt, 32);
+		const encryptV1 = (plaintext: string) => {
+			const iv = randomBytes(12);
+			const cipher = createCipheriv("aes-256-gcm", key, iv);
+			const data = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
+			return {
+				iv: iv.toString("base64"),
+				data: data.toString("base64"),
+				tag: cipher.getAuthTag().toString("base64"),
+			};
+		};
+
+		const legacyEntry = {
+			protocol: "http",
+			target: "api.legacy.com",
+			credential: { type: "bearer", token: "legacy-token-123" },
+			createdAt: new Date().toISOString(),
+		};
+		const legacyCiphertext = encryptV1(JSON.stringify(legacyEntry));
+
+		writeFileSync(
+			TEST_FILE,
+			JSON.stringify(
+				{
+					version: 1,
+					salt: saltB64,
+					entries: {
+						"http:api.legacy.com": legacyCiphertext,
+						// Swapped copy placed under a different target key
+						"http:api.imposter.com": legacyCiphertext,
+					},
+				},
+				null,
+				2,
+			),
+			"utf8",
+		);
+
+		const store = new VaultStore({ filePath: TEST_FILE, encryptionKey: TEST_KEY });
+
+		// Genuine v1 entry reads transparently
+		const entry = await store.get("http", "api.legacy.com");
+		expect(entry).not.toBeNull();
+		expect(entry?.credential.type === "bearer" && entry.credential.token).toBe("legacy-token-123");
+
+		// Cross-key swapped v1 entry is rejected by protocol/target assertion
+		expect(await store.get("http", "api.imposter.com")).toBeNull();
+
+		// Writing upgrades the entry to v2 with AAD binding
+		await store.store("http", "api.legacy.com", { type: "bearer", token: "upgraded-token-456" });
+		const upgradedRaw = JSON.parse(readFileSync(TEST_FILE, "utf8")) as {
+			entries: Record<string, { v?: number }>;
+		};
+		expect(upgradedRaw.entries["http:api.legacy.com"]?.v).toBe(2);
+	});
+
+	it("enforces atomic CAS on rotateOAuth2RefreshToken using previous refreshToken", async () => {
+		const store = new VaultStore({ filePath: TEST_FILE, encryptionKey: TEST_KEY });
+		await store.store("http", "openai-codex", {
+			type: "oauth2",
+			clientId: "cid",
+			clientSecret: "csec",
+			refreshToken: "rt-1",
+			tokenEndpoint: "https://auth.openai.com/oauth/token",
+		});
+
+		// Stale expected refreshToken must be rejected (returns false, no overwrite)
+		const staleResult = await store.rotateOAuth2RefreshToken(
+			"http",
+			"openai-codex",
+			{ clientId: "cid", clientSecret: "csec", refreshToken: "rt-0" },
+			"rt-bad",
+		);
+		expect(staleResult).toBe(false);
+
+		// Matching expected refreshToken succeeds
+		const okResult = await store.rotateOAuth2RefreshToken(
+			"http",
+			"openai-codex",
+			{ clientId: "cid", clientSecret: "csec", refreshToken: "rt-1" },
+			"rt-2",
+		);
+		expect(okResult).toBe(true);
+
+		// Replaying the same rotation with old refreshToken fails CAS
+		const replayResult = await store.rotateOAuth2RefreshToken(
+			"http",
+			"openai-codex",
+			{ clientId: "cid", clientSecret: "csec", refreshToken: "rt-1" },
+			"rt-3",
+		);
+		expect(replayResult).toBe(false);
+
+		const entry = await store.get("http", "openai-codex");
+		expect(entry?.credential.type === "oauth2" && entry.credential.refreshToken).toBe("rt-2");
 	});
 });

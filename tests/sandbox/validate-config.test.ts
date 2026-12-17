@@ -315,8 +315,6 @@ TELCLAUDE_LOG_LEVEL=info
 				"${TELCLAUDE_HERMES_MCP_RELAY_TOKEN:?set relay-scoped Hermes MCP transport token}",
 			TELCLAUDE_HERMES_MCP_STARTUP_WAIT_SECONDS: `\${TELCLAUDE_HERMES_MCP_STARTUP_WAIT_SECONDS:-300}`,
 			TELCLAUDE_HERMES_MCP_URL: "http://telclaude:8793/mcp",
-			TELCLAUDE_OPENAI_CODEX_PROXY_TOKEN:
-				"${TELCLAUDE_OPENAI_CODEX_PROXY_TOKEN:?set relay-scoped OpenAI Codex proxy token}",
 			TELCLAUDE_INTERNAL_HOSTS: "telclaude",
 			TELCLAUDE_FIREWALL_SKIP_ADDITIONAL_DOMAINS: "1",
 			TELCLAUDE_HERMES_SKILL_ALLOWLIST: "/tmp/telclaude-hermes-contained-skills.allowlist",
@@ -338,8 +336,6 @@ TELCLAUDE_LOG_LEVEL=info
 				"${TELCLAUDE_HERMES_MCP_RELAY_TOKEN:?set relay-scoped Hermes MCP transport token}",
 			TELCLAUDE_HERMES_MCP_STARTUP_WAIT_SECONDS: `\${TELCLAUDE_HERMES_MCP_STARTUP_WAIT_SECONDS:-300}`,
 			TELCLAUDE_HERMES_MCP_URL: "http://telclaude:8793/mcp",
-			TELCLAUDE_OPENAI_CODEX_PROXY_TOKEN:
-				"${TELCLAUDE_OPENAI_CODEX_PROXY_TOKEN:?set relay-scoped OpenAI Codex proxy token}",
 			TELCLAUDE_INTERNAL_HOSTS: "telclaude",
 			TELCLAUDE_FIREWALL_SKIP_ADDITIONAL_DOMAINS: "1",
 			TELCLAUDE_HERMES_SKILL_ALLOWLIST: "/tmp/telclaude-hermes-social-skills.allowlist",
@@ -347,6 +343,9 @@ TELCLAUDE_LOG_LEVEL=info
 			TELCLAUDE_HERMES_SKILL_CATALOG_MOUNT: "/opt/data/telclaude-hermes-social-skill-catalog",
 			NO_COLOR: "1",
 		});
+		// SECURITY: Master Codex HMAC signing secret must NEVER be passed to contained Hermes containers.
+		expect(hermesEnv.TELCLAUDE_OPENAI_CODEX_PROXY_TOKEN).toBeUndefined();
+		expect(socialHermesEnv.TELCLAUDE_OPENAI_CODEX_PROXY_TOKEN).toBeUndefined();
 		expect(listValues(hermes, "volumes")).toEqual([
 			"./hermes-contained-entrypoint.sh:/tmp/telclaude-hermes-contained-entrypoint.sh:ro",
 			"./hermes-contained-skills.allowlist:/tmp/telclaude-hermes-contained-skills.allowlist:ro",
@@ -475,179 +474,47 @@ TELCLAUDE_LOG_LEVEL=info
 		}
 	});
 
-	it("keeps the William deploy env writer pinned to the live-MCP RFC1918 tuple", () => {
-		const workflow = fs.readFileSync(
-			path.resolve(process.cwd(), ".github/workflows/ci.yml"),
-			"utf8",
-		);
-		const step = workflowStep(workflow, "Persist William Hermes deploy keys");
-		expect(step).toContain("hermes_private_subnet='172.30.92.0/24'");
-		expect(step).toContain("hermes_social_subnet='172.30.93.0/24'");
-		expect(step).toContain('hermes_private_prefix="${hermes_private_subnet%.*}"');
-		expect(step).toContain('hermes_social_prefix="${hermes_social_subnet%.*}"');
-		expect(step).toContain('hermes_relay_ip="${hermes_private_prefix}.10"');
-		expect(step).toContain('hermes_social_relay_ip="${hermes_social_prefix}.10"');
-		expect(step).toContain('hermes_contained_ip="${hermes_private_prefix}.11"');
-		expect(step).toContain('hermes_social_ip="${hermes_social_prefix}.11"');
-		expect(step).toContain(
-			'hermes_live_mcp_additional_binds="${hermes_social_relay_ip}@telclaude-hermes-social"',
-		);
-		expect(step).toContain(
-			'hermes_live_mcp_allowed_peers="${hermes_contained_ip},${hermes_social_ip}"',
-		);
-		const required = [
-			["TELCLAUDE_HERMES_RELAY_SUBNET", "hermes_private_subnet"],
-			["TELCLAUDE_HERMES_SOCIAL_RELAY_SUBNET", "hermes_social_subnet"],
-			["TELCLAUDE_HERMES_RELAY_IP", "hermes_relay_ip"],
-			["TELCLAUDE_HERMES_SOCIAL_RELAY_IP", "hermes_social_relay_ip"],
-			["TELCLAUDE_HERMES_CONTAINED_IP", "hermes_contained_ip"],
-			["TELCLAUDE_HERMES_SOCIAL_IP", "hermes_social_ip"],
-			["TELCLAUDE_HERMES_LIVE_MCP_ENABLED", "hermes_live_mcp_enabled"],
-			["TELCLAUDE_HERMES_LIVE_MCP_ADMIN_ENABLED", "hermes_live_mcp_admin_enabled"],
-			["TELCLAUDE_HERMES_LIVE_MCP_HOST", "hermes_relay_ip"],
-			["TELCLAUDE_HERMES_LIVE_MCP_ADDITIONAL_BINDS", "hermes_live_mcp_additional_binds"],
-			["TELCLAUDE_HERMES_LIVE_MCP_ALLOWED_PEERS", "hermes_live_mcp_allowed_peers"],
-			["TELCLAUDE_HERMES_SERVED_MCP_OFF_DOMAIN_PEER_IP", "hermes_social_ip"],
-		] as const;
-		const shellPattern = step.match(/shell_key_pattern='([^']+)'/)?.[1] ?? "";
-		const composePattern = step.match(/compose_key_pattern='([^']+)'/)?.[1] ?? "";
-		expect(step).toContain("compose_profiles='whatsapp'");
-		expect(shellPattern).toContain("COMPOSE_PROFILES");
-		expect(composePattern).toContain("COMPOSE_PROFILES");
-		expect(step).toContain('printf \'export COMPOSE_PROFILES=%q\\n\' "$compose_profiles"');
-		expect(step).toContain('printf \'COMPOSE_PROFILES=%s\\n\' "$compose_profiles"');
+	it("isolates google-services onto a dedicated scoped vault socket and hardens tmpfs/socket modes", () => {
+		for (const relativePath of ["docker/docker-compose.yml", "docker/docker-compose.deploy.yml"]) {
+			const compose = fs.readFileSync(path.resolve(process.cwd(), relativePath), "utf8");
+			const vault = serviceBlock(compose, "vault");
+			const vaultEnv = envMap(listValues(vault, "environment"));
+			const vaultVolumes = listValues(vault, "volumes");
 
-		for (const [key, variable] of required) {
-			const suffix = key.replace("TELCLAUDE_HERMES_", "");
-			expect(shellPattern).toContain(suffix);
-			expect(composePattern).toContain(suffix);
-			expect(step).toContain(`printf 'export ${key}=%s\\n' "$${variable}"`);
-			expect(step).toContain(`printf '${key}=%s\\n' "$${variable}"`);
+			expect(vaultEnv.TELCLAUDE_VAULT_SOCKET_MODE, relativePath).toBe(
+				"${TELCLAUDE_VAULT_SOCKET_MODE:-0600}",
+			);
+			expect(vaultEnv.TELCLAUDE_VAULT_GOOGLE_SOCKET, relativePath).toBe(
+				"/run/vault-google/vault.sock",
+			);
+			expect(vaultVolumes, relativePath).toContain("vault-google-socket:/run/vault-google:rw");
+
+			for (const volumeKey of ["totp-socket", "vault-socket", "vault-google-socket"]) {
+				const volBlock = topLevelChildBlock(compose, "volumes", volumeKey);
+				expect(volBlock, `${relativePath} ${volumeKey}`).toContain(
+					"o: size=1M,uid=1000,gid=1000,mode=0700",
+				);
+			}
 		}
-		for (const [key, variable] of [
-			["TELCLAUDE_WHATSAPP_BRIDGE_SECRET", "whatsapp_bridge_secret"],
-			["TELCLAUDE_WHATSAPP_INBOUND_SECRET", "whatsapp_inbound_secret"],
-		] as const) {
-			expect(step).toContain(`${variable}="$(read_deploy_env ${key} || true)"`);
-			expect(step).toContain(`[ -n "$${variable}" ] || ${variable}="$(openssl rand -hex 32)"`);
-			expect(step).toContain(`printf 'export ${key}=%q\\n' "$${variable}"`);
-			expect(step).toContain(`printf '${key}=%s\\n' "$${variable}"`);
-		}
-		expect(shellPattern).toContain("TELCLAUDE_WHATSAPP_(BRIDGE_SECRET|INBOUND_SECRET)");
-		expect(composePattern).toContain("TELCLAUDE_WHATSAPP_(BRIDGE_SECRET|INBOUND_SECRET)");
-		expect(step).not.toContain("LIVE_MCP_ENABLED=0");
-		expect(step).not.toContain("192.0.2.10");
-		expect(step).not.toContain("192.0.3.10");
-		expect(step).not.toContain("172.30.92.10");
-		expect(step).not.toContain("172.30.93.10");
-		expect(step).not.toContain("172.30.92.11");
-		expect(step).not.toContain("172.30.93.11");
-	});
 
-	it("starts the William WhatsApp bridge profile and health-gates the sidecar", () => {
-		const workflow = fs.readFileSync(
-			path.resolve(process.cwd(), ".github/workflows/ci.yml"),
+		// google-services must mount ONLY vault-google-socket and NEVER vault-socket
+		const mainCompose = fs.readFileSync(
+			path.resolve(process.cwd(), "docker/docker-compose.yml"),
 			"utf8",
 		);
-		const hookStep = workflowStep(workflow, "Install William post-deploy health gate");
-		const deployStep = workflowStep(workflow, "Build and deploy");
+		const googleServices = serviceBlock(mainCompose, "google-services");
+		const googleEnv = envMap(listValues(googleServices, "environment"));
+		const googleVolumes = listValues(googleServices, "volumes");
+		expect(googleEnv.TELCLAUDE_VAULT_SOCKET).toBe("/run/vault-google/vault.sock");
+		expect(googleVolumes).toContain("vault-google-socket:/run/vault-google:ro");
+		expect(googleVolumes).not.toContain("vault-socket:/run/vault:ro");
 
-		expect(hookStep).toContain("compose_profiles=(--profile whatsapp)");
-		expect(hookStep).toContain("telclaude-whatsapp-bridge");
-		expect(hookStep).toContain('docker compose "${compose_files[@]}" "${compose_profiles[@]}" ps');
-		expect(deployStep).toContain(
-			"export TELCLAUDE_WHATSAPP_BRIDGE_IMAGE=telclaude-whatsapp-bridge:latest",
-		);
-		expect(
-			deployStep.indexOf(
-				"export TELCLAUDE_WHATSAPP_BRIDGE_IMAGE=telclaude-whatsapp-bridge:latest",
-			),
-		).toBeLessThan(deployStep.indexOf("./docker/build.sh"));
-		expect(deployStep).toContain("compose_profiles=(--profile whatsapp)");
-		expect(deployStep).toContain("telclaude-whatsapp-bridge");
-		expect(deployStep).toContain(
-			'docker compose "${compose_files[@]}" "${compose_profiles[@]}" down --remove-orphans',
-		);
-		expect(deployStep).toContain(
-			'docker compose "${compose_files[@]}" "${compose_profiles[@]}" up -d --remove-orphans --wait --wait-timeout 480',
-		);
-		expect(deployStep).toContain('whatsapp_bridge_build_ref="$(');
-		expect(deployStep).toContain("config --format json");
-		expect(deployStep).toContain(
-			'docker image inspect --format \'{{.Id}}\' "$whatsapp_bridge_build_ref"',
-		);
-		expect(deployStep).toContain(
-			'export TELCLAUDE_WHATSAPP_BRIDGE_IMAGE="$whatsapp_bridge_image_id"',
-		);
-		expect(deployStep).toContain(
-			'running_whatsapp_bridge_image_id="$(docker inspect --format \'{{.Image}}\' telclaude-whatsapp-bridge)"',
-		);
-		expect(deployStep).toContain(
-			'if [ "$running_whatsapp_bridge_image_id" != "$whatsapp_bridge_image_id" ]; then',
-		);
-		expect(deployStep).toContain("WhatsApp bridge image proof failed");
-		expect(deployStep).toContain("whatsapp_bridge_image_proof=ok");
-	});
-
-	it("repairs William reminder capability scopes before deploy", () => {
-		const workflow = fs.readFileSync(
-			path.resolve(process.cwd(), ".github/workflows/ci.yml"),
+		// AppArmor vault profile must permit the scoped google socket path
+		const vaultAppArmor = fs.readFileSync(
+			path.resolve(process.cwd(), "docker/apparmor/telclaude-vault"),
 			"utf8",
 		);
-		const repairStep = workflowStep(workflow, "Ensure William reminder capability scopes");
-		const deployStep = workflowStep(workflow, "Build and deploy");
-
-		expect(repairStep).toContain("schedule.read");
-		expect(repairStep).toContain("schedule.write");
-		expect(repairStep).toContain("JSON.parse(raw)");
-		expect(repairStep).not.toContain("require.resolve");
-		expect(repairStep).not.toContain("JSON5");
-		expect(repairStep).toContain('repair_js="$(mktemp)"');
-		expect(repairStep).toContain('${label}_schedule_scope=');
-		expect(repairStep).toContain('node "$repair_js" "$HOME/telclaude/docker/telclaude.json" "host_policy"');
-		expect(repairStep).toContain('"live_policy"');
-		expect(repairStep).toContain("live_policy_schedule_scope=skip reason=container_not_running");
-		expect(repairStep).toContain(
-			'docker exec -i -u 0 -w /app telclaude node - "/data/telclaude.json" "live_policy" < "$repair_js"',
-		);
-		expect(repairStep).toContain("reason=no_explicit_capabilityScopes");
-		expect(repairStep).toContain("pre-schedule-scope");
-		expect(repairStep).toContain("fs.copyFileSync(configPath, backupPath");
-		expect(repairStep).toContain("fs.writeFileSync(configPath");
-		expect(repairStep).not.toContain("renameSync");
-		expect(repairStep).not.toContain("tmpPath");
-		expect(workflow.indexOf(repairStep)).toBeLessThan(workflow.indexOf(deployStep));
-	});
-
-	it("runs official Hermes verify-live runtime gates from the William deploy context", () => {
-		const workflow = fs.readFileSync(
-			path.resolve(process.cwd(), ".github/workflows/ci.yml"),
-			"utf8",
-		);
-		const setupStep = workflowStep(workflow, "Setup Node.js for deploy verification");
-		const installStep = workflowStep(workflow, "Install deploy verification dependencies");
-		const buildStep = workflowStep(workflow, "Build and deploy");
-		const verifyStep = workflowStep(workflow, "Verify live Hermes runtime gates");
-
-		expect(setupStep).toMatch(/uses: actions\/setup-node@[0-9a-f]{40}\s/);
-		expect(setupStep).toContain("node-version: 22");
-		expect(installStep).toContain("corepack enable");
-		expect(installStep).toContain(
-			'package_manager="$(node -p "require(\'./package.json\').packageManager")"',
-		);
-		expect(installStep).toContain('corepack prepare "$package_manager" --activate');
-		expect(installStep).toContain("pnpm install --frozen-lockfile");
-		expect(verifyStep).toContain(
-			"pnpm --silent dev hermes verify-live --json --skip-mcp --skip-turn --timeout-ms 120000",
-		);
-		expect(verifyStep).toContain("verify_live_runtime_status=");
-		expect(verifyStep).toContain("telclaude.hermes.verify-live.v1");
-		expect(verifyStep).toContain("findVerifyLiveReport");
-		expect(verifyStep).toContain("verify-live report JSON with expected schemaVersion was not found");
-		expect(verifyStep).toContain("verify-live runtime output");
-		expect(verifyStep).not.toContain("--skip-runtime-toolset");
-		expect(verifyStep).not.toContain("--skip-runtime-skill-manage");
-		expect(workflow.indexOf(buildStep)).toBeLessThan(workflow.indexOf(verifyStep));
+		expect(vaultAppArmor).toContain("/run/vault-google/** rwk,");
 	});
 
 	it("keeps the standalone Hermes CLI proof runner off host-gateway smoke paths", () => {
@@ -738,13 +605,4 @@ function envMap(entries: string[]): Record<string, string> {
 			return [entry.slice(0, separator), entry.slice(separator + 1)];
 		}),
 	);
-}
-
-function workflowStep(workflow: string, name: string): string {
-	const marker = `      - name: ${name}`;
-	const start = workflow.indexOf(marker);
-	expect(start).toBeGreaterThanOrEqual(0);
-	const rest = workflow.slice(start);
-	const next = rest.indexOf("\n      - name: ", 1);
-	return next === -1 ? rest : rest.slice(0, next);
 }

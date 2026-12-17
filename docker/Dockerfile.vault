@@ -72,7 +72,8 @@ RUN groupmod -g ${USER_GID} node \
     && mkdir -p /home/node/.telclaude/logs \
     && mkdir -p /data \
     && mkdir -p /run/vault \
-    && chown -R node:node /home/node /data /run/vault
+    && mkdir -p /run/vault-google \
+    && chown -R node:node /home/node /data /run/vault /run/vault-google
 
 # Copy built application
 WORKDIR /app
