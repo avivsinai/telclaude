@@ -237,8 +237,11 @@ class WhatsAppBridgeRuntime {
 			browser: api.Browsers.macOS("Chrome"),
 			logger: baileysLogger,
 			syncFullHistory: false,
-			getMessage: (key: { readonly remoteJid?: string; readonly id?: string }) =>
-				this.recentMessages.getMessage(key),
+			getMessage: (key: {
+				readonly remoteJid?: string;
+				readonly id?: string;
+				readonly fromMe?: boolean;
+			}) => this.recentMessages.getMessage(key),
 		});
 
 		this.socket = socket;

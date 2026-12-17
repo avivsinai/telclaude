@@ -133,6 +133,15 @@ describe("WhatsApp inbound observe", () => {
 		expect(serialized).not.toContain("@s.whatsapp.net");
 	});
 
+	it("does not return a received message for a fromMe retry key", async () => {
+		const store = createRecentInboundMessageStore();
+		const key = { remoteJid: "a@s.whatsapp.net", id: "1" };
+		store.remember({ ...key, fromMe: false }, { conversation: "received" });
+
+		expect(await store.getMessage({ ...key, fromMe: true })).toBeUndefined();
+		expect(await store.getMessage({ ...key, fromMe: false })).toEqual({ conversation: "received" });
+	});
+
 	it("returns recent plaintext for Baileys retries and evicts the oldest entry", async () => {
 		const store = createRecentInboundMessageStore(2);
 		store.remember({ remoteJid: "a@s.whatsapp.net", id: "1" }, { conversation: "one" });
