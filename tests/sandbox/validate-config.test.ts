@@ -315,8 +315,6 @@ TELCLAUDE_LOG_LEVEL=info
 				"${TELCLAUDE_HERMES_MCP_RELAY_TOKEN:?set relay-scoped Hermes MCP transport token}",
 			TELCLAUDE_HERMES_MCP_STARTUP_WAIT_SECONDS: `\${TELCLAUDE_HERMES_MCP_STARTUP_WAIT_SECONDS:-300}`,
 			TELCLAUDE_HERMES_MCP_URL: "http://telclaude:8793/mcp",
-			TELCLAUDE_OPENAI_CODEX_PROXY_TOKEN:
-				"${TELCLAUDE_OPENAI_CODEX_PROXY_TOKEN:?set relay-scoped OpenAI Codex proxy token}",
 			TELCLAUDE_INTERNAL_HOSTS: "telclaude",
 			TELCLAUDE_FIREWALL_SKIP_ADDITIONAL_DOMAINS: "1",
 			TELCLAUDE_HERMES_SKILL_ALLOWLIST: "/tmp/telclaude-hermes-contained-skills.allowlist",
@@ -338,8 +336,6 @@ TELCLAUDE_LOG_LEVEL=info
 				"${TELCLAUDE_HERMES_MCP_RELAY_TOKEN:?set relay-scoped Hermes MCP transport token}",
 			TELCLAUDE_HERMES_MCP_STARTUP_WAIT_SECONDS: `\${TELCLAUDE_HERMES_MCP_STARTUP_WAIT_SECONDS:-300}`,
 			TELCLAUDE_HERMES_MCP_URL: "http://telclaude:8793/mcp",
-			TELCLAUDE_OPENAI_CODEX_PROXY_TOKEN:
-				"${TELCLAUDE_OPENAI_CODEX_PROXY_TOKEN:?set relay-scoped OpenAI Codex proxy token}",
 			TELCLAUDE_INTERNAL_HOSTS: "telclaude",
 			TELCLAUDE_FIREWALL_SKIP_ADDITIONAL_DOMAINS: "1",
 			TELCLAUDE_HERMES_SKILL_ALLOWLIST: "/tmp/telclaude-hermes-social-skills.allowlist",
@@ -347,6 +343,9 @@ TELCLAUDE_LOG_LEVEL=info
 			TELCLAUDE_HERMES_SKILL_CATALOG_MOUNT: "/opt/data/telclaude-hermes-social-skill-catalog",
 			NO_COLOR: "1",
 		});
+		// SECURITY: Master Codex HMAC signing secret must NEVER be passed to contained Hermes containers.
+		expect(hermesEnv.TELCLAUDE_OPENAI_CODEX_PROXY_TOKEN).toBeUndefined();
+		expect(socialHermesEnv.TELCLAUDE_OPENAI_CODEX_PROXY_TOKEN).toBeUndefined();
 		expect(listValues(hermes, "volumes")).toEqual([
 			"./hermes-contained-entrypoint.sh:/tmp/telclaude-hermes-contained-entrypoint.sh:ro",
 			"./hermes-contained-skills.allowlist:/tmp/telclaude-hermes-contained-skills.allowlist:ro",
@@ -514,8 +513,8 @@ TELCLAUDE_LOG_LEVEL=info
 		expect(step).toContain("compose_profiles='whatsapp'");
 		expect(shellPattern).toContain("COMPOSE_PROFILES");
 		expect(composePattern).toContain("COMPOSE_PROFILES");
-		expect(step).toContain('printf \'export COMPOSE_PROFILES=%q\\n\' "$compose_profiles"');
-		expect(step).toContain('printf \'COMPOSE_PROFILES=%s\\n\' "$compose_profiles"');
+		expect(step).toContain("printf 'export COMPOSE_PROFILES=%q\\n' \"$compose_profiles\"");
+		expect(step).toContain("printf 'COMPOSE_PROFILES=%s\\n' \"$compose_profiles\"");
 
 		for (const [key, variable] of required) {
 			const suffix = key.replace("TELCLAUDE_HERMES_", "");
@@ -559,9 +558,7 @@ TELCLAUDE_LOG_LEVEL=info
 			"export TELCLAUDE_WHATSAPP_BRIDGE_IMAGE=telclaude-whatsapp-bridge:latest",
 		);
 		expect(
-			deployStep.indexOf(
-				"export TELCLAUDE_WHATSAPP_BRIDGE_IMAGE=telclaude-whatsapp-bridge:latest",
-			),
+			deployStep.indexOf("export TELCLAUDE_WHATSAPP_BRIDGE_IMAGE=telclaude-whatsapp-bridge:latest"),
 		).toBeLessThan(deployStep.indexOf("./docker/build.sh"));
 		expect(deployStep).toContain("compose_profiles=(--profile whatsapp)");
 		expect(deployStep).toContain("telclaude-whatsapp-bridge");
@@ -574,13 +571,13 @@ TELCLAUDE_LOG_LEVEL=info
 		expect(deployStep).toContain('whatsapp_bridge_build_ref="$(');
 		expect(deployStep).toContain("config --format json");
 		expect(deployStep).toContain(
-			'docker image inspect --format \'{{.Id}}\' "$whatsapp_bridge_build_ref"',
+			"docker image inspect --format '{{.Id}}' \"$whatsapp_bridge_build_ref\"",
 		);
 		expect(deployStep).toContain(
 			'export TELCLAUDE_WHATSAPP_BRIDGE_IMAGE="$whatsapp_bridge_image_id"',
 		);
 		expect(deployStep).toContain(
-			'running_whatsapp_bridge_image_id="$(docker inspect --format \'{{.Image}}\' telclaude-whatsapp-bridge)"',
+			"running_whatsapp_bridge_image_id=\"$(docker inspect --format '{{.Image}}' telclaude-whatsapp-bridge)\"",
 		);
 		expect(deployStep).toContain(
 			'if [ "$running_whatsapp_bridge_image_id" != "$whatsapp_bridge_image_id" ]; then',
@@ -603,8 +600,10 @@ TELCLAUDE_LOG_LEVEL=info
 		expect(repairStep).not.toContain("require.resolve");
 		expect(repairStep).not.toContain("JSON5");
 		expect(repairStep).toContain('repair_js="$(mktemp)"');
-		expect(repairStep).toContain('${label}_schedule_scope=');
-		expect(repairStep).toContain('node "$repair_js" "$HOME/telclaude/docker/telclaude.json" "host_policy"');
+		expect(repairStep).toContain("${label}_schedule_scope=");
+		expect(repairStep).toContain(
+			'node "$repair_js" "$HOME/telclaude/docker/telclaude.json" "host_policy"',
+		);
 		expect(repairStep).toContain('"live_policy"');
 		expect(repairStep).toContain("live_policy_schedule_scope=skip reason=container_not_running");
 		expect(repairStep).toContain(
@@ -643,11 +642,56 @@ TELCLAUDE_LOG_LEVEL=info
 		expect(verifyStep).toContain("verify_live_runtime_status=");
 		expect(verifyStep).toContain("telclaude.hermes.verify-live.v1");
 		expect(verifyStep).toContain("findVerifyLiveReport");
-		expect(verifyStep).toContain("verify-live report JSON with expected schemaVersion was not found");
+		expect(verifyStep).toContain(
+			"verify-live report JSON with expected schemaVersion was not found",
+		);
 		expect(verifyStep).toContain("verify-live runtime output");
 		expect(verifyStep).not.toContain("--skip-runtime-toolset");
 		expect(verifyStep).not.toContain("--skip-runtime-skill-manage");
 		expect(workflow.indexOf(buildStep)).toBeLessThan(workflow.indexOf(verifyStep));
+	});
+
+	it("isolates google-services onto a dedicated scoped vault socket and hardens tmpfs/socket modes", () => {
+		for (const relativePath of ["docker/docker-compose.yml", "docker/docker-compose.deploy.yml"]) {
+			const compose = fs.readFileSync(path.resolve(process.cwd(), relativePath), "utf8");
+			const vault = serviceBlock(compose, "vault");
+			const vaultEnv = envMap(listValues(vault, "environment"));
+			const vaultVolumes = listValues(vault, "volumes");
+
+			expect(vaultEnv.TELCLAUDE_VAULT_SOCKET_MODE, relativePath).toBe(
+				"${TELCLAUDE_VAULT_SOCKET_MODE:-0600}",
+			);
+			expect(vaultEnv.TELCLAUDE_VAULT_GOOGLE_SOCKET, relativePath).toBe(
+				"/run/vault-google/vault.sock",
+			);
+			expect(vaultVolumes, relativePath).toContain("vault-google-socket:/run/vault-google:rw");
+
+			for (const volumeKey of ["totp-socket", "vault-socket", "vault-google-socket"]) {
+				const volBlock = topLevelChildBlock(compose, "volumes", volumeKey);
+				expect(volBlock, `${relativePath} ${volumeKey}`).toContain(
+					"o: size=1M,uid=1000,gid=1000,mode=0700",
+				);
+			}
+		}
+
+		// google-services must mount ONLY vault-google-socket and NEVER vault-socket
+		const mainCompose = fs.readFileSync(
+			path.resolve(process.cwd(), "docker/docker-compose.yml"),
+			"utf8",
+		);
+		const googleServices = serviceBlock(mainCompose, "google-services");
+		const googleEnv = envMap(listValues(googleServices, "environment"));
+		const googleVolumes = listValues(googleServices, "volumes");
+		expect(googleEnv.TELCLAUDE_VAULT_SOCKET).toBe("/run/vault-google/vault.sock");
+		expect(googleVolumes).toContain("vault-google-socket:/run/vault-google:ro");
+		expect(googleVolumes).not.toContain("vault-socket:/run/vault:ro");
+
+		// AppArmor vault profile must permit the scoped google socket path
+		const vaultAppArmor = fs.readFileSync(
+			path.resolve(process.cwd(), "docker/apparmor/telclaude-vault"),
+			"utf8",
+		);
+		expect(vaultAppArmor).toContain("/run/vault-google/** rwk,");
 	});
 
 	it("keeps the standalone Hermes CLI proof runner off host-gateway smoke paths", () => {

@@ -65,6 +65,13 @@ export {
 	VaultResponseSchema,
 } from "./protocol.js";
 // Server
-export { type ServerHandle, type ServerOptions, startServer } from "./server.js";
+export {
+	GOOGLE_SERVICES_VAULT_ACL,
+	type ScopedSocketConfig,
+	type ServerHandle,
+	type ServerOptions,
+	startServer,
+	type VaultSocketAcl,
+} from "./server.js";
 // Store
 export { getVaultStore, resetVaultStore, VaultStore, type VaultStoreOptions } from "./store.js";

@@ -56,7 +56,6 @@ DEST_SKILLS_DIR="${HERMES_HOME}/skills"
 CODEX_PROVIDER=${HERMES_INFERENCE_PROVIDER:-}
 CODEX_MODEL=${HERMES_INFERENCE_MODEL:-}
 CODEX_BASE_URL=${HERMES_CODEX_BASE_URL:-}
-CODEX_RELAY_TOKEN=${TELCLAUDE_OPENAI_CODEX_PROXY_TOKEN:-}
 TELCLAUDE_MCP_URL=${TELCLAUDE_HERMES_MCP_URL:-http://telclaude:8793/mcp}
 TELCLAUDE_MCP_RELAY_TOKEN=${TELCLAUDE_HERMES_MCP_RELAY_TOKEN:-}
 SKILL_CATALOG_MOUNT=${TELCLAUDE_HERMES_SKILL_CATALOG_MOUNT:-/opt/data/telclaude-hermes-skill-catalog}
@@ -208,33 +207,68 @@ if [ "$(id -u)" = "0" ]; then
 	chmod 0440 "${HERMES_HOME}/telclaude-contained-skills.allowlist" "${HERMES_HOME}/.no-bundled-skills"
 fi
 
-mint_peer_bound_codex_relay_token() {
-	secret=$1
-	token_scope=$2
-	peer_address=$(hostname -i 2>/dev/null | awk '{print $1}')
-	[ -n "$peer_address" ] || die "could not determine contained peer address for Codex relay token"
-	node - "$secret" "$peer_address" "$token_scope" <<'NODE'
-const crypto = require("node:crypto");
-const secret = process.argv[2];
-const peerAddress = process.argv[3];
-const tokenScope = process.argv[4];
-if (tokenScope !== "run" && tokenScope !== "server") {
-  throw new Error(`unsupported token scope: ${tokenScope}`);
-}
-const now = Date.now();
-const payload = {
-  version: 1,
-  tokenScope,
-  runId: `hermes-contained-${crypto.randomUUID()}`,
-  peerAddress,
-  issuedAt: now,
-  expiresAt: tokenScope === "server" ? null : now + 300000,
-  nonce: crypto.randomUUID(),
-};
-const encodedPayload = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
-const signature = crypto.createHmac("sha256", secret).update(encodedPayload).digest("base64url");
-process.stdout.write(`tc-openai-codex-relay-v1.${encodedPayload}.${signature}`);
-NODE
+fetch_peer_bound_codex_relay_token() {
+	mint_url=$1
+	mcp_token=$2
+	token_scope=$3
+	timeout_seconds=${4:-300}
+	if command -v python3 >/dev/null 2>&1; then
+		py_bin=python3
+	elif command -v python >/dev/null 2>&1; then
+		py_bin=python
+	else
+		die "python is required to fetch a peer-bound Codex relay token from the relay"
+	fi
+	"$py_bin" - "$mint_url" "$mcp_token" "$token_scope" "$timeout_seconds" <<'PY'
+import json
+import sys
+import time
+import urllib.error
+import urllib.request
+
+mint_url = sys.argv[1]
+mcp_token = sys.argv[2]
+token_scope = sys.argv[3]
+timeout_seconds = float(sys.argv[4])
+
+if token_scope not in ("run", "server"):
+    raise SystemExit(f"unsupported token scope: {token_scope}")
+
+payload = json.dumps({"tokenScope": token_scope}).encode("utf-8")
+deadline = time.monotonic() + timeout_seconds
+last_error = None
+
+while True:
+    req = urllib.request.Request(
+        mint_url,
+        data=payload,
+        headers={
+            "Authorization": f"Bearer {mcp_token}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+        token = body.get("token") if isinstance(body, dict) else None
+        if not isinstance(token, str) or not token.startswith("tc-openai-codex-relay-v1."):
+            raise SystemExit("relay returned an invalid peer-bound Codex token")
+        sys.stdout.write(token)
+        sys.exit(0)
+    except urllib.error.HTTPError as exc:
+        if 400 <= exc.code < 500:
+            raise SystemExit(f"relay rejected Codex token mint with HTTP {exc.code}")
+        last_error = f"HTTP {exc.code}"
+    except (urllib.error.URLError, OSError) as exc:
+        last_error = str(exc)
+
+    if time.monotonic() >= deadline:
+        raise SystemExit(
+            f"failed to mint peer-bound Codex relay token after {int(timeout_seconds)}s ({last_error})"
+        )
+    time.sleep(1)
+PY
 }
 
 wait_for_telclaude_mcp_relay() {
@@ -292,18 +326,15 @@ assert_generated_profile_omits_token() {
 }
 
 if [ "$CODEX_PROVIDER" = "openai-codex" ]; then
+	if [ -n "${TELCLAUDE_OPENAI_CODEX_PROXY_TOKEN:-}" ]; then
+		die "TELCLAUDE_OPENAI_CODEX_PROXY_TOKEN master secret must not be passed to contained Hermes runtime"
+	fi
 	[ -n "$CODEX_MODEL" ] || die "HERMES_INFERENCE_MODEL is required for openai-codex"
 	[ "$CODEX_BASE_URL" = "http://telclaude:8790/v1/openai-codex-proxy" ] || \
 		die "HERMES_CODEX_BASE_URL must point at the Telclaude OpenAI Codex relay proxy"
-	[ -n "$CODEX_RELAY_TOKEN" ] || die "TELCLAUDE_OPENAI_CODEX_PROXY_TOKEN is required"
 	[ -n "$TELCLAUDE_MCP_RELAY_TOKEN" ] || die "TELCLAUDE_HERMES_MCP_RELAY_TOKEN is required"
 	[ "$TELCLAUDE_MCP_URL" = "http://telclaude:8793/mcp" ] || \
 		die "TELCLAUDE_HERMES_MCP_URL must point at the Telclaude live MCP relay"
-	case "$CODEX_RELAY_TOKEN" in
-		*[!A-Za-z0-9._~+/@:=,-]*)
-			die "TELCLAUDE_OPENAI_CODEX_PROXY_TOKEN contains unsupported characters"
-			;;
-	esac
 	case "$TELCLAUDE_MCP_RELAY_TOKEN" in
 		*[!A-Za-z0-9._~+/@:=,-]*)
 			die "TELCLAUDE_HERMES_MCP_RELAY_TOKEN contains unsupported characters"
@@ -314,11 +345,26 @@ if [ "$CODEX_PROVIDER" = "openai-codex" ]; then
 			die "HERMES_INFERENCE_MODEL contains unsupported characters"
 			;;
 	esac
+	CODEX_TOKEN_MINT_URL="${CODEX_BASE_URL}/_telclaude/mint-token"
+	if [ "$PROFILE_ONLY" = "1" ] && [ "${TELCLAUDE_HERMES_ENTRYPOINT_TEST_ALLOW_TMP_HOME:-}" = "1" ] && [ -n "${TELCLAUDE_HERMES_CODEX_MINT_URL:-}" ]; then
+		case "$TELCLAUDE_HERMES_CODEX_MINT_URL" in
+			http://127.0.0.1:*/v1/openai-codex-proxy/_telclaude/mint-token)
+				CODEX_TOKEN_MINT_URL="$TELCLAUDE_HERMES_CODEX_MINT_URL"
+				;;
+			*)
+				die "invalid test Codex mint URL: $TELCLAUDE_HERMES_CODEX_MINT_URL"
+				;;
+		esac
+	fi
 	CODEX_TOKEN_SCOPE=run
 	if [ "${1:-}" = "gateway" ] && [ "${2:-}" = "run" ]; then
 		CODEX_TOKEN_SCOPE=server
 	fi
-	CODEX_PEER_BOUND_TOKEN=$(mint_peer_bound_codex_relay_token "$CODEX_RELAY_TOKEN" "$CODEX_TOKEN_SCOPE")
+	CODEX_PEER_BOUND_TOKEN=$(fetch_peer_bound_codex_relay_token \
+		"$CODEX_TOKEN_MINT_URL" \
+		"$TELCLAUDE_MCP_RELAY_TOKEN" \
+		"$CODEX_TOKEN_SCOPE" \
+		"${TELCLAUDE_HERMES_MCP_STARTUP_WAIT_SECONDS:-300}")
 
 	umask 077
 	cat > "${HERMES_HOME}/config.yaml" <<EOF
@@ -464,9 +510,8 @@ EOF
 	else
 		chmod 600 "${HERMES_HOME}/config.yaml" "${HERMES_HOME}/secret-manifest.json" "${HERMES_HOME}/auth.json"
 	fi
-	assert_generated_profile_omits_token "$CODEX_RELAY_TOKEN" "OpenAI Codex proxy root token"
 	assert_generated_profile_omits_token "$TELCLAUDE_MCP_RELAY_TOKEN" "Hermes MCP relay transport token"
-	unset TELCLAUDE_OPENAI_CODEX_PROXY_TOKEN CODEX_RELAY_TOKEN CODEX_PEER_BOUND_TOKEN CODEX_TOKEN_SCOPE TELCLAUDE_MCP_RELAY_TOKEN
+	unset CODEX_PEER_BOUND_TOKEN CODEX_TOKEN_SCOPE CODEX_TOKEN_MINT_URL TELCLAUDE_MCP_RELAY_TOKEN
 
 	if [ "$PROFILE_ONLY" = "1" ]; then
 		printf 'telclaude hermes contained entrypoint: profile provisioned at %s\n' "$HERMES_HOME"

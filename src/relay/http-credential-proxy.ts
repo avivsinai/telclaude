@@ -112,6 +112,56 @@ const rateLimiter = new SlidingWindowRateLimiter();
 const VALID_HOST_REGEX = /^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?(:\d{1,5})?$/;
 
 /**
+ * Canonicalize and validate a proxy request path.
+ *
+ * Rejects path traversal attempts (literal `..`, percent-encoded `%2e%2e`,
+ * encoded slashes `%2f`, backslashes `%5c`, NUL bytes, double-encoded variants)
+ * and normalizes via `new URL(rawPath, "https://dummy").pathname` BEFORE
+ * any `allowedPaths` allowlist regex is evaluated.
+ */
+export function canonicalizeProxyPath(rawPath: string): string | null {
+	if (!rawPath.startsWith("/")) {
+		return null;
+	}
+	// Reject raw traversal, encoded slashes, backslashes, NUL bytes, or encoded dot-dot segments
+	if (
+		rawPath.includes("..") ||
+		rawPath.includes("\\") ||
+		rawPath.includes("\0") ||
+		/%2f/i.test(rawPath) ||
+		/%5c/i.test(rawPath) ||
+		/%00/i.test(rawPath) ||
+		/(?:^|\/)(?:\.|%2e){2}(?:\/|$)/i.test(rawPath)
+	) {
+		return null;
+	}
+	// Multi-pass decode check catches double/triple-encoded traversal (e.g. %252e%252e, %252f)
+	let decoded = rawPath;
+	try {
+		for (let i = 0; i < 3; i += 1) {
+			const next = decodeURIComponent(decoded);
+			if (next === decoded) break;
+			decoded = next;
+		}
+	} catch {
+		return null;
+	}
+	if (decoded.includes("..") || decoded.includes("\\") || decoded.includes("\0")) {
+		return null;
+	}
+	let normalized: URL;
+	try {
+		normalized = new URL(rawPath, "https://dummy");
+	} catch {
+		return null;
+	}
+	if (normalized.origin !== "https://dummy") {
+		return null;
+	}
+	return normalized.pathname;
+}
+
+/**
  * Parse a proxy URL into components.
  * Input: /api.openai.com/v1/images/generations?foo=bar
  * Output: { host: "api.openai.com", path: "/v1/images/generations", query: "?foo=bar" }
@@ -128,7 +178,7 @@ function parseProxyUrl(url: string): ParsedProxyUrl | null {
 		return null;
 	}
 
-	const [, host, path] = match;
+	const [, host, rawPath] = match;
 
 	// SECURITY: Strict host validation to prevent SSRF via malformed hosts
 	// Rejects: userinfo (@), whitespace, percent encoding, invalid chars
@@ -141,8 +191,14 @@ function parseProxyUrl(url: string): ParsedProxyUrl | null {
 		return null;
 	}
 
+	// SECURITY: Canonicalize path and reject traversal BEFORE allowlist matching or upstream fetch
+	const canonicalPath = canonicalizeProxyPath(rawPath);
+	if (!canonicalPath) {
+		return null;
+	}
+
 	// Normalize to lowercase
-	return { host: host.toLowerCase(), path, query };
+	return { host: host.toLowerCase(), path: canonicalPath, query };
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -187,8 +243,15 @@ function buildAuthQuery(credential: HttpCredential, existingQuery: string): stri
 
 /**
  * Check if the request path is allowed for this credential.
+ * Canonicalizes the path and rejects traversal before testing regex patterns.
  */
 function isPathAllowed(path: string, allowedPaths?: string[]): boolean {
+	const [pathOnly] = path.split("?");
+	const canonicalPath = canonicalizeProxyPath(pathOnly ?? "");
+	if (!canonicalPath) {
+		return false;
+	}
+
 	if (!allowedPaths || allowedPaths.length === 0) {
 		return true;
 	}
@@ -199,7 +262,7 @@ function isPathAllowed(path: string, allowedPaths?: string[]): boolean {
 			// substring-match elsewhere in the path. Already-anchored patterns
 			// (starting with ^) are left untouched.
 			const anchored = pattern.startsWith("^") ? pattern : `^${pattern}`;
-			return new RegExp(anchored).test(path);
+			return new RegExp(anchored).test(canonicalPath);
 		} catch {
 			return false; // Invalid regex, skip
 		}

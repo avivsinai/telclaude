@@ -47,8 +47,9 @@ profile telclaude-vault flags=(attach_disconnected,mediate_deleted) {
   # Data directory (encrypted credentials)
   /data/** rwk,
 
-  # Unix socket for relay communication
+  # Unix sockets for relay and scoped google-services communication
   /run/vault/** rwk,
+  /run/vault-google/** rwk,
 
   # Home directory (logs)
   /home/node/.telclaude/logs/** rw,
