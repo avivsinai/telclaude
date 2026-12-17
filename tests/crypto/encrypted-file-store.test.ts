@@ -182,4 +182,23 @@ describe("EncryptedFileStore", () => {
 		expect(updated.secrets["totp:legacy"]?.v).toBe(2);
 		expect(new EncryptedFileStore(filePath, KEY).get("totp:legacy")).toBe("UPGRADED_TOTP_SECRET");
 	});
+
+	it("blocks prototype-polluting keys and Object.prototype lookups", () => {
+		const store = new EncryptedFileStore(filePath, KEY);
+
+		// Empty store must not report Object.prototype properties as existing secrets
+		expect(store.has("toString")).toBe(false);
+		expect(store.get("toString")).toBeNull();
+		expect(store.delete("toString")).toBe(false);
+		expect(store.has("constructor")).toBe(false);
+		expect(store.has("__proto__")).toBe(false);
+		expect(store.has("prototype")).toBe(false);
+
+		// Writing forbidden prototype keys must fail closed
+		for (const forbidden of ["__proto__", "constructor", "prototype", ""]) {
+			expect(() => store.store(forbidden, "evil")).toThrow("Invalid secret key");
+			expect(store.get(forbidden)).toBeNull();
+			expect(store.delete(forbidden)).toBe(false);
+		}
+	});
 });

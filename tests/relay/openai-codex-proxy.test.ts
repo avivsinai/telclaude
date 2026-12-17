@@ -510,6 +510,31 @@ describe("OpenAI Codex relay proxy", () => {
 			{ Authorization: "Bearer hermes-mcp-bootstrap-bearer" },
 		);
 		expect(wrongPeer.status).toBe(403);
+
+		// 3. Unset/empty TELCLAUDE_HERMES_LIVE_MCP_ALLOWED_PEERS must fail closed (403)
+		delete process.env.TELCLAUDE_HERMES_LIVE_MCP_ALLOWED_PEERS;
+		const unsetPeers = await makeRequest(
+			baseUrl,
+			"/v1/openai-codex-proxy/_telclaude/mint-token",
+			JSON.stringify({ tokenScope: "server" }),
+			"POST",
+			{ Authorization: "Bearer hermes-mcp-bootstrap-bearer" },
+		);
+		expect(unsetPeers.status).toBe(403);
+
+		// 4. Regression: long whitespace Authorization header must not trigger polynomial ReDoS
+		process.env.TELCLAUDE_HERMES_LIVE_MCP_ALLOWED_PEERS = "127.0.0.1";
+		const start = performance.now();
+		const redosRes = await makeRequest(
+			baseUrl,
+			"/v1/openai-codex-proxy/_telclaude/mint-token",
+			JSON.stringify({ tokenScope: "server" }),
+			"POST",
+			{ Authorization: `Bearer ${" ".repeat(12000)}x` },
+		);
+		const elapsedMs = performance.now() - start;
+		expect(redosRes.status).toBe(401);
+		expect(elapsedMs).toBeLessThan(1000);
 	});
 
 	it("strips client user-agent/originator/x-forwarded-for/Connection-nominated headers, sets redirect:manual, and scrubs 4xx/5xx secrets", async () => {

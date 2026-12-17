@@ -359,21 +359,27 @@ async function handleHermesBootstrapTokenMint(
 		return;
 	}
 	const allowedPeersRaw = process.env[HERMES_ALLOWED_PEERS_ENV]?.trim();
-	if (allowedPeersRaw) {
-		const allowedPeers = new Set(
-			allowedPeersRaw
-				.split(",")
-				.map((entry) => normalizeObservedPeerAddress(entry))
-				.filter((entry): entry is string => Boolean(entry)),
+	if (!allowedPeersRaw) {
+		logger.warn(
+			{ observedPeerAddress },
+			"[openai-codex-proxy] blocked Hermes token mint because TELCLAUDE_HERMES_LIVE_MCP_ALLOWED_PEERS is not configured",
 		);
-		if (!allowedPeers.has(observedPeerAddress)) {
-			logger.warn(
-				{ observedPeerAddress },
-				"[openai-codex-proxy] blocked Hermes token mint from non-allowlisted peer",
-			);
-			writeJson(res, 403, { error: "Forbidden." });
-			return;
-		}
+		writeJson(res, 403, { error: "Forbidden." });
+		return;
+	}
+	const allowedPeers = new Set(
+		allowedPeersRaw
+			.split(",")
+			.map((entry) => normalizeObservedPeerAddress(entry))
+			.filter((entry): entry is string => Boolean(entry)),
+	);
+	if (allowedPeers.size === 0 || !allowedPeers.has(observedPeerAddress)) {
+		logger.warn(
+			{ observedPeerAddress },
+			"[openai-codex-proxy] blocked Hermes token mint from non-allowlisted peer",
+		);
+		writeJson(res, 403, { error: "Forbidden." });
+		return;
 	}
 
 	const expectedMcpToken = process.env[HERMES_MCP_RELAY_TOKEN_ENV]?.trim();
@@ -686,10 +692,12 @@ function extractBearerToken(headerValue: string | string[] | undefined): string 
 	const raw = singleHeaderValue(headerValue);
 	if (!raw) return null;
 	const trimmed = raw.trim();
-	if (!trimmed) return null;
-	const match = trimmed.match(/^Bearer\s+(.+)$/i);
-	if (!match) return null;
-	return match[1]?.trim() ?? null;
+	if (trimmed.length < 7) return null;
+	if (trimmed.slice(0, 6).toLowerCase() !== "bearer") return null;
+	const sep = trimmed.charCodeAt(6);
+	if (sep !== 0x20 && sep !== 0x09) return null;
+	const token = trimmed.slice(7).trim();
+	return token.length > 0 ? token : null;
 }
 
 function singleHeaderValue(headerValue: string | string[] | undefined): string | null {

@@ -495,10 +495,12 @@ function extractBearerToken(headerValue: string | string[] | undefined): string 
 	const raw = Array.isArray(headerValue) ? headerValue[0] : headerValue;
 	if (!raw) return null;
 	const trimmed = raw.trim();
-	if (!trimmed) return null;
-	const match = trimmed.match(/^Bearer\s+(.+)$/i);
-	if (!match) return null;
-	return match[1]?.trim() ?? null;
+	if (trimmed.length < 7) return null;
+	if (trimmed.slice(0, 6).toLowerCase() !== "bearer") return null;
+	const sep = trimmed.charCodeAt(6);
+	if (sep !== 0x20 && sep !== 0x09) return null;
+	const token = trimmed.slice(7).trim();
+	return token.length > 0 ? token : null;
 }
 
 /**
