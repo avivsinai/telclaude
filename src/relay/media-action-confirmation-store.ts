@@ -15,10 +15,7 @@ const SHA256_REF_RE = /^sha256:[a-f0-9]{64}$/u;
 const TURN_REF_RE = /^turn_[a-f0-9]{32}$/u;
 
 export type MediaActionToolName =
-	| "tc_provider_prepare_write"
-	| "tc_schedule_create"
-	| "tc_schedule_update"
-	| "tc_schedule_cancel";
+	"tc_provider_prepare_write" | "tc_schedule_create" | "tc_schedule_update" | "tc_schedule_cancel";
 
 export type MediaConfirmationOwner = {
 	readonly actorId: string;

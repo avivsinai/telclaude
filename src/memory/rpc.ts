@@ -53,8 +53,7 @@ export type MemoryPromoteRequest = {
 };
 
 export type MemoryRpcResult<T> =
-	| { ok: true; value: T }
-	| { ok: false; status: number; error: string };
+	{ ok: true; value: T } | { ok: false; status: number; error: string };
 
 const MAX_UPDATES_PER_REQUEST = 5;
 const MAX_ID_LENGTH = 128;

@@ -81,8 +81,7 @@ export type PreparedOutboundFailureContext = {
 };
 
 export type OutboundSendFailureContext =
-	| PreparedOutboundFailureContext
-	| InvalidPreparedOutboundFailureContext;
+	PreparedOutboundFailureContext | InvalidPreparedOutboundFailureContext;
 
 /**
  * Optional sink for a connector send FAILURE. The contract {@link DeliveryReceipt}

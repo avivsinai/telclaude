@@ -64,11 +64,7 @@ export interface ValidatedConnectTarget {
 }
 
 export type BrowserConnectValidationFailureCode =
-	| "invalid-authority"
-	| "port-denied"
-	| "blocked-host"
-	| "resolution-failed"
-	| "blocked-ip";
+	"invalid-authority" | "port-denied" | "blocked-host" | "resolution-failed" | "blocked-ip";
 
 export interface BrowserConnectValidationFailure {
 	readonly code: BrowserConnectValidationFailureCode;

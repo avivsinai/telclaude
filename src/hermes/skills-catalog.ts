@@ -45,8 +45,7 @@ export type HermesSkillCatalogManifestEntry = z.infer<typeof HermesSkillCatalogM
 export type HermesSkillCatalogManifest = z.infer<typeof HermesSkillCatalogManifestSchema>;
 
 export type CatalogSkillValidation =
-	| { ok: true; name: string; description: string }
-	| { ok: false; errors: string[] };
+	{ ok: true; name: string; description: string } | { ok: false; errors: string[] };
 
 export type CatalogInstallResult = {
 	name: string;

@@ -28,11 +28,7 @@ const APPROVAL_WAIT_MS = 2 * 60 * 1000;
 const HEARTBEAT_FAILURE_WINDOW_MS = 30 * 60 * 1000;
 
 export type NudgeKind =
-	| "auth_expired"
-	| "approval_waiting"
-	| "heartbeat_failure"
-	| "provider_degraded"
-	| "digest";
+	"auth_expired" | "approval_waiting" | "heartbeat_failure" | "provider_degraded" | "digest";
 
 export interface NudgeEngine {
 	tick(): Promise<void>;

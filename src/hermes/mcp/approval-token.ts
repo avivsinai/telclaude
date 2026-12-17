@@ -232,8 +232,7 @@ const ClaimsSchema = z
 export type TelclaudeMcpSideEffectApprovalClaims = z.infer<typeof ClaimsSchema>;
 type ApprovalFailure = { ok: false; code: string; reason: string };
 type ClaimsDecodeResult =
-	| { ok: true; claims: TelclaudeMcpSideEffectApprovalClaims }
-	| ApprovalFailure;
+	{ ok: true; claims: TelclaudeMcpSideEffectApprovalClaims } | ApprovalFailure;
 
 export type TelclaudeMcpSideEffectApprovalSigner = {
 	signPayload(payload: string, prefix: string): Promise<{ type: string; signature?: string }>;
