@@ -34,6 +34,8 @@ export const OPENAI_CODEX_CONTAINED_RELAY_TOKEN_TTL_MS = 5 * 60_000;
 // mid-run); we clamp it so a token never long-outlives the job that needs it.
 export const OPENAI_CODEX_RELAY_TOKEN_MAX_TTL_MS = 15 * 60_000;
 const CODEX_ORIGIN = "https://chatgpt.com";
+// Upstream base with the path separator in the literal, so the host can never be extended.
+const CODEX_BASE_URL = "https://chatgpt.com/";
 const CODEX_BASE_PATH = "/backend-api/codex";
 const CODEX_VAULT_TARGET = process.env.TELCLAUDE_OPENAI_CODEX_VAULT_TARGET ?? "openai-codex";
 const PROXY_TOKEN_ENV = "TELCLAUDE_OPENAI_CODEX_PROXY_TOKEN";
@@ -190,7 +192,7 @@ export async function handleOpenAiCodexProxyRequest(
 		return;
 	}
 
-	const targetUrl = `${CODEX_ORIGIN}${normalizedPath}`;
+	const targetUrl = `${CODEX_BASE_URL}${normalizedPath.slice(1)}`;
 	const headers = sanitizeRequestHeaders(req.headers, authHeader);
 	const hasBody = !["GET", "HEAD"].includes(method);
 	let requestBody: Buffer | undefined;
