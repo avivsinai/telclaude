@@ -45,14 +45,10 @@ interface EncryptedEntry {
 interface EncryptedFileData {
 	/** Base64-encoded salt for key derivation (random, stored with file) */
 	salt: string;
-	secrets: Record<string, EncryptedEntry>;
+	secrets: Map<string, EncryptedEntry>;
 }
 
 const FORBIDDEN_SECRET_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-
-function createEmptySecretsMap(): Record<string, EncryptedEntry> {
-	return Object.create(null) as Record<string, EncryptedEntry>;
-}
 
 function isForbiddenSecretKey(key: string): boolean {
 	return key.length === 0 || FORBIDDEN_SECRET_KEYS.has(key);
@@ -96,39 +92,37 @@ export class EncryptedFileStore {
 	private readFile(): EncryptedFileData {
 		if (!existsSync(this.filePath)) {
 			const salt = randomBytes(16);
-			return { salt: salt.toString("base64"), secrets: createEmptySecretsMap() };
+			return { salt: salt.toString("base64"), secrets: new Map() };
 		}
 
 		try {
 			const content = readFileSync(this.filePath, "utf8");
-			const fileData = JSON.parse(content) as EncryptedFileData;
+			const parsed = JSON.parse(content) as {
+				salt?: unknown;
+				secrets?: unknown;
+			};
 
 			// Validate structure before trusting it.
 			if (
-				!fileData.salt ||
-				typeof fileData.salt !== "string" ||
-				fileData.secrets === null ||
-				typeof fileData.secrets !== "object" ||
-				Array.isArray(fileData.secrets)
+				!parsed.salt ||
+				typeof parsed.salt !== "string" ||
+				parsed.secrets === null ||
+				typeof parsed.secrets !== "object" ||
+				Array.isArray(parsed.secrets)
 			) {
 				throw new Error("Invalid encrypted file structure");
 			}
 
-			// Re-home parsed entries onto a null-prototype dictionary to block prototype pollution.
-			const safeSecrets = createEmptySecretsMap();
-			for (const [k, v] of Object.entries(fileData.secrets)) {
+			// Store entries in a Map to guarantee immunity from prototype pollution.
+			const safeSecrets = new Map<string, EncryptedEntry>();
+			for (const [k, v] of Object.entries(parsed.secrets as Record<string, EncryptedEntry>)) {
 				if (isForbiddenSecretKey(k)) {
 					continue;
 				}
-				Object.defineProperty(safeSecrets, k, {
-					value: v,
-					enumerable: true,
-					writable: true,
-					configurable: true,
-				});
+				safeSecrets.set(k, v);
 			}
 
-			return { salt: fileData.salt, secrets: safeSecrets };
+			return { salt: parsed.salt, secrets: safeSecrets };
 		} catch (err) {
 			// SECURITY: Don't silently reset on corruption - a fresh empty store
 			// would destroy every existing secret on the next write. Quarantine the
@@ -150,12 +144,16 @@ export class EncryptedFileStore {
 			}
 
 			const salt = randomBytes(16);
-			return { salt: salt.toString("base64"), secrets: createEmptySecretsMap() };
+			return { salt: salt.toString("base64"), secrets: new Map() };
 		}
 	}
 
 	private writeFile(fileData: EncryptedFileData): void {
-		const content = Buffer.from(JSON.stringify(fileData, null, 2), "utf8");
+		const serialized = {
+			salt: fileData.salt,
+			secrets: Object.fromEntries(fileData.secrets),
+		};
+		const content = Buffer.from(JSON.stringify(serialized, null, 2), "utf8");
 		const tempPath = `${this.filePath}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
 		let fd: number | null = null;
 		let renamed = false;
@@ -243,12 +241,7 @@ export class EncryptedFileStore {
 		const fileData = this.readFile();
 		const encKey = this.getEncryptionKey(fileData);
 		const aad = this.buildAad(key, fileData.salt);
-		Object.defineProperty(fileData.secrets, key, {
-			value: this.encrypt(value, encKey, aad),
-			enumerable: true,
-			writable: true,
-			configurable: true,
-		});
+		fileData.secrets.set(key, this.encrypt(value, encKey, aad));
 		this.writeFile(fileData);
 	}
 
@@ -256,8 +249,7 @@ export class EncryptedFileStore {
 	get(key: string): string | null {
 		if (isForbiddenSecretKey(key)) return null;
 		const fileData = this.readFile();
-		if (!Object.hasOwn(fileData.secrets, key)) return null;
-		const entry = fileData.secrets[key];
+		const entry = fileData.secrets.get(key);
 		if (!entry) return null;
 
 		try {
@@ -273,9 +265,8 @@ export class EncryptedFileStore {
 	delete(key: string): boolean {
 		if (isForbiddenSecretKey(key)) return false;
 		const fileData = this.readFile();
-		if (!Object.hasOwn(fileData.secrets, key)) return false;
+		if (!fileData.secrets.delete(key)) return false;
 
-		delete fileData.secrets[key];
 		this.writeFile(fileData);
 		return true;
 	}
@@ -284,6 +275,6 @@ export class EncryptedFileStore {
 	has(key: string): boolean {
 		if (isForbiddenSecretKey(key)) return false;
 		const fileData = this.readFile();
-		return Object.hasOwn(fileData.secrets, key);
+		return fileData.secrets.has(key);
 	}
 }
