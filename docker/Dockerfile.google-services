@@ -64,7 +64,8 @@ RUN groupmod -g ${USER_GID} node \
     && mkdir -p /home/node \
     && mkdir -p /data \
     && mkdir -p /run/vault \
-    && chown -R node:node /home/node /data /run/vault
+    && mkdir -p /run/vault-google \
+    && chown -R node:node /home/node /data /run/vault /run/vault-google
 
 WORKDIR /app
 COPY --from=builder --chown=node:node /build/dist ./dist
@@ -84,7 +85,7 @@ RUN node -e 'const assert = require("node:assert/strict"); \
 # Environment
 ENV NODE_ENV=production
 ENV PORT=3002
-ENV TELCLAUDE_VAULT_SOCKET=/run/vault/vault.sock
+ENV TELCLAUDE_VAULT_SOCKET=/run/vault-google/vault.sock
 ENV DATA_DIR=/data
 ENV LOG_LEVEL=info
 ENV HOME=/home/node

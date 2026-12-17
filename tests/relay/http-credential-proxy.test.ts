@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { isPathAllowed } from "../../src/relay/http-credential-proxy.js";
+import { isPathAllowed, parseProxyUrl } from "../../src/relay/http-credential-proxy.js";
 
 describe("http-credential-proxy isPathAllowed", () => {
 	it("allows any path when no allowlist is configured", () => {
@@ -62,5 +62,30 @@ describe("http-credential-proxy isPathAllowed", () => {
 		expect(isPathAllowed("/v1/images", ["(", "/v1/images"])).toBe(true);
 		// And an allowlist of only invalid patterns denies everything.
 		expect(isPathAllowed("/v1/images", ["("])).toBe(false);
+	});
+
+	describe("path traversal and canonicalization hardening", () => {
+		it("rejects dot-dot, percent-encoded dot-dot, double-encoded, encoded-slash, and backslash traversal", () => {
+			const allow = ["/v1/images"];
+			expect(isPathAllowed("/v1/images/../admin", allow)).toBe(false);
+			expect(isPathAllowed("/v1/images/%2e%2e/admin", allow)).toBe(false);
+			expect(isPathAllowed("/v1/images/%2E%2E/admin", allow)).toBe(false);
+			expect(isPathAllowed("/v1/images/%252e%252e/admin", allow)).toBe(false);
+			expect(isPathAllowed("/v1/images/%2f..%2fadmin", allow)).toBe(false);
+			expect(isPathAllowed("/v1/images/sub%2Fadmin", allow)).toBe(false);
+			expect(isPathAllowed("/v1/images\\..\\admin", allow)).toBe(false);
+		});
+
+		it("rejects traversal paths in parseProxyUrl before reaching allowedPaths", () => {
+			expect(parseProxyUrl("/api.openai.com/v1/images/../admin")).toBeNull();
+			expect(parseProxyUrl("/api.openai.com/v1/images/%2e%2e/admin")).toBeNull();
+			expect(parseProxyUrl("/api.openai.com/v1/images/%2fadmin")).toBeNull();
+			expect(parseProxyUrl("/api.openai.com/v1/images/%252e%252e/admin")).toBeNull();
+			expect(parseProxyUrl("/api.openai.com/v1/images/generations?size=1024")).toEqual({
+				host: "api.openai.com",
+				path: "/v1/images/generations",
+				query: "?size=1024",
+			});
+		});
 	});
 });

@@ -1,11 +1,8 @@
-import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import { once } from "node:events";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
-import { tmpdir } from "node:os";
-import path from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -49,6 +46,8 @@ const ORIGINAL_ENV = {
 	OPERATOR_RPC_RELAY_PRIVATE_KEY: process.env.OPERATOR_RPC_RELAY_PRIVATE_KEY,
 	OPERATOR_RPC_RELAY_PUBLIC_KEY: process.env.OPERATOR_RPC_RELAY_PUBLIC_KEY,
 	TELCLAUDE_OPENAI_CODEX_PROXY_TOKEN: process.env.TELCLAUDE_OPENAI_CODEX_PROXY_TOKEN,
+	TELCLAUDE_HERMES_MCP_RELAY_TOKEN: process.env.TELCLAUDE_HERMES_MCP_RELAY_TOKEN,
+	TELCLAUDE_HERMES_LIVE_MCP_ALLOWED_PEERS: process.env.TELCLAUDE_HERMES_LIVE_MCP_ALLOWED_PEERS,
 };
 const DEFAULT_CODEX_ACCESS_TOKEN = fakeCodexJwt("acct_123");
 
@@ -89,6 +88,8 @@ describe("OpenAI Codex relay proxy", () => {
 		restoreEnv("OPERATOR_RPC_RELAY_PRIVATE_KEY");
 		restoreEnv("OPERATOR_RPC_RELAY_PUBLIC_KEY");
 		restoreEnv("TELCLAUDE_OPENAI_CODEX_PROXY_TOKEN");
+		restoreEnv("TELCLAUDE_HERMES_MCP_RELAY_TOKEN");
+		restoreEnv("TELCLAUDE_HERMES_LIVE_MCP_ALLOWED_PEERS");
 		resetOpenAiCodexProxyState();
 		vi.unstubAllGlobals();
 	});
@@ -438,25 +439,41 @@ describe("OpenAI Codex relay proxy", () => {
 		).toMatchObject({ ok: true, runId: "gateway-run-container", tokenScope: "server" });
 	});
 
-	it("accepts peer-bound relay tokens minted by the contained entrypoint shell function", () => {
+	it("mints peer-bound tokens via /_telclaude/mint-token without giving Hermes the HMAC secret", async () => {
 		const secret = process.env.TELCLAUDE_OPENAI_CODEX_PROXY_TOKEN;
 		if (!secret) throw new Error("missing test relay proxy token secret");
+		process.env.TELCLAUDE_HERMES_MCP_RELAY_TOKEN = "hermes-mcp-bootstrap-bearer";
+		process.env.TELCLAUDE_HERMES_LIVE_MCP_ALLOWED_PEERS = "127.0.0.1";
+
+		// Entrypoint must NOT perform local HMAC signing anymore
+		const entrypoint = readFileSync("docker/hermes-contained-entrypoint.sh", "utf8");
+		expect(entrypoint).not.toContain("createHmac");
+		expect(entrypoint).toContain("fetch_peer_bound_codex_relay_token");
 
 		for (const tokenScope of ["run", "server"] as const) {
-			const token = mintEntrypointPeerBoundToken({
-				secret,
-				peerAddress: "172.30.92.11",
-				tokenScope,
-			});
-			const payload = decodePeerBoundTokenPayload(token);
+			const resp = await makeRequest(
+				baseUrl,
+				"/v1/openai-codex-proxy/_telclaude/mint-token",
+				JSON.stringify({ tokenScope }),
+				"POST",
+				{ Authorization: "Bearer hermes-mcp-bootstrap-bearer" },
+			);
+			expect(resp.status).toBe(200);
+			const body = JSON.parse(resp.body) as {
+				token: string;
+				tokenScope: string;
+				peerAddress: string;
+			};
+			expect(body.tokenScope).toBe(tokenScope);
+			expect(body.peerAddress).toBe("127.0.0.1");
 
+			const payload = decodePeerBoundTokenPayload(body.token);
 			expect(payload).toMatchObject({
 				version: 1,
 				tokenScope,
-				peerAddress: "172.30.92.11",
+				peerAddress: "127.0.0.1",
 			});
 			expect(payload.runId).toEqual(expect.stringMatching(/^hermes-contained-/));
-			expect(payload.nonce).toEqual(expect.any(String));
 			if (tokenScope === "server") {
 				expect(payload.expiresAt).toBeNull();
 			} else {
@@ -464,17 +481,132 @@ describe("OpenAI Codex relay proxy", () => {
 				expect(payload.expiresAt - payload.issuedAt).toBe(300_000);
 			}
 			expect(
-				verifyOpenAiCodexPeerBoundProxyToken(token, {
+				verifyOpenAiCodexPeerBoundProxyToken(body.token, {
 					secret,
-					peerAddress: "::ffff:172.30.92.11",
+					peerAddress: "127.0.0.1",
 					now: new Date(payload.issuedAt),
 				}),
-			).toMatchObject({
-				ok: true,
-				runId: payload.runId,
-				tokenScope,
-			});
+			).toMatchObject({ ok: true, runId: payload.runId, tokenScope });
 		}
+
+		// Negative cases on /_telclaude/mint-token:
+		// 1. Wrong MCP relay token -> 401
+		const wrongBearer = await makeRequest(
+			baseUrl,
+			"/v1/openai-codex-proxy/_telclaude/mint-token",
+			JSON.stringify({ tokenScope: "server" }),
+			"POST",
+			{ Authorization: "Bearer wrong-mcp-token" },
+		);
+		expect(wrongBearer.status).toBe(401);
+
+		// 2. Non-allowlisted peer -> 403
+		process.env.TELCLAUDE_HERMES_LIVE_MCP_ALLOWED_PEERS = "172.30.92.11,172.30.93.11";
+		const wrongPeer = await makeRequest(
+			baseUrl,
+			"/v1/openai-codex-proxy/_telclaude/mint-token",
+			JSON.stringify({ tokenScope: "server" }),
+			"POST",
+			{ Authorization: "Bearer hermes-mcp-bootstrap-bearer" },
+		);
+		expect(wrongPeer.status).toBe(403);
+
+		// 3. Unset/empty TELCLAUDE_HERMES_LIVE_MCP_ALLOWED_PEERS must fail closed (403)
+		delete process.env.TELCLAUDE_HERMES_LIVE_MCP_ALLOWED_PEERS;
+		const unsetPeers = await makeRequest(
+			baseUrl,
+			"/v1/openai-codex-proxy/_telclaude/mint-token",
+			JSON.stringify({ tokenScope: "server" }),
+			"POST",
+			{ Authorization: "Bearer hermes-mcp-bootstrap-bearer" },
+		);
+		expect(unsetPeers.status).toBe(403);
+
+		// 4. Regression: long whitespace Authorization header must not trigger polynomial ReDoS
+		process.env.TELCLAUDE_HERMES_LIVE_MCP_ALLOWED_PEERS = "127.0.0.1";
+		const start = performance.now();
+		const redosRes = await makeRequest(
+			baseUrl,
+			"/v1/openai-codex-proxy/_telclaude/mint-token",
+			JSON.stringify({ tokenScope: "server" }),
+			"POST",
+			{ Authorization: `Bearer ${" ".repeat(12000)}x` },
+		);
+		const elapsedMs = performance.now() - start;
+		expect(redosRes.status).toBe(401);
+		expect(elapsedMs).toBeLessThan(1000);
+	});
+
+	it("strips client user-agent/originator/x-forwarded-for/Connection-nominated headers, sets redirect:manual, and scrubs 4xx/5xx secrets", async () => {
+		const fetchSpy = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+			expect(init?.redirect).toBe("manual");
+			expect(init?.signal).toBeInstanceOf(AbortSignal);
+			const headers = new Headers(init?.headers);
+			expect(headers.get("user-agent")).toBe("codex_cli_rs/0.0.0 (Telclaude Relay)");
+			expect(headers.get("originator")).toBe("codex_cli_rs");
+			expect(headers.get("x-forwarded-for")).toBeNull();
+			expect(headers.get("x-hop-smuggle")).toBeNull();
+			return new Response(
+				JSON.stringify({
+					error: `Invalid token Bearer ${DEFAULT_CODEX_ACCESS_TOKEN} and sk-proj-leakedkey12345`,
+				}),
+				{ status: 401, headers: { "Content-Type": "application/json" } },
+			);
+		});
+		vi.stubGlobal("fetch", fetchSpy);
+
+		const result = await makeRequest(
+			baseUrl,
+			"/v1/openai-codex-proxy/models",
+			undefined,
+			"GET",
+			relayAuthHeaders({
+				"User-Agent": "attacker-spoofed-ua/9.9",
+				originator: "attacker-spoofed-originator",
+				"X-Forwarded-For": "203.0.113.9",
+				Connection: "keep-alive, x-hop-smuggle",
+				"x-hop-smuggle": "evil",
+			}),
+		);
+		expect(result.status).toBe(401);
+		expect(result.body).not.toContain(DEFAULT_CODEX_ACCESS_TOKEN);
+		expect(result.body).not.toContain("sk-proj-leakedkey12345");
+		expect(result.body).toContain("[REDACTED]");
+	});
+
+	it("enforces MAX_INFLIGHT before dispatching /v1/openai-codex-proxy", async () => {
+		const resolvers: Array<() => void> = [];
+		const fetchSpy = vi.fn(async () => {
+			await new Promise<void>((resolve) => {
+				resolvers.push(resolve);
+			});
+			return new Response(JSON.stringify({ data: [] }), {
+				status: 200,
+				headers: { "Content-Type": "application/json" },
+			});
+		});
+		vi.stubGlobal("fetch", fetchSpy);
+
+		const inFlight = Array.from({ length: 4 }, () =>
+			makeRequest(baseUrl, "/v1/openai-codex-proxy/models", undefined, "GET", relayAuthHeaders()),
+		);
+		await vi.waitFor(() => {
+			expect(resolvers).toHaveLength(4);
+		});
+
+		const fifth = await makeRequest(
+			baseUrl,
+			"/v1/openai-codex-proxy/models",
+			undefined,
+			"GET",
+			relayAuthHeaders(),
+		);
+		expect(fifth.status).toBe(429);
+		expect(fetchSpy).toHaveBeenCalledTimes(4);
+
+		for (const release of resolvers) release();
+		const settled = await Promise.all(inFlight);
+		expect(settled.every((r) => r.status === 200)).toBe(true);
 	});
 
 	it("rejects run-scoped peer-bound relay tokens without finite expiry", () => {
@@ -717,55 +849,6 @@ function peerBoundToken(input: { peerAddress?: string; runId: string; now?: Date
 		runId: input.runId,
 		now: input.now,
 	});
-}
-
-function mintEntrypointPeerBoundToken(input: {
-	secret: string;
-	peerAddress: string;
-	tokenScope: "run" | "server";
-}): string {
-	const tempDir = mkdtempSync(path.join(tmpdir(), "tc-entrypoint-token-parity-"));
-	try {
-		const fakeHostname = path.join(tempDir, "hostname");
-		writeFileSync(
-			fakeHostname,
-			[
-				"#!/bin/sh",
-				'if [ "$1" = "-i" ]; then',
-				'  printf "%s\\n" "$ENTRYPOINT_TEST_PEER_ADDRESS"',
-				"  exit 0",
-				"fi",
-				'exec /bin/hostname "$@"',
-				"",
-			].join("\n"),
-		);
-		chmodSync(fakeHostname, 0o755);
-
-		return execFileSync("/bin/sh", ["-s", input.secret, input.tokenScope], {
-			input: [
-				"set -eu",
-				entrypointMintFunction(),
-				'mint_peer_bound_codex_relay_token "$1" "$2"',
-				"",
-			].join("\n"),
-			encoding: "utf8",
-			env: {
-				...process.env,
-				ENTRYPOINT_TEST_PEER_ADDRESS: input.peerAddress,
-				PATH: `${tempDir}:${process.env.PATH ?? ""}`,
-			},
-		}).trim();
-	} finally {
-		rmSync(tempDir, { recursive: true, force: true });
-	}
-}
-
-function entrypointMintFunction(): string {
-	const entrypoint = readFileSync("docker/hermes-contained-entrypoint.sh", "utf8");
-	const match = entrypoint.match(/mint_peer_bound_codex_relay_token\(\) \{\n[\s\S]*?\nNODE\n\}/);
-	const mintFunction = match?.[0];
-	if (!mintFunction) throw new Error("could not extract contained entrypoint token mint function");
-	return mintFunction;
 }
 
 function decodePeerBoundTokenPayload(token: string): {

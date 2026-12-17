@@ -65,12 +65,7 @@ import { buildRuntimeSnapshot } from "../system-metadata.js";
 import { sendAdminAlert } from "../telegram/admin-alert.js";
 import { sendApprovalScopeCard } from "../telegram/cards/create-helpers.js";
 import { initCardSystem } from "../telegram/cards/init.js";
-import {
-	handleAnthropicProxyRequest,
-	handleAnthropicTokenRequest,
-	isAnthropicProxyRequest,
-	isAnthropicTokenRequest,
-} from "./anthropic-proxy.js";
+import { handleAnthropicProxyRequest, isAnthropicProxyRequest } from "./anthropic-proxy.js";
 import { buildAttachmentFilename, ensureDocumentsDir } from "./attachment-helpers.js";
 import { mintGitProxyToken } from "./git-proxy-auth.js";
 import { resolveGitProxyTokenPolicy } from "./git-proxy-policy.js";
@@ -1018,18 +1013,28 @@ export function startCapabilityServer(options: CapabilityServerOptions = {}): ht
 			return;
 		}
 
+		if (inFlight >= MAX_INFLIGHT) {
+			writeJson(res, 429, { error: "Too many in-flight requests." });
+			return;
+		}
+
 		if (isAnthropicProxyRequest(req.url)) {
-			await handleAnthropicProxyRequest(req, res);
+			inFlight += 1;
+			try {
+				await handleAnthropicProxyRequest(req, res);
+			} finally {
+				inFlight -= 1;
+			}
 			return;
 		}
 
 		if (isOpenAiCodexProxyRequest(req.url)) {
-			await handleOpenAiCodexProxyRequest(req, res);
-			return;
-		}
-
-		if (req.method === "GET" && isAnthropicTokenRequest(requestPath)) {
-			await handleAnthropicTokenRequest(req, res);
+			inFlight += 1;
+			try {
+				await handleOpenAiCodexProxyRequest(req, res);
+			} finally {
+				inFlight -= 1;
+			}
 			return;
 		}
 
@@ -1037,11 +1042,6 @@ export function startCapabilityServer(options: CapabilityServerOptions = {}): ht
 
 		if (!isMemorySnapshotGet && req.method !== "POST") {
 			writeJson(res, 405, { error: "Method not allowed." });
-			return;
-		}
-
-		if (inFlight >= MAX_INFLIGHT) {
-			writeJson(res, 429, { error: "Too many in-flight requests." });
 			return;
 		}
 

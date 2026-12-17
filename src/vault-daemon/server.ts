@@ -199,16 +199,46 @@ function parseSessionToken(token: string):
 // Server Types
 // ═══════════════════════════════════════════════════════════════════════════════
 
+export interface VaultSocketAcl {
+	/** Allowed request types. When set, any other request type is denied. */
+	allowedOps?: readonly VaultRequest["type"][];
+	/** Allowed target names for target-scoped requests. When set, any other target is denied. */
+	allowedTargets?: readonly string[];
+}
+
+export interface ScopedSocketConfig {
+	socketPath: string;
+	socketMode?: number | string;
+	acl: VaultSocketAcl;
+}
+
+/**
+ * Strict least-privilege ACL for the dedicated google-services vault socket.
+ * Allows ONLY Google OAuth2 token fetches and Ed25519 public key reads.
+ */
+export const GOOGLE_SERVICES_VAULT_ACL: VaultSocketAcl = {
+	allowedOps: ["get-token", "get-public-key"],
+	allowedTargets: ["googleapis.com"],
+};
+
 export interface ServerOptions {
 	socketPath?: string;
 	socketMode?: number | string;
 	storeOptions?: VaultStoreOptions;
+	/** Optional ACL applied to the primary socket. */
+	acl?: VaultSocketAcl;
+	/**
+	 * Optional additional scoped sockets. When omitted, automatically adds a
+	 * dedicated google-services socket if TELCLAUDE_VAULT_GOOGLE_SOCKET is set.
+	 */
+	scopedSockets?: ScopedSocketConfig[];
 }
 
 export interface ServerHandle {
 	isRunning: () => boolean;
 	stop: () => Promise<void>;
 	socketPath: string;
+	scopedSocketPaths: string[];
 }
 
 type VaultServerState = {
@@ -216,20 +246,33 @@ type VaultServerState = {
 	sockets: Set<Socket>;
 };
 
+type BoundListener = {
+	server: Server;
+	socketPath: string;
+};
+
 // ═══════════════════════════════════════════════════════════════════════════════
 // Server
 // ═══════════════════════════════════════════════════════════════════════════════
 
-/**
- * Start the vault daemon server.
- */
-export async function startServer(options: ServerOptions = {}): Promise<ServerHandle> {
-	const socketPath = options.socketPath ?? getDefaultSocketPath();
-	const socketMode = resolveSocketMode(options.socketMode);
+function resolveDefaultScopedSockets(): ScopedSocketConfig[] {
+	const googleSocket = process.env.TELCLAUDE_VAULT_GOOGLE_SOCKET?.trim();
+	if (!googleSocket) return [];
+	return [
+		{
+			socketPath: googleSocket,
+			socketMode: 0o600,
+			acl: GOOGLE_SERVICES_VAULT_ACL,
+		},
+	];
+}
 
-	// Initialize store (validates encryption key)
-	getVaultStore(options.storeOptions);
-
+async function listenOnSocket(
+	socketPath: string,
+	socketMode: number,
+	state: VaultServerState,
+	acl?: VaultSocketAcl,
+): Promise<BoundListener> {
 	// Ensure directory exists
 	const socketDir = path.dirname(socketPath);
 	fs.mkdirSync(socketDir, { recursive: true });
@@ -241,14 +284,13 @@ export async function startServer(options: ServerOptions = {}): Promise<ServerHa
 		// Ignore if doesn't exist
 	}
 
-	const state: VaultServerState = { stopping: false, sockets: new Set() };
 	const server = createServer((socket) => {
-		handleConnection(socket, state);
+		handleConnection(socket, state, acl);
 	});
 
 	return new Promise((resolve, reject) => {
 		server.on("error", (err) => {
-			logger.error({ error: String(err) }, "server error");
+			logger.error({ error: String(err), socketPath }, "server error");
 			reject(err);
 		});
 
@@ -270,22 +312,63 @@ export async function startServer(options: ServerOptions = {}): Promise<ServerHa
 					"CRITICAL: failed to apply socket permissions",
 				);
 				server.close();
+				try {
+					fs.unlinkSync(socketPath);
+				} catch {
+					// Ignore cleanup errors
+				}
 				reject(new Error(`Failed to set socket permissions: ${String(err)}`));
 				return;
 			}
 
-			// Start OAuth token cleanup timer
-			startCleanupTimer();
-
-			logger.info({ socketPath, socketMode: socketMode.toString(8) }, "vault daemon listening");
-
-			resolve({
-				isRunning: () => server.listening,
-				stop: () => stopServer(server, socketPath, state),
-				socketPath,
-			});
+			logger.info(
+				{ socketPath, socketMode: socketMode.toString(8), scoped: Boolean(acl) },
+				"vault daemon listening",
+			);
+			resolve({ server, socketPath });
 		});
 	});
+}
+
+/**
+ * Start the vault daemon server.
+ */
+export async function startServer(options: ServerOptions = {}): Promise<ServerHandle> {
+	const socketPath = options.socketPath ?? getDefaultSocketPath();
+	const socketMode = resolveSocketMode(options.socketMode);
+	const scopedConfigs = options.scopedSockets ?? resolveDefaultScopedSockets();
+
+	// Initialize store (validates encryption key)
+	getVaultStore(options.storeOptions);
+
+	const state: VaultServerState = { stopping: false, sockets: new Set() };
+	const listeners: BoundListener[] = [];
+
+	try {
+		const primary = await listenOnSocket(socketPath, socketMode, state, options.acl);
+		listeners.push(primary);
+
+		for (const scoped of scopedConfigs) {
+			const scopedMode = resolveSocketMode(scoped.socketMode ?? 0o600);
+			const bound = await listenOnSocket(scoped.socketPath, scopedMode, state, scoped.acl);
+			listeners.push(bound);
+		}
+	} catch (err) {
+		await stopServer(listeners, state);
+		throw err;
+	}
+
+	// Start OAuth token cleanup timer
+	startCleanupTimer();
+
+	const scopedSocketPaths = listeners.slice(1).map((l) => l.socketPath);
+
+	return {
+		isRunning: () => listeners.length > 0 && listeners.every((l) => l.server.listening),
+		stop: () => stopServer(listeners, state),
+		socketPath,
+		scopedSocketPaths,
+	};
 }
 
 function resolveSocketMode(rawMode?: number | string): number {
@@ -312,39 +395,40 @@ function resolveSocketMode(rawMode?: number | string): number {
 }
 
 /**
- * Stop the server and clean up.
+ * Stop all listeners and clean up.
  */
-async function stopServer(
-	server: Server,
-	socketPath: string,
-	state: VaultServerState,
-): Promise<void> {
-	return new Promise((resolve) => {
-		state.stopping = true;
+async function stopServer(listeners: BoundListener[], state: VaultServerState): Promise<void> {
+	state.stopping = true;
 
-		// Stop OAuth cleanup timer
-		stopCleanupTimer();
+	// Stop OAuth cleanup timer
+	stopCleanupTimer();
 
-		// Clear token cache
-		clearTokenCache();
+	// Clear token cache
+	clearTokenCache();
 
-		// Reset store singleton
-		resetVaultStore();
+	// Reset store singleton
+	resetVaultStore();
 
-		for (const socket of state.sockets) {
-			socket.destroy();
-		}
+	for (const socket of state.sockets) {
+		socket.destroy();
+	}
 
-		server.close(() => {
-			try {
-				fs.unlinkSync(socketPath);
-			} catch {
-				// Ignore if already removed
-			}
-			logger.info("vault daemon stopped");
-			resolve();
-		});
-	});
+	await Promise.all(
+		listeners.map(
+			({ server, socketPath }) =>
+				new Promise<void>((resolve) => {
+					server.close(() => {
+						try {
+							fs.unlinkSync(socketPath);
+						} catch {
+							// Ignore if already removed
+						}
+						resolve();
+					});
+				}),
+		),
+	);
+	logger.info("vault daemon stopped");
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -357,45 +441,79 @@ const MAX_REQUEST_SIZE = 1024 * 1024;
 /**
  * Handle a new client connection.
  */
-function handleConnection(socket: Socket, state: VaultServerState): void {
+function handleConnection(socket: Socket, state: VaultServerState, acl?: VaultSocketAcl): void {
 	const clientId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 	state.sockets.add(socket);
 	if (!state.stopping) {
 		logger.debug({ clientId }, "client connected");
 	}
 
-	let buffer = "";
+	let buffer: Buffer = Buffer.alloc(0);
+	let closed = false;
+	let queue: Promise<void> = Promise.resolve();
 
-	socket.on("data", async (data) => {
-		buffer += data.toString();
+	socket.on("data", (chunk) => {
+		if (closed) return;
+		const data = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
 
-		// SECURITY: Enforce max request size to prevent memory exhaustion
-		if (buffer.length > MAX_REQUEST_SIZE) {
-			logger.warn({ clientId, bufferSize: buffer.length }, "request too large, closing connection");
-			socket.write(`${JSON.stringify({ type: "error", error: "Request too large" })}\n`);
-			socket.end();
+		// SECURITY: Check byte length BEFORE appending to prevent memory exhaustion
+		if (buffer.length + data.length > MAX_REQUEST_SIZE) {
+			closed = true;
+			logger.warn(
+				{ clientId, bufferSize: buffer.length, incomingBytes: data.length },
+				"request too large, closing connection",
+			);
+			if (!socket.destroyed && socket.writable) {
+				socket.write(`${JSON.stringify({ type: "error", error: "Request too large" })}\n`);
+				socket.end();
+			}
 			return;
 		}
 
-		// Process complete lines (newline-delimited JSON)
-		const lines = buffer.split("\n");
-		buffer = lines.pop() ?? ""; // Keep incomplete line in buffer
+		buffer = Buffer.concat([buffer, data]);
 
-		for (const line of lines) {
-			if (!line.trim()) continue;
-
-			const response = await processLine(line, clientId);
-			socket.write(`${JSON.stringify(response)}\n`);
+		// Extract all complete newline-delimited frames synchronously before queuing
+		const lines: string[] = [];
+		let newlineIdx = buffer.indexOf(0x0a);
+		while (newlineIdx !== -1) {
+			const lineBuf = buffer.subarray(0, newlineIdx);
+			buffer = buffer.subarray(newlineIdx + 1);
+			const line = lineBuf.toString("utf8");
+			if (line.trim()) {
+				lines.push(line);
+			}
+			newlineIdx = buffer.indexOf(0x0a);
 		}
+
+		if (lines.length === 0) return;
+
+		// SECURITY: Serialize per-socket line processing so responses never interleave
+		queue = queue
+			.then(async () => {
+				for (const line of lines) {
+					if (closed || socket.destroyed) return;
+					const response = await processLine(line, clientId, acl);
+					if (!closed && !socket.destroyed && socket.writable) {
+						socket.write(`${JSON.stringify(response)}\n`);
+					}
+				}
+			})
+			.catch((err) => {
+				if (!state.stopping) {
+					logger.error({ clientId, error: String(err) }, "unexpected error processing socket line");
+				}
+			});
 	});
 
 	socket.on("error", (err) => {
+		closed = true;
 		if (!state.stopping) {
 			logger.debug({ clientId, error: String(err) }, "socket error");
 		}
 	});
 
 	socket.on("close", () => {
+		closed = true;
 		state.sockets.delete(socket);
 		if (!state.stopping) {
 			logger.debug({ clientId }, "client disconnected");
@@ -406,17 +524,21 @@ function handleConnection(socket: Socket, state: VaultServerState): void {
 /**
  * Process a single request line.
  */
-async function processLine(line: string, clientId: string): Promise<VaultResponse> {
+async function processLine(
+	line: string,
+	clientId: string,
+	acl?: VaultSocketAcl,
+): Promise<VaultResponse> {
 	try {
 		const parsed = JSON.parse(line);
 		const request = VaultRequestSchema.parse(parsed);
-		return await handleRequest(request, clientId);
+		return await handleRequest(request, clientId, acl);
 	} catch (err) {
 		// SECURITY: Never log line content - it may contain credentials
 		logger.warn({ clientId, error: String(err), lineLength: line.length }, "invalid request");
 		return {
 			type: "error",
-			error: `Invalid request: ${String(err)}`,
+			error: "Invalid request",
 		};
 	}
 }
@@ -426,51 +548,32 @@ async function processLine(line: string, clientId: string): Promise<VaultRespons
 // ═══════════════════════════════════════════════════════════════════════════════
 
 /**
- * Persist a rotated refresh token if the credential still matches.
- * SECURITY: Re-reads entry to prevent race condition (stale write / resurrect deleted cred).
- */
-async function persistRotatedRefreshToken(
-	protocol: "http",
-	target: string,
-	originalEntry: { credential: { type: "oauth2"; clientId: string; clientSecret?: string } },
-	newRefreshToken: string,
-): Promise<void> {
-	const store = getVaultStore();
-	const currentEntry = await store.get(protocol, target);
-
-	// Only update if entry still exists and matches (CAS-style check)
-	if (
-		currentEntry &&
-		currentEntry.credential.type === "oauth2" &&
-		currentEntry.credential.clientId === originalEntry.credential.clientId &&
-		currentEntry.credential.clientSecret === originalEntry.credential.clientSecret
-	) {
-		logger.info({ target }, "persisting rotated refresh token");
-		await store.store(
-			protocol,
-			target,
-			{ ...currentEntry.credential, refreshToken: newRefreshToken },
-			{
-				label: currentEntry.label,
-				scheme: currentEntry.scheme,
-				allowedPaths: currentEntry.allowedPaths,
-				rateLimitPerMinute: currentEntry.rateLimitPerMinute,
-				expiresAt: currentEntry.expiresAt,
-			},
-		);
-	} else {
-		logger.warn(
-			{ target },
-			"skipping refresh token rotation - entry changed or deleted during refresh",
-		);
-	}
-}
-
-/**
  * Handle a validated request.
  */
-async function handleRequest(request: VaultRequest, clientId: string): Promise<VaultResponse> {
+async function handleRequest(
+	request: VaultRequest,
+	clientId: string,
+	acl?: VaultSocketAcl,
+): Promise<VaultResponse> {
 	logger.debug({ clientId, requestType: request.type }, "handling request");
+
+	if (acl) {
+		if (acl.allowedOps && !acl.allowedOps.includes(request.type)) {
+			logger.warn(
+				{ clientId, requestType: request.type },
+				"blocked request: operation not permitted by socket ACL",
+			);
+			return { type: "error", error: "Forbidden: operation not permitted on this socket" };
+		}
+		if (acl.allowedTargets && "target" in request && !acl.allowedTargets.includes(request.target)) {
+			logger.warn(
+				{ clientId, requestType: request.type, target: request.target },
+				"blocked request: target not permitted by socket ACL",
+			);
+			return { type: "error", error: "Forbidden: target not permitted on this socket" };
+		}
+	}
+
 	const store = getVaultStore();
 
 	switch (request.type) {
@@ -479,9 +582,21 @@ async function handleRequest(request: VaultRequest, clientId: string): Promise<V
 		}
 
 		case "get": {
+			// SECURITY: Private Ed25519 signing keys must NEVER leave the vault.
+			if (request.protocol === "signing") {
+				logger.warn({ clientId, target: request.target }, "blocked attempt to export signing key");
+				return { type: "error", error: "Signing keys cannot be exported" };
+			}
 			const entry = await store.get(request.protocol, request.target);
 			if (!entry) {
 				return { type: "get", ok: false, error: "not_found" };
+			}
+			if (entry.credential.type === "ed25519") {
+				logger.warn(
+					{ clientId, protocol: request.protocol, target: request.target },
+					"blocked attempt to export ed25519 credential",
+				);
+				return { type: "error", error: "Signing keys cannot be exported" };
 			}
 			return { type: "get", ok: true, entry };
 		}
@@ -500,19 +615,23 @@ async function handleRequest(request: VaultRequest, clientId: string): Promise<V
 				};
 			}
 
-			const result = await getAccessToken(request.target, entry.credential);
+			const oauthCred = entry.credential;
+			const result = await getAccessToken(request.target, oauthCred, {
+				onRefreshTokenRotated: async (newRefreshToken) => {
+					await store.rotateOAuth2RefreshToken(
+						request.protocol,
+						request.target,
+						{
+							clientId: oauthCred.clientId,
+							clientSecret: oauthCred.clientSecret,
+							refreshToken: oauthCred.refreshToken,
+						},
+						newRefreshToken,
+					);
+				},
+			});
 			if (!result.ok) {
 				return { type: "get-token", ok: false, error: result.error };
-			}
-
-			// Persist rotated refresh token if provider rotated it
-			if (result.newRefreshToken) {
-				await persistRotatedRefreshToken(
-					request.protocol,
-					request.target,
-					entry as { credential: { type: "oauth2"; clientId: string; clientSecret?: string } },
-					result.newRefreshToken,
-				);
 			}
 
 			return {
@@ -609,7 +728,7 @@ async function handleRequest(request: VaultRequest, clientId: string): Promise<V
 
 		case "sign-payload": {
 			if (!isGenericPayloadSigningPrefix(request.prefix)) {
-				return { type: "error", error: `Unsupported signing prefix: ${request.prefix}` };
+				return { type: "error", error: "Unsupported signing prefix" };
 			}
 			const keys = await getOrCreateSigningKeys();
 			const message = `${request.prefix}\n${request.payload}`;
@@ -619,7 +738,7 @@ async function handleRequest(request: VaultRequest, clientId: string): Promise<V
 
 		case "verify-payload": {
 			if (!isGenericPayloadSigningPrefix(request.prefix)) {
-				return { type: "error", error: `Unsupported signing prefix: ${request.prefix}` };
+				return { type: "error", error: "Unsupported signing prefix" };
 			}
 			const keys = await getOrCreateSigningKeys();
 			const message = `${request.prefix}\n${request.payload}`;

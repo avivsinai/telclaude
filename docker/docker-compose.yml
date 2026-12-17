@@ -308,7 +308,7 @@ services:
 
     environment:
       - PORT=3002
-      - TELCLAUDE_VAULT_SOCKET=/run/vault/vault.sock
+      - TELCLAUDE_VAULT_SOCKET=/run/vault-google/vault.sock
       - DATA_DIR=/data
       - LOG_LEVEL=${TELCLAUDE_LOG_LEVEL:-info}
       - NODE_ENV=production
@@ -317,8 +317,8 @@ services:
       # JTI replay store (SQLite)
       - google-data:/data:rw
 
-      # Shared vault socket for OAuth tokens
-      - vault-socket:/run/vault:ro
+      # Dedicated scoped vault socket (ACL: get-token googleapis.com + get-public-key only)
+      - vault-google-socket:/run/vault-google:ro
 
     security_opt:
       - no-new-privileges:true
@@ -480,10 +480,10 @@ services:
 
       # Socket path (shared with relay via volume)
       - TELCLAUDE_VAULT_SOCKET=/run/vault/vault.sock
-      # Temporary compatibility mode for the external GitHub runner container.
-      # Follow-up should tighten this to 0660 with a shared group or replace the
-      # shared socket with a dedicated token endpoint.
-      - TELCLAUDE_VAULT_SOCKET_MODE=${TELCLAUDE_VAULT_SOCKET_MODE:-0666}
+      # Owner-only socket mode (0600) inside 0700 tmpfs
+      - TELCLAUDE_VAULT_SOCKET_MODE=${TELCLAUDE_VAULT_SOCKET_MODE:-0600}
+      # Dedicated least-privilege socket for google-services (get-token googleapis.com + get-public-key)
+      - TELCLAUDE_VAULT_GOOGLE_SOCKET=/run/vault-google/vault.sock
       - TELCLAUDE_DATA_DIR=/data
       - TELCLAUDE_LOG_LEVEL=${TELCLAUDE_LOG_LEVEL:-info}
 
@@ -495,6 +495,9 @@ services:
 
       # Shared socket for relay communication
       - vault-socket:/run/vault:rw
+
+      # Dedicated scoped socket for google-services sidecar
+      - vault-google-socket:/run/vault-google:rw
 
     security_opt:
       - no-new-privileges:true
@@ -530,7 +533,7 @@ services:
     restart: unless-stopped
 
     healthcheck:
-      test: ["CMD", "test", "-S", "/run/vault/vault.sock"]
+      test: ["CMD-SHELL", "test -S /run/vault/vault.sock && test -S /run/vault-google/vault.sock"]
       interval: 10s
       timeout: 5s
       retries: 3
@@ -587,7 +590,7 @@ volumes:
     driver_opts:
       type: tmpfs
       device: tmpfs
-      o: size=1M,uid=1000,gid=1000
+      o: size=1M,uid=1000,gid=1000,mode=0700
 
   # Shared Unix socket for relay ↔ vault communication
   # Uses tmpfs for better performance and automatic cleanup
@@ -597,7 +600,16 @@ volumes:
     driver_opts:
       type: tmpfs
       device: tmpfs
-      o: size=1M,uid=1000,gid=1000
+      o: size=1M,uid=1000,gid=1000,mode=0700
+
+  # Dedicated scoped Unix socket for google-services ↔ vault communication
+  vault-google-socket:
+    name: telclaude-vault-google-socket
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: size=1M,uid=1000,gid=1000,mode=0700
 
   # Shared media inbox - size capped
   media-inbox:

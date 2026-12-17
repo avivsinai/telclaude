@@ -13,12 +13,18 @@
 import { createCipheriv, createDecipheriv, randomBytes, scryptSync } from "node:crypto";
 import {
 	chmodSync,
+	closeSync,
+	constants,
 	existsSync,
+	fchmodSync,
+	fsyncSync,
 	mkdirSync,
+	openSync,
 	readFileSync,
 	renameSync,
 	statSync,
-	writeFileSync,
+	unlinkSync,
+	writeSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
 
@@ -82,12 +88,14 @@ class Mutex {
 // ═══════════════════════════════════════════════════════════════════════════════
 
 interface EncryptedVault {
-	version: 1;
+	version: 1 | 2;
 	salt: string;
 	entries: Record<string, EncryptedEntry>;
 }
 
 interface EncryptedEntry {
+	/** Entry encryption format version. Omitted or 1 = legacy (no AAD); 2 = AAD-bound. */
+	v?: 1 | 2;
 	iv: string;
 	data: string;
 	tag: string;
@@ -171,12 +179,75 @@ export class VaultStore {
 			const vault = this.readVault();
 			const key = makeStorageKey(protocol, target);
 			const encKey = this.getEncryptionKey(vault);
+			const aad = this.buildAad(key, vault.salt);
 
-			vault.entries[key] = this.encrypt(JSON.stringify(entry), encKey);
+			vault.entries[key] = this.encrypt(JSON.stringify(entry), encKey, aad);
 			this.writeVault(vault);
 		});
 
 		logger.info({ protocol, target, credentialType: credential.type }, "stored credential");
+	}
+
+	/**
+	 * Atomically rotate an OAuth2 refresh token under lock using compare-and-swap
+	 * on clientId, clientSecret, and the previous refreshToken.
+	 */
+	async rotateOAuth2RefreshToken(
+		protocol: "http",
+		target: string,
+		expected: {
+			clientId: string;
+			clientSecret?: string;
+			refreshToken: string;
+		},
+		newRefreshToken: string,
+	): Promise<boolean> {
+		return this.mutex.withLock(() => {
+			const vault = this.readVault();
+			const key = makeStorageKey(protocol, target);
+			const encrypted = vault.entries[key];
+			if (!encrypted) {
+				logger.warn(
+					{ target },
+					"skipping refresh token rotation - credential deleted during refresh",
+				);
+				return false;
+			}
+
+			const encKey = this.getEncryptionKey(vault);
+			const aad = this.buildAad(key, vault.salt);
+			const decrypted = this.decrypt(encrypted, encKey, aad);
+			const currentEntry = CredentialEntrySchema.parse(JSON.parse(decrypted));
+
+			if (
+				currentEntry.protocol !== protocol ||
+				currentEntry.target !== target ||
+				currentEntry.credential.type !== "oauth2" ||
+				currentEntry.credential.clientId !== expected.clientId ||
+				currentEntry.credential.clientSecret !== expected.clientSecret ||
+				currentEntry.credential.refreshToken !== expected.refreshToken
+			) {
+				logger.warn(
+					{ target },
+					"skipping refresh token rotation - entry changed or already rotated during refresh",
+				);
+				return false;
+			}
+
+			const updatedEntry: CredentialEntry = {
+				...currentEntry,
+				credential: {
+					...currentEntry.credential,
+					refreshToken: newRefreshToken,
+				},
+			};
+			CredentialEntrySchema.parse(updatedEntry);
+
+			vault.entries[key] = this.encrypt(JSON.stringify(updatedEntry), encKey, aad);
+			this.writeVault(vault);
+			logger.info({ target }, "persisted rotated refresh token");
+			return true;
+		});
 	}
 
 	/**
@@ -193,8 +264,19 @@ export class VaultStore {
 
 		try {
 			const encKey = this.getEncryptionKey(vault);
-			const decrypted = this.decrypt(encrypted, encKey);
-			const entry = JSON.parse(decrypted) as CredentialEntry;
+			const aad = this.buildAad(key, vault.salt);
+			const decrypted = this.decrypt(encrypted, encKey, aad);
+			const entry = CredentialEntrySchema.parse(JSON.parse(decrypted));
+
+			// SECURITY: Assert decrypted metadata matches requested storage key
+			// (prevents cross-key ciphertext substitution, including on legacy v1 entries).
+			if (entry.protocol !== protocol || entry.target !== target) {
+				logger.error(
+					{ protocol, target },
+					"decrypted credential metadata mismatch - possible tampering",
+				);
+				return null;
+			}
 
 			// Check expiration
 			if (entry.expiresAt && new Date(entry.expiresAt) < new Date()) {
@@ -202,7 +284,7 @@ export class VaultStore {
 				return null;
 			}
 
-			return CredentialEntrySchema.parse(entry);
+			return entry;
 		} catch (err) {
 			logger.error({ protocol, target, error: String(err) }, "failed to decrypt credential");
 			return null;
@@ -261,8 +343,14 @@ export class VaultStore {
 			}
 
 			try {
-				const decrypted = this.decrypt(encrypted, encKey);
-				const entry = JSON.parse(decrypted) as CredentialEntry;
+				const aad = this.buildAad(key, vault.salt);
+				const decrypted = this.decrypt(encrypted, encKey, aad);
+				const entry = CredentialEntrySchema.parse(JSON.parse(decrypted));
+
+				if (entry.protocol !== parsed.protocol || entry.target !== parsed.target) {
+					logger.warn({ key }, "skipping entry with mismatched protocol/target metadata");
+					continue;
+				}
 
 				entries.push({
 					protocol: entry.protocol,
@@ -296,25 +384,36 @@ export class VaultStore {
 		return this.derivedKey;
 	}
 
-	private encrypt(plaintext: string, key: Buffer): EncryptedEntry {
+	private buildAad(key: string, salt: string): Buffer {
+		return Buffer.from(`telclaude-vault:v2:${key}:${salt}`, "utf8");
+	}
+
+	private encrypt(plaintext: string, key: Buffer, aad: Buffer): EncryptedEntry {
 		const iv = randomBytes(12);
 		const cipher = createCipheriv("aes-256-gcm", key, iv);
+		cipher.setAAD(aad);
 		const encrypted = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
 		const tag = cipher.getAuthTag();
 
 		return {
+			v: 2,
 			iv: iv.toString("base64"),
 			data: encrypted.toString("base64"),
 			tag: tag.toString("base64"),
 		};
 	}
 
-	private decrypt(entry: EncryptedEntry, key: Buffer): string {
+	private decrypt(entry: EncryptedEntry, key: Buffer, aad: Buffer): string {
 		const iv = Buffer.from(entry.iv, "base64");
 		const data = Buffer.from(entry.data, "base64");
 		const tag = Buffer.from(entry.tag, "base64");
 
 		const decipher = createDecipheriv("aes-256-gcm", key, iv);
+		if (entry.v === 2) {
+			decipher.setAAD(aad);
+		} else if (entry.v !== undefined && entry.v !== 1) {
+			throw new Error(`Unsupported encrypted entry version: ${String(entry.v)}`);
+		}
 		decipher.setAuthTag(tag);
 
 		const decrypted = Buffer.concat([decipher.update(data), decipher.final()]);
@@ -355,50 +454,78 @@ export class VaultStore {
 			const content = readFileSync(this.filePath, "utf8");
 			const vault = JSON.parse(content) as EncryptedVault;
 
-			// Validate vault structure
-			if (!vault.version || !vault.salt || typeof vault.entries !== "object") {
+			// Validate vault structure strictly
+			if (
+				(vault.version !== 1 && vault.version !== 2) ||
+				typeof vault.salt !== "string" ||
+				vault.salt.length === 0 ||
+				vault.entries === null ||
+				typeof vault.entries !== "object" ||
+				Array.isArray(vault.entries)
+			) {
 				throw new Error("Invalid vault structure");
 			}
 
 			return vault;
 		} catch (err) {
-			// SECURITY: Don't silently reset on corruption - fail closed
-			// Quarantine the corrupted file for manual recovery
-			const backupPath = `${this.filePath}.corrupted.${Date.now()}`;
-			try {
-				renameSync(this.filePath, backupPath);
-				logger.error(
-					{ filePath: this.filePath, backupPath, error: String(err) },
-					"vault file corrupted, moved to backup - starting fresh",
-				);
-			} catch {
-				logger.error(
-					{ filePath: this.filePath, error: String(err) },
-					"vault file corrupted and backup failed",
-				);
-				throw new Error(`Vault file corrupted: ${String(err)}. Manual recovery required.`);
-			}
-
-			const salt = randomBytes(16);
-			return { version: 1, salt: salt.toString("base64"), entries: {} };
+			// SECURITY: Fail CLOSED on vault read/JSON parse error.
+			// Never silently return an empty vault and risk overwriting vault.json
+			// or regenerating the Ed25519 master signing keypair.
+			logger.error(
+				{ filePath: this.filePath, error: String(err) },
+				"vault file corrupted or unreadable - failing closed",
+			);
+			throw new Error(`Vault file corrupted: ${String(err)}. Manual recovery required.`);
 		}
 	}
 
 	private writeVault(vault: EncryptedVault): void {
-		const content = JSON.stringify(vault, null, 2);
+		const content = Buffer.from(JSON.stringify(vault, null, 2), "utf8");
 
-		// SECURITY: Atomic write pattern - write to temp file, then rename.
-		// This prevents partial writes if the process crashes mid-write.
-		const tempPath = `${this.filePath}.tmp`;
+		// SECURITY: Atomic durable write pattern:
+		// unique temp file -> O_EXCL 0600 -> write -> fchmod -> fsync(fd) -> close -> rename -> fsync(dir).
+		const tempPath = `${this.filePath}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
+		let fd: number | null = null;
+		let renamed = false;
 
-		// Write to temp file with correct permissions
-		writeFileSync(tempPath, content, { mode: 0o600 });
+		try {
+			fd = openSync(tempPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
+			let offset = 0;
+			while (offset < content.length) {
+				offset += writeSync(fd, content, offset, content.length - offset);
+			}
+			fchmodSync(fd, 0o600);
+			fsyncSync(fd);
+			closeSync(fd);
+			fd = null;
 
-		// Ensure temp file has correct permissions before rename
-		this.ensureFilePermissions(tempPath);
+			renameSync(tempPath, this.filePath);
+			renamed = true;
 
-		// Atomic rename (on POSIX systems)
-		renameSync(tempPath, this.filePath);
+			// Sync parent directory to make the rename durable across power loss
+			const dirFd = openSync(dirname(this.filePath), constants.O_RDONLY);
+			try {
+				fsyncSync(dirFd);
+			} finally {
+				closeSync(dirFd);
+			}
+		} catch (err) {
+			if (fd !== null) {
+				try {
+					closeSync(fd);
+				} catch {
+					// Ignore close error on unwind
+				}
+			}
+			if (!renamed) {
+				try {
+					unlinkSync(tempPath);
+				} catch {
+					// Ignore cleanup error on unwind
+				}
+			}
+			throw err;
+		}
 
 		// Verify final file permissions
 		if (!this.ensureFilePermissions(this.filePath, true)) {

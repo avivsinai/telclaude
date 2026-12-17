@@ -73,23 +73,48 @@ export interface GetTokenError {
 
 export type GetTokenResponse = GetTokenResult | GetTokenError;
 
+export interface GetAccessTokenOptions {
+	/**
+	 * Invoked ONCE inside the single-flight refresh before caching or resolving
+	 * any waiting callers when the OAuth2 provider rotates the refresh token.
+	 */
+	onRefreshTokenRotated?: (newRefreshToken: string) => Promise<void>;
+}
+
+function scrubOAuthErrorText(text: string, credential: OAuth2Credential): string {
+	let scrubbed = text;
+	for (const secret of [credential.refreshToken, credential.clientSecret]) {
+		if (secret && secret.length >= 4) {
+			scrubbed = scrubbed.replaceAll(secret, "[REDACTED]");
+			const encoded = encodeURIComponent(secret);
+			if (encoded !== secret) {
+				scrubbed = scrubbed.replaceAll(encoded, "[REDACTED]");
+			}
+		}
+	}
+	scrubbed = scrubbed.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "Bearer [REDACTED]");
+	scrubbed = scrubbed.replace(/\bsk-(?:ant|proj|[A-Za-z0-9])[A-Za-z0-9_-]{8,}\b/g, "[REDACTED]");
+	return scrubbed;
+}
+
 /**
  * Get a valid access token for an OAuth2 credential.
  * Handles automatic refresh if the cached token is expired or about to expire.
  *
  * SECURITY: Uses in-flight deduplication to prevent thundering herd - concurrent
- * requests for the same target share a single refresh operation.
- *
- * NOTE: If the provider rotates refresh tokens, the caller MUST persist the
- * new refresh token from the response, otherwise future refreshes will fail.
+ * requests for the same target share a single refresh operation. If the provider
+ * rotates refresh tokens, `onRefreshTokenRotated` executes once inside the
+ * single-flight refresh before resolving callers.
  *
  * @param target - The target (host) this credential is for (used as cache key)
  * @param credential - The OAuth2 credential with refresh token
+ * @param options - Optional rotation persistence hook
  * @returns The current valid access token and its expiry, plus new refresh token if rotated
  */
 export async function getAccessToken(
 	target: string,
 	credential: OAuth2Credential,
+	options?: GetAccessTokenOptions,
 ): Promise<GetTokenResponse> {
 	const now = Date.now();
 
@@ -115,7 +140,7 @@ export async function getAccessToken(
 	}
 
 	// Start a new refresh and add it to the in-flight map
-	const refreshPromise = doTokenRefresh(target, credential);
+	const refreshPromise = doTokenRefresh(target, credential, options?.onRefreshTokenRotated);
 	inFlightRefresh.set(target, refreshPromise);
 
 	try {
@@ -132,6 +157,7 @@ export async function getAccessToken(
 async function doTokenRefresh(
 	target: string,
 	credential: OAuth2Credential,
+	onRefreshTokenRotated?: (newRefreshToken: string) => Promise<void>,
 ): Promise<GetTokenResponse> {
 	const now = Date.now();
 	logger.info({ target }, "refreshing OAuth2 token");
@@ -143,17 +169,24 @@ async function doTokenRefresh(
 		const expiresInMs = (tokenResponse.expires_in ?? 3600) * 1000;
 		const expiresAt = now + expiresInMs;
 
-		// Cache the token
+		// Check for refresh token rotation and persist ONCE under lock BEFORE
+		// caching the access token or resolving waiting callers.
+		const rotatedRefreshToken =
+			tokenResponse.refresh_token && tokenResponse.refresh_token !== credential.refreshToken
+				? tokenResponse.refresh_token
+				: undefined;
+		if (rotatedRefreshToken) {
+			logger.info({ target }, "OAuth2 provider rotated refresh token");
+			if (onRefreshTokenRotated) {
+				await onRefreshTokenRotated(rotatedRefreshToken);
+			}
+		}
+
+		// Cache the token only after any refresh token rotation is durably persisted
 		tokenCache.set(target, {
 			accessToken: tokenResponse.access_token,
 			expiresAt,
 		});
-
-		// Check for refresh token rotation
-		const newRefreshToken = tokenResponse.refresh_token;
-		if (newRefreshToken && newRefreshToken !== credential.refreshToken) {
-			logger.info({ target }, "OAuth2 provider rotated refresh token");
-		}
 
 		logger.info({ target, expiresIn: tokenResponse.expires_in ?? 3600 }, "OAuth2 token refreshed");
 
@@ -161,11 +194,11 @@ async function doTokenRefresh(
 			ok: true,
 			token: tokenResponse.access_token,
 			expiresAt,
-			newRefreshToken: newRefreshToken !== credential.refreshToken ? newRefreshToken : undefined,
+			newRefreshToken: rotatedRefreshToken,
 		};
 	} catch (err) {
-		// SECURITY: Sanitize error to prevent URL leakage in logs AND returned errors
-		const sanitized = sanitizeError(err);
+		// SECURITY: Sanitize and scrub error to prevent URL/secret leakage in logs AND returned errors
+		const sanitized = scrubOAuthErrorText(sanitizeError(err), credential);
 		logger.error({ target, error: sanitized }, "OAuth2 token refresh failed");
 		return {
 			ok: false,
@@ -236,7 +269,7 @@ async function refreshToken(credential: OAuth2Credential): Promise<TokenResponse
 	);
 
 	if (!response.ok) {
-		const errorText = await response.text();
+		const errorText = scrubOAuthErrorText(await response.text(), credential);
 		throw new Error(`Token endpoint returned ${response.status}: ${errorText}`);
 	}
 

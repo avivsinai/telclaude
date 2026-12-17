@@ -211,7 +211,9 @@ describe("vault sign-payload prefix allowlist", () => {
 		expect(response.type).toBe("error");
 		expect(response).not.toHaveProperty("signature");
 		if (response.type === "error") {
-			expect(response.error).toContain("skill-v1");
+			// SECURITY: Must NOT reflect caller-supplied prefix in error message.
+			expect(response.error).toBe("Unsupported signing prefix");
+			expect(response.error).not.toContain("skill-v1");
 		}
 	});
 
@@ -283,5 +285,326 @@ describe("vault sign-payload prefix allowlist", () => {
 
 		expect(providerVerified).toEqual({ type: "verify-payload", valid: true });
 		expect(outboundVerified).toEqual({ type: "verify-payload", valid: false });
+	});
+});
+
+describe("vault signing key isolation and scoped socket ACL", () => {
+	let handle: ServerHandle | undefined;
+
+	afterEach(async () => {
+		vi.unstubAllGlobals();
+		if (handle) {
+			await handle.stop();
+			handle = undefined;
+		}
+	});
+
+	it("hard-forbids exporting private Ed25519 signing keys via get", async () => {
+		const { socketPath, vaultFilePath } = createTempPaths();
+		handle = await startServer({
+			socketPath,
+			storeOptions: {
+				filePath: vaultFilePath,
+				encryptionKey: "test-vault-encryption-key-signing-isolation",
+			},
+		});
+		const client = new VaultClient({ socketPath, timeout: 5000 });
+
+		// Ensure the signing keypair exists in the vault
+		const pubKeyResp = await client.getPublicKey();
+		expect(pubKeyResp.type).toBe("get-public-key");
+
+		// Attempting to read signing:rpc-master over IPC must fail closed
+		const exported = (await client.get("signing", "rpc-master")) as unknown as {
+			type: string;
+			error?: string;
+			entry?: unknown;
+		};
+		expect(exported).toEqual({
+			type: "error",
+			error: "Signing keys cannot be exported",
+		});
+		expect(exported.entry).toBeUndefined();
+	});
+
+	it("enforces least-privilege ACL on the dedicated google-services socket", async () => {
+		const { dir, socketPath, vaultFilePath } = createTempPaths();
+		const googleSocketPath = path.join(dir, "google.sock");
+
+		const fetchMock = vi.fn().mockResolvedValue({
+			ok: true,
+			json: async () => ({
+				access_token: "google-fresh-access-token",
+				token_type: "Bearer",
+				expires_in: 3600,
+			}),
+		});
+		vi.stubGlobal("fetch", fetchMock);
+
+		const originalGoogleEnv = process.env.TELCLAUDE_VAULT_GOOGLE_SOCKET;
+		process.env.TELCLAUDE_VAULT_GOOGLE_SOCKET = googleSocketPath;
+		try {
+			handle = await startServer({
+				socketPath,
+				storeOptions: {
+					filePath: vaultFilePath,
+					encryptionKey: "test-vault-encryption-key-google-acl",
+				},
+			});
+
+			expect(handle.scopedSocketPaths).toEqual([googleSocketPath]);
+			expect(fs.statSync(googleSocketPath).mode & 0o777).toBe(0o600);
+
+			const primaryClient = new VaultClient({ socketPath, timeout: 5000 });
+			const googleClient = new VaultClient({ socketPath: googleSocketPath, timeout: 5000 });
+
+			// Seed credentials on the primary socket
+			await primaryClient.store({
+				protocol: "http",
+				target: "googleapis.com",
+				credential: {
+					type: "oauth2",
+					clientId: "google-client",
+					clientSecret: "google-secret",
+					refreshToken: "google-refresh",
+					tokenEndpoint: "https://oauth2.googleapis.com/token",
+				},
+			});
+			await primaryClient.store({
+				protocol: "http",
+				target: "openai-codex",
+				credential: {
+					type: "oauth2",
+					clientId: "codex-client",
+					refreshToken: "codex-refresh",
+					tokenEndpoint: "https://auth.openai.com/oauth/token",
+				},
+			});
+			await primaryClient.store({
+				protocol: "http",
+				target: "api.openai.com",
+				credential: { type: "bearer", token: "sk-openai-secret-123456" },
+			});
+			await primaryClient.store({
+				protocol: "secret",
+				target: "telegram-bot-token",
+				credential: { type: "opaque", value: "123456:telegram-secret" },
+			});
+
+			// Allowed on google socket: get-public-key and get-token(googleapis.com)
+			const pubKey = await googleClient.getPublicKey();
+			expect(pubKey.type).toBe("get-public-key");
+			expect(pubKey.ok).toBe(true);
+
+			const googleToken = await googleClient.getToken("googleapis.com");
+			expect(googleToken.type).toBe("get-token");
+			expect(googleToken.ok).toBe(true);
+			if (googleToken.ok) {
+				expect(googleToken.token).toBe("google-fresh-access-token");
+			}
+
+			// Denied on google socket: every other target and operation
+			const codexToken = (await googleClient.getToken("openai-codex")) as unknown as {
+				type: string;
+				error?: string;
+			};
+			expect(codexToken.type).toBe("error");
+			expect(codexToken.error).toContain("Forbidden");
+
+			const openaiGet = (await googleClient.get("http", "api.openai.com")) as unknown as {
+				type: string;
+				error?: string;
+			};
+			expect(openaiGet.type).toBe("error");
+			expect(openaiGet.error).toContain("Forbidden");
+
+			const signingGet = (await googleClient.get("signing", "rpc-master")) as unknown as {
+				type: string;
+				error?: string;
+			};
+			expect(signingGet.type).toBe("error");
+			expect(signingGet.error).toContain("Forbidden");
+
+			const botSecret = (await googleClient.getSecret("telegram-bot-token")) as unknown as {
+				type: string;
+				error?: string;
+			};
+			expect(botSecret.type).toBe("error");
+			expect(botSecret.error).toContain("Forbidden");
+
+			const storeAttempt = (await googleClient.store({
+				protocol: "http",
+				target: "googleapis.com",
+				credential: { type: "bearer", token: "hijack" },
+			})) as unknown as { type: string; error?: string };
+			expect(storeAttempt.type).toBe("error");
+			expect(storeAttempt.error).toContain("Forbidden");
+
+			const deleteAttempt = (await googleClient.delete("http", "googleapis.com")) as unknown as {
+				type: string;
+				error?: string;
+			};
+			expect(deleteAttempt.type).toBe("error");
+			expect(deleteAttempt.error).toContain("Forbidden");
+
+			const listAttempt = (await googleClient.list()) as unknown as {
+				type: string;
+				error?: string;
+			};
+			expect(listAttempt.type).toBe("error");
+			expect(listAttempt.error).toContain("Forbidden");
+
+			const signAttempt = (await googleClient.signPayload(
+				"forged",
+				GOOGLE_APPROVAL_SIGNING_PREFIX,
+			)) as unknown as { type: string; error?: string };
+			expect(signAttempt.type).toBe("error");
+			expect(signAttempt.error).toContain("Forbidden");
+		} finally {
+			if (originalGoogleEnv === undefined) {
+				delete process.env.TELCLAUDE_VAULT_GOOGLE_SOCKET;
+			} else {
+				process.env.TELCLAUDE_VAULT_GOOGLE_SOCKET = originalGoogleEnv;
+			}
+		}
+	});
+
+	it("persists rotated OAuth2 refresh token once inside single-flight refresh before resolving callers", async () => {
+		const { socketPath, vaultFilePath } = createTempPaths();
+		handle = await startServer({
+			socketPath,
+			storeOptions: {
+				filePath: vaultFilePath,
+				encryptionKey: "test-vault-encryption-key-oauth-rotation",
+			},
+		});
+		const client = new VaultClient({ socketPath, timeout: 5000 });
+
+		await client.store({
+			protocol: "http",
+			target: "openai-codex",
+			credential: {
+				type: "oauth2",
+				clientId: "codex-client",
+				refreshToken: "refresh-v1",
+				tokenEndpoint: "https://auth.openai.com/oauth/token",
+				tokenRequestFormat: "json",
+			},
+		});
+
+		let resolveFetch!: () => void;
+		const fetchGate = new Promise<void>((resolve) => {
+			resolveFetch = resolve;
+		});
+		const fetchMock = vi.fn(async () => {
+			await fetchGate;
+			return {
+				ok: true,
+				json: async () => ({
+					access_token: "access-v2",
+					token_type: "Bearer",
+					expires_in: 3600,
+					refresh_token: "refresh-v2",
+				}),
+			};
+		});
+		vi.stubGlobal("fetch", fetchMock);
+
+		// Fire 3 concurrent get-token calls for the same target
+		const p1 = client.getToken("openai-codex");
+		const p2 = client.getToken("openai-codex");
+		const p3 = client.getToken("openai-codex");
+
+		resolveFetch();
+		const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
+
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+		for (const r of [r1, r2, r3]) {
+			expect(r.ok).toBe(true);
+			if (r.ok) expect(r.token).toBe("access-v2");
+		}
+
+		// The rotated refresh token must already be durably stored when callers resolve
+		const stored = await client.get("http", "openai-codex");
+		expect(stored.ok).toBe(true);
+		if (stored.ok && stored.entry.credential.type === "oauth2") {
+			expect(stored.entry.credential.refreshToken).toBe("refresh-v2");
+		}
+	});
+
+	it("rejects oversized requests before buffering and serializes pipelined requests", async () => {
+		const { socketPath, vaultFilePath } = createTempPaths();
+		handle = await startServer({
+			socketPath,
+			storeOptions: {
+				filePath: vaultFilePath,
+				encryptionKey: "test-vault-encryption-key-framing",
+			},
+		});
+
+		// 1. Oversized single chunk (> 1MB) is rejected with Request too large
+		const oversizedResp = await new Promise<string>((resolve, reject) => {
+			const sock = createConnection(socketPath);
+			let data = "";
+			sock.on("connect", () => {
+				sock.write(Buffer.alloc(1024 * 1024 + 64, 0x61));
+			});
+			sock.on("data", (chunk) => {
+				data += chunk.toString();
+			});
+			sock.on("close", () => resolve(data));
+			sock.on("error", reject);
+		});
+		expect(JSON.parse(oversizedResp.trim())).toEqual({
+			type: "error",
+			error: "Request too large",
+		});
+
+		// 2. Pipelined requests on a single socket are processed sequentially in FIFO order
+		const pipelinedResponses = await new Promise<Array<Record<string, unknown>>>(
+			(resolve, reject) => {
+				const sock = createConnection(socketPath);
+				let buf = "";
+				const results: Array<Record<string, unknown>> = [];
+				sock.on("connect", () => {
+					const payload = [
+						JSON.stringify({
+							type: "store",
+							protocol: "secret",
+							target: "seq-test",
+							credential: { type: "opaque", value: "v1" },
+						}),
+						JSON.stringify({ type: "get-secret", target: "seq-test" }),
+						JSON.stringify({
+							type: "store",
+							protocol: "secret",
+							target: "seq-test",
+							credential: { type: "opaque", value: "v2" },
+						}),
+						JSON.stringify({ type: "get-secret", target: "seq-test" }),
+					].join("\n");
+					sock.write(`${payload}\n`);
+				});
+				sock.on("data", (chunk) => {
+					buf += chunk.toString();
+					const lines = buf.split("\n");
+					buf = lines.pop() ?? "";
+					for (const line of lines) {
+						if (line.trim()) results.push(JSON.parse(line));
+					}
+					if (results.length === 4) {
+						sock.end();
+						resolve(results);
+					}
+				});
+				sock.on("error", reject);
+			},
+		);
+		expect(pipelinedResponses).toEqual([
+			{ type: "store", ok: true },
+			{ type: "get-secret", ok: true, value: "v1" },
+			{ type: "store", ok: true },
+			{ type: "get-secret", ok: true, value: "v2" },
+		]);
 	});
 });

@@ -468,9 +468,20 @@ export function registerVaultCommand(program: Command): void {
 				}
 
 				const client = getVaultClient();
+				if (protocol === "signing") {
+					const pubKeyResp = await client.getPublicKey();
+					if (pubKeyResp.type === "get-public-key" && pubKeyResp.ok) {
+						console.log(`OK: Signing keypair active (${protocol}:${target})`);
+						console.log("  Type: ed25519 (private key never leaves vault)");
+						return;
+					}
+					console.log(`FAIL: Could not read public key for ${protocol}:${target}`);
+					process.exit(1);
+				}
+
 				const response = await client.get(protocol, target);
 
-				if (!response.ok) {
+				if (response.type !== "get" || !response.ok) {
 					console.log(`FAIL: Credential not found for ${protocol}:${target}`);
 					process.exit(1);
 				}

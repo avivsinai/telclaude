@@ -82,9 +82,10 @@ services:
       - HERMES_INFERENCE_PROVIDER=openai-codex
       - HERMES_INFERENCE_MODEL=${TELCLAUDE_HERMES_INFERENCE_MODEL:-gpt-5.5}
       - HERMES_CODEX_BASE_URL=http://telclaude:8790/v1/openai-codex-proxy
-      # Compatibility bootstrap only: the entrypoint leak-scans generated
-      # HERMES_HOME files and must not persist these startup secret values there.
-      - TELCLAUDE_OPENAI_CODEX_PROXY_TOKEN=${TELCLAUDE_OPENAI_CODEX_PROXY_TOKEN:?set relay-scoped OpenAI Codex proxy token}
+      # The HMAC master secret (TELCLAUDE_OPENAI_CODEX_PROXY_TOKEN) stays strictly
+      # on the relay; the entrypoint fetches a peer-bound token at startup via
+      # POST /v1/openai-codex-proxy/_telclaude/mint-token authenticated with
+      # TELCLAUDE_HERMES_MCP_RELAY_TOKEN.
       - TELCLAUDE_HERMES_MCP_URL=http://telclaude:8793/mcp
       - TELCLAUDE_HERMES_MCP_RELAY_TOKEN=${TELCLAUDE_HERMES_MCP_RELAY_TOKEN:?set relay-scoped Hermes MCP transport token}
       - TELCLAUDE_HERMES_MCP_STARTUP_WAIT_SECONDS=${TELCLAUDE_HERMES_MCP_STARTUP_WAIT_SECONDS:-300}
@@ -154,9 +155,10 @@ services:
       - HERMES_INFERENCE_PROVIDER=openai-codex
       - HERMES_INFERENCE_MODEL=${TELCLAUDE_HERMES_SOCIAL_INFERENCE_MODEL:-gpt-5.5}
       - HERMES_CODEX_BASE_URL=http://telclaude:8790/v1/openai-codex-proxy
-      # Compatibility bootstrap only: the entrypoint leak-scans generated
-      # HERMES_HOME files and must not persist these startup secret values there.
-      - TELCLAUDE_OPENAI_CODEX_PROXY_TOKEN=${TELCLAUDE_OPENAI_CODEX_PROXY_TOKEN:?set relay-scoped OpenAI Codex proxy token}
+      # The HMAC master secret (TELCLAUDE_OPENAI_CODEX_PROXY_TOKEN) stays strictly
+      # on the relay; the entrypoint fetches a peer-bound token at startup via
+      # POST /v1/openai-codex-proxy/_telclaude/mint-token authenticated with
+      # TELCLAUDE_HERMES_MCP_RELAY_TOKEN.
       - TELCLAUDE_HERMES_MCP_URL=http://telclaude:8793/mcp
       - TELCLAUDE_HERMES_MCP_RELAY_TOKEN=${TELCLAUDE_HERMES_MCP_RELAY_TOKEN:?set relay-scoped Hermes MCP transport token}
       - TELCLAUDE_HERMES_MCP_STARTUP_WAIT_SECONDS=${TELCLAUDE_HERMES_MCP_STARTUP_WAIT_SECONDS:-300}
