@@ -30,20 +30,12 @@ type AuthorizationState = ConversationRef["authorization"]["state"];
 type IdentityAssurance = ActorRef["identityAssurance"];
 
 export type RelayConversationDomain =
-	| "private"
-	| "household"
-	| "public"
-	| "public-social"
-	| "specialist";
+	"private" | "household" | "public" | "public-social" | "specialist";
 
 export type RelayConversationDomainInput = RelayConversationDomain | TelclaudeMcpDomain;
 
 export type RelayConversationMemberRole =
-	| "sender"
-	| "recipient"
-	| "observer"
-	| "owner"
-	| "relay-authority";
+	"sender" | "recipient" | "observer" | "owner" | "relay-authority";
 
 export type RelayConversationReplyIntent =
 	| {

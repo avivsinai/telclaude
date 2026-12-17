@@ -22,9 +22,7 @@ const logger = getChildLogger({ module: "totp" });
  * Distinguishes between "no TOTP" and "daemon unavailable".
  */
 export type TOTPCheckResult =
-	| { hasTOTP: true }
-	| { hasTOTP: false }
-	| { hasTOTP: false; error: string };
+	{ hasTOTP: true } | { hasTOTP: false } | { hasTOTP: false; error: string };
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // Public API (per-chat, requires identity link)

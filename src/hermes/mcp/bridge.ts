@@ -134,12 +134,7 @@ export type TelclaudeMcpBrowseRequest = TelclaudeMcpAuthorityStamp & {
 
 /** A typed interactive browser action verb the runtime may name. */
 export type TelclaudeMcpBrowserActVerb =
-	| "click"
-	| "fill"
-	| "selectOption"
-	| "press"
-	| "goto"
-	| "type";
+	"click" | "fill" | "selectOption" | "press" | "goto" | "type";
 
 /**
  * Legacy inline browser-act request shape. The runtime names only the typed
@@ -197,9 +192,7 @@ export type TelclaudeMcpSkillRequestRequest = TelclaudeMcpAuthorityStamp & {
 };
 
 export type TelclaudeMcpScheduleInput =
-	| { kind: "at"; at: string }
-	| { kind: "every"; everyMs: number }
-	| { kind: "cron"; expr: string };
+	{ kind: "at"; at: string } | { kind: "every"; everyMs: number } | { kind: "cron"; expr: string };
 
 export type TelclaudeMcpScheduleCreateRequest = TelclaudeMcpAuthorityStamp & {
 	schedule: TelclaudeMcpScheduleInput;

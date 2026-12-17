@@ -9,10 +9,4 @@
  * Supported media types for message attachments.
  */
 export type MediaType =
-	| "photo"
-	| "document"
-	| "voice"
-	| "video"
-	| "audio"
-	| "sticker"
-	| "animation";
+	"photo" | "document" | "voice" | "video" | "audio" | "sticker" | "animation";

@@ -101,8 +101,7 @@ type ProactivePostOutput = {
 };
 
 type NotificationAction =
-	| { action: "reply"; body: string; rationale?: string }
-	| { action: "ignore"; rationale?: string };
+	{ action: "reply"; body: string; rationale?: string } | { action: "ignore"; rationale?: string };
 
 type AutonomousFollowAction = {
 	action: "follow" | "unfollow";

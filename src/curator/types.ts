@@ -1,8 +1,5 @@
 export type CuratorItemKind =
-	| "cron_hardening"
-	| "background_attention"
-	| "memory_queue"
-	| "skill_review";
+	"cron_hardening" | "background_attention" | "memory_queue" | "skill_review";
 
 export type CuratorItemStatus = "open" | "accepted" | "rejected" | "expired";
 export type CuratorSeverity = "info" | "low" | "medium" | "high";

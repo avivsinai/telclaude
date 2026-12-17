@@ -460,8 +460,7 @@ export function releaseWebhookDelivery(params: { slug: string; signatureDigest: 
 }
 
 export type WebhookDeliveryIngest<TJob> =
-	| { duplicate: true; backgroundJobId: string }
-	| { duplicate: false; job: TJob };
+	{ duplicate: true; backgroundJobId: string } | { duplicate: false; job: TJob };
 
 /**
  * Reserve the replay guard, enqueue the background job, and record the job id as

@@ -22,8 +22,7 @@ export type HouseholdReminderSystemOriginPolicyFailure = {
 };
 
 export type HouseholdReminderSystemOriginPolicyResult =
-	| { readonly ok: true }
-	| HouseholdReminderSystemOriginPolicyFailure;
+	{ readonly ok: true } | HouseholdReminderSystemOriginPolicyFailure;
 
 export type HouseholdReminderSystemOriginDeliveryTarget = {
 	readonly destination: string;

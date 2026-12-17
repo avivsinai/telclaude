@@ -25,9 +25,7 @@ export type SetupResult = { success: true; uri: string } | { success: false; err
  * Distinguishes between "user has no TOTP" and "daemon unavailable".
  */
 export type CheckResult =
-	| { status: "enabled" }
-	| { status: "disabled" }
-	| { status: "error"; error: string };
+	{ status: "enabled" } | { status: "disabled" } | { status: "error"; error: string };
 
 /**
  * Client for the TOTP daemon.

@@ -36,18 +36,10 @@ const EDGE_CONTENT_HASH_RE = /^sha256:[a-f0-9]{64}$/;
 const RELAY_CONVERSATION_TURN_REF_RE = /^turn_[0-9a-f]{32}$/;
 
 export type TelclaudeMcpSideEffectDomain =
-	| "private"
-	| "social"
-	| "household"
-	| "public"
-	| "specialist";
+	"private" | "social" | "household" | "public" | "specialist";
 
 export type TelclaudeMcpSideEffectStatus =
-	| "prepared"
-	| "executing"
-	| "executed"
-	| "revoked"
-	| "failed";
+	"prepared" | "executing" | "executed" | "revoked" | "failed";
 export type TelclaudeMcpOutboundResolvedDestination = PreparedOutbound["resolvedDestination"];
 export type TelclaudeMcpOutboundPreparedMediaRef = Pick<
 	EdgeAttachmentRef,
@@ -55,10 +47,7 @@ export type TelclaudeMcpOutboundPreparedMediaRef = Pick<
 > &
 	Partial<Pick<EdgeAttachmentRef, "mediaType" | "redactedFilename" | "sizeBytes">>;
 export type TelclaudeMcpOutboundAuthorizationState =
-	| "authorized"
-	| "approval_required"
-	| "denied"
-	| "revoked";
+	"authorized" | "approval_required" | "denied" | "revoked";
 
 export type TelclaudeMcpHouseholdReplyBinding = {
 	readonly bindingId: string;
