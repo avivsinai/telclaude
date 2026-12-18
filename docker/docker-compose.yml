@@ -73,6 +73,13 @@ services:
       - TELCLAUDE_CODEX_UPSTREAM_ORIGIN=${TELCLAUDE_CODEX_UPSTREAM_ORIGIN:-}
       - TELCLAUDE_CODEX_UPSTREAM_BASE_PATH=${TELCLAUDE_CODEX_UPSTREAM_BASE_PATH:-}
       - TELCLAUDE_FLEET_LLM_VAULT_TARGET=${TELCLAUDE_FLEET_LLM_VAULT_TARGET:-}
+      # Gateway-only Unix socket transport for the relay proxy. The relay
+      # sandbox firewall blocks CGNAT/RFC1918 egress by design, so the
+      # tailnet-served gateway is unreachable from this container; the gateway
+      # host exposes a root-owned group-writable socket (systemd socket unit +
+      # systemd-socket-proxyd to the loopback gateway) mounted read-only below.
+      # Unset = the default network-origin path (unchanged behavior).
+      - TELCLAUDE_FLEET_LLM_GATEWAY_SOCKET=${TELCLAUDE_FLEET_LLM_GATEWAY_SOCKET:-}
 
       # Telclaude configuration (policy + private overlay)
       - TELCLAUDE_CONFIG=/data/telclaude.json
@@ -168,6 +175,12 @@ services:
 
       # Shared socket for vault daemon communication (relay reads credentials)
       - vault-socket:/run/vault:ro
+
+      # Host fleet-llm gateway relay socket (directory mount: the socket file
+      # inside may be recreated by the gateway host's systemd socket unit; the
+      # bind mount follows the directory inode). Read-only: the relay only
+      # connects to the socket, never writes to the mount.
+      - ${TELCLAUDE_FLEET_LLM_GATEWAY_SOCKET_HOST:-/run/fleet-llm-gateway-relay}:/run/fleet-llm-gateway-relay:ro
 
       # Social memory (relay is single writer)
       - social-memory:/social/memory:rw
