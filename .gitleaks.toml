@@ -78,6 +78,22 @@ paths = [
   '''src/hermes/.*\.ts$''',
 ]
 
+# The OpenAI Codex relay proxy builds the gateway Authorization header from the
+# fleet-llm vault credential at runtime (`Bearer ${credential.value}`), not a
+# hardcoded secret. Allow ONLY that exact template on that exact file: match the
+# rule's full match (regexTarget=match) with a fully anchored regex, so a line
+# carrying a second hardcoded bearer alongside the template still trips.
+[[rules.allowlists]]
+description = "openai-codex-proxy builds the gateway bearer header from the vault credential at runtime (credential.value template), not a hardcoded secret"
+condition = "AND"
+paths = [
+  '''src/relay/openai-codex-proxy\.ts$''',
+]
+regexTarget = "match"
+regexes = [
+  '''^Bearer \$\{credential\.value\}`,$''',
+]
+
 [[rules]]
 description = "Hardcoded credentials in Go files"
 id = "credentials-go"

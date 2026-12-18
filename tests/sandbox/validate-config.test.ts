@@ -309,8 +309,11 @@ TELCLAUDE_LOG_LEVEL=info
 			HERMES_HOME: "/home/hermes/.hermes",
 			HOME: "/home/hermes",
 			HERMES_INFERENCE_PROVIDER: "openai-codex",
-			HERMES_INFERENCE_MODEL: "${TELCLAUDE_HERMES_INFERENCE_MODEL:-gpt-5.5}",
+			// Blank default: the entrypoint resolves the default model from the
+			// relay's upstream mode so model and upstream never mismatch.
+			HERMES_INFERENCE_MODEL: "${TELCLAUDE_HERMES_INFERENCE_MODEL:-}",
 			HERMES_CODEX_BASE_URL: "http://telclaude:8790/v1/openai-codex-proxy",
+			TELCLAUDE_CODEX_UPSTREAM: "${TELCLAUDE_CODEX_UPSTREAM:-}",
 			TELCLAUDE_HERMES_MCP_RELAY_TOKEN:
 				"${TELCLAUDE_HERMES_MCP_RELAY_TOKEN:?set relay-scoped Hermes MCP transport token}",
 			TELCLAUDE_HERMES_MCP_STARTUP_WAIT_SECONDS: `\${TELCLAUDE_HERMES_MCP_STARTUP_WAIT_SECONDS:-300}`,
@@ -330,8 +333,9 @@ TELCLAUDE_LOG_LEVEL=info
 			HERMES_HOME: "/home/hermes/.hermes-social",
 			HOME: "/home/hermes",
 			HERMES_INFERENCE_PROVIDER: "openai-codex",
-			HERMES_INFERENCE_MODEL: "${TELCLAUDE_HERMES_SOCIAL_INFERENCE_MODEL:-gpt-5.5}",
+			HERMES_INFERENCE_MODEL: "${TELCLAUDE_HERMES_SOCIAL_INFERENCE_MODEL:-}",
 			HERMES_CODEX_BASE_URL: "http://telclaude:8790/v1/openai-codex-proxy",
+			TELCLAUDE_CODEX_UPSTREAM: "${TELCLAUDE_CODEX_UPSTREAM:-}",
 			TELCLAUDE_HERMES_MCP_RELAY_TOKEN:
 				"${TELCLAUDE_HERMES_MCP_RELAY_TOKEN:?set relay-scoped Hermes MCP transport token}",
 			TELCLAUDE_HERMES_MCP_STARTUP_WAIT_SECONDS: `\${TELCLAUDE_HERMES_MCP_STARTUP_WAIT_SECONDS:-300}`,
@@ -397,6 +401,7 @@ TELCLAUDE_LOG_LEVEL=info
 				'"generativelanguage.googleapis.com:192.0.2.1"',
 				'"openrouter.ai:192.0.2.1"',
 				'"api.x.ai:192.0.2.1"',
+				'"william.tailf815c1.ts.net:192.0.2.1"',
 			]);
 			const tmpfs = listValues(block, "tmpfs");
 			expect(tmpfs).toEqual(

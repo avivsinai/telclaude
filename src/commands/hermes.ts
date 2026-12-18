@@ -1207,6 +1207,7 @@ function prepareDockerExecHermesAuthStore(
 		secret: relayToken,
 		peerAddress,
 		runId: `hermes-docker-exec-${crypto.randomUUID()}`,
+		lane: "hermes",
 		tokenScope: "run",
 		ttlMs: OPENAI_CODEX_CONTAINED_RELAY_TOKEN_TTL_MS,
 	});

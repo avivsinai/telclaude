@@ -329,7 +329,30 @@ if [ "$CODEX_PROVIDER" = "openai-codex" ]; then
 	if [ -n "${TELCLAUDE_OPENAI_CODEX_PROXY_TOKEN:-}" ]; then
 		die "TELCLAUDE_OPENAI_CODEX_PROXY_TOKEN master secret must not be passed to contained Hermes runtime"
 	fi
-	[ -n "$CODEX_MODEL" ] || die "HERMES_INFERENCE_MODEL is required for openai-codex"
+	if [ -z "$CODEX_MODEL" ]; then
+		# Keep the default model aligned with the relay's upstream mode so a
+		# model/upstream mismatch never ships: the fleet gateway serves the
+		# local qwen4 lane; the opt-in ChatGPT upstream serves Codex models.
+		# Compose interpolation cannot branch on another variable, so the
+		# entrypoint resolves the default here (compose passes it through
+		# blank unless HERMES_INFERENCE_MODEL is set explicitly).
+		case "${TELCLAUDE_CODEX_UPSTREAM:-gateway}" in
+			chatgpt)
+				CODEX_MODEL=gpt-5.5
+				;;
+			*)
+				CODEX_MODEL=local-qwen4
+				;;
+		esac
+		printf 'telclaude hermes contained entrypoint: HERMES_INFERENCE_MODEL unset; defaulting to %s for upstream %s\n' \
+			"$CODEX_MODEL" "${TELCLAUDE_CODEX_UPSTREAM:-gateway}"
+	elif [ "${TELCLAUDE_CODEX_UPSTREAM:-gateway}" != "chatgpt" ] && [ "$CODEX_MODEL" != "local-qwen4" ]; then
+		# Explicit override wins, but warn when it cannot be served by the
+		# upstream the relay routes the Hermes lane to (the fleet gateway
+		# serves local-qwen4 only; a gpt-5.x model would 404 there).
+		printf 'telclaude hermes contained entrypoint: WARNING: HERMES_INFERENCE_MODEL=%s explicitly set while upstream is the fleet gateway (serves local-qwen4 only); requests may be rejected\n' \
+			"$CODEX_MODEL" >&2
+	fi
 	[ "$CODEX_BASE_URL" = "http://telclaude:8790/v1/openai-codex-proxy" ] || \
 		die "HERMES_CODEX_BASE_URL must point at the Telclaude OpenAI Codex relay proxy"
 	[ -n "$TELCLAUDE_MCP_RELAY_TOKEN" ] || die "TELCLAUDE_HERMES_MCP_RELAY_TOKEN is required"

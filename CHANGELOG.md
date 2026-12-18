@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Hermes inference defaults to the homelab fleet-llm gateway** — The OpenAI Codex relay proxy forwards to the fleet gateway (`local-qwen4` over Tailscale Serve) by default; the bearer key comes from vault target `fleet-llm-router` (env override `TELCLAUDE_FLEET_LLM_API_KEY`). `HERMES_INFERENCE_MODEL` defaults to `local-qwen4`, and the catalog's executable provider is the new `fleet-gateway` (Anthropic is catalog-only, so preferences on it fall back to the gateway default). The ChatGPT Codex upstream stays available as an opt-in via `TELCLAUDE_CODEX_UPSTREAM=chatgpt`. Gateway endpoint overrides: `TELCLAUDE_CODEX_UPSTREAM_ORIGIN`, `TELCLAUDE_CODEX_UPSTREAM_BASE_PATH`, `TELCLAUDE_FLEET_LLM_VAULT_TARGET`.
+
 ### Fixed
 
 - Narrow Fastify listener addresses before reading their TCP ports, keeping dashboard and webhook ephemeral-port reporting compatible with Fastify 5.12.8.

@@ -1601,6 +1601,7 @@ function prepareHermesLaunchAuthStore(
 		secret: relayToken,
 		peerAddress: expectedHermesContainedIp(),
 		runId: `hermes-cli-${crypto.randomUUID()}`,
+		lane: "hermes",
 		tokenScope: "run",
 		ttlMs: OPENAI_CODEX_CONTAINED_RELAY_TOKEN_TTL_MS,
 	});

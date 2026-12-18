@@ -114,7 +114,8 @@ describe("model picker card", () => {
 		expect(state).toEqual(
 			expect.objectContaining({
 				view: "models",
-				selectedProviderId: "anthropic",
+				// First provider in the catalog: the executable fleet gateway.
+				selectedProviderId: "fleet-gateway",
 				page: 0,
 			}),
 		);
@@ -129,14 +130,14 @@ describe("model picker card", () => {
 				kind: CardKind.ModelPicker,
 				title: "Model",
 				providers,
-				selectedProviderId: "anthropic",
+				selectedProviderId: "fleet-gateway",
 				page: 0,
 				view: "models" as const,
 				canMutate: true,
 			},
 		} as any;
 
-		// Pick the first model in the models view (Opus 4.5 per catalog order).
+		// Pick the first model in the models view (local-qwen4 per catalog order).
 		const result = await modelPickerRenderer.execute({
 			action: { type: "select-0" },
 			card,
@@ -147,7 +148,8 @@ describe("model picker card", () => {
 		expect(pref).toEqual(
 			expect.objectContaining({
 				chatId: 777,
-				providerId: "anthropic",
+				providerId: "fleet-gateway",
+				modelId: "local-qwen4",
 			}),
 		);
 	});
@@ -186,7 +188,7 @@ describe("model picker card", () => {
 				kind: CardKind.ModelPicker,
 				title: "Model",
 				providers,
-				selectedProviderId: "anthropic",
+				selectedProviderId: "fleet-gateway",
 				page: 0,
 				view: "models" as const,
 				canMutate: false,

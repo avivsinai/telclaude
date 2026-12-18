@@ -10,9 +10,27 @@ import type { ModelPickerProvider } from "../telegram/cards/types.js";
 
 export const MODEL_CATALOG: ModelPickerProvider[] = [
 	{
+		id: "fleet-gateway",
+		label: "Fleet Gateway",
+		execution: { executable: true, kind: "hermes" },
+		models: [
+			{
+				id: "local-qwen4",
+				label: "Qwen4 (local)",
+				tier: "balanced",
+				summary: "Homelab fleet-llm gateway — default Hermes inference",
+			},
+		],
+	},
+	{
 		id: "anthropic",
 		label: "Anthropic",
-		execution: { executable: true, kind: "hermes" },
+		execution: {
+			executable: false,
+			kind: "catalog-only",
+			reason:
+				"The contained Hermes runtime executes only fleet-gateway models; Anthropic is display-only.",
+		},
 		models: [
 			{
 				id: "claude-opus-4-5-20250929",

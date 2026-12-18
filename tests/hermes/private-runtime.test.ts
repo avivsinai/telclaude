@@ -1363,7 +1363,7 @@ describe("Hermes private runtime seam", () => {
 					secret: "relay-scoped-proxy-token",
 					peerAddress: TEST_HERMES_CONTAINED_IP,
 				}),
-			).toMatchObject({ ok: true, tokenScope: "run" });
+			).toMatchObject({ ok: true, tokenScope: "run", lane: "hermes" });
 			expect(
 				verifyOpenAiCodexPeerBoundProxyToken(accessToken, {
 					secret: "relay-scoped-proxy-token",
