@@ -48,6 +48,11 @@ const ORIGINAL_ENV = {
 	TELCLAUDE_OPENAI_CODEX_PROXY_TOKEN: process.env.TELCLAUDE_OPENAI_CODEX_PROXY_TOKEN,
 	TELCLAUDE_HERMES_MCP_RELAY_TOKEN: process.env.TELCLAUDE_HERMES_MCP_RELAY_TOKEN,
 	TELCLAUDE_HERMES_LIVE_MCP_ALLOWED_PEERS: process.env.TELCLAUDE_HERMES_LIVE_MCP_ALLOWED_PEERS,
+	TELCLAUDE_CODEX_UPSTREAM: process.env.TELCLAUDE_CODEX_UPSTREAM,
+	TELCLAUDE_CODEX_UPSTREAM_ORIGIN: process.env.TELCLAUDE_CODEX_UPSTREAM_ORIGIN,
+	TELCLAUDE_CODEX_UPSTREAM_BASE_PATH: process.env.TELCLAUDE_CODEX_UPSTREAM_BASE_PATH,
+	TELCLAUDE_FLEET_LLM_VAULT_TARGET: process.env.TELCLAUDE_FLEET_LLM_VAULT_TARGET,
+	TELCLAUDE_FLEET_LLM_API_KEY: process.env.TELCLAUDE_FLEET_LLM_API_KEY,
 };
 const DEFAULT_CODEX_ACCESS_TOKEN = fakeCodexJwt("acct_123");
 
@@ -60,6 +65,10 @@ describe("OpenAI Codex relay proxy", () => {
 		process.env.OPERATOR_RPC_RELAY_PRIVATE_KEY = relayKeys.privateKey;
 		process.env.OPERATOR_RPC_RELAY_PUBLIC_KEY = relayKeys.publicKey;
 		process.env.TELCLAUDE_OPENAI_CODEX_PROXY_TOKEN = "relay-proxy-token";
+		// The default upstream is the fleet-llm gateway; pin the ChatGPT Codex
+		// upstream for the OAuth-path tests below. The gateway suite unsets it.
+		process.env.TELCLAUDE_CODEX_UPSTREAM = "chatgpt";
+		delete process.env.TELCLAUDE_FLEET_LLM_API_KEY;
 		isVaultAvailableMock.mockReset().mockResolvedValue(true);
 		vaultClientMock.getToken.mockReset();
 		vaultClientMock.getToken.mockResolvedValue({
@@ -90,6 +99,11 @@ describe("OpenAI Codex relay proxy", () => {
 		restoreEnv("TELCLAUDE_OPENAI_CODEX_PROXY_TOKEN");
 		restoreEnv("TELCLAUDE_HERMES_MCP_RELAY_TOKEN");
 		restoreEnv("TELCLAUDE_HERMES_LIVE_MCP_ALLOWED_PEERS");
+		restoreEnv("TELCLAUDE_CODEX_UPSTREAM");
+		restoreEnv("TELCLAUDE_CODEX_UPSTREAM_ORIGIN");
+		restoreEnv("TELCLAUDE_CODEX_UPSTREAM_BASE_PATH");
+		restoreEnv("TELCLAUDE_FLEET_LLM_VAULT_TARGET");
+		restoreEnv("TELCLAUDE_FLEET_LLM_API_KEY");
 		resetOpenAiCodexProxyState();
 		vi.unstubAllGlobals();
 	});
@@ -140,7 +154,7 @@ describe("OpenAI Codex relay proxy", () => {
 		expect(
 			loggerMock.info.mock.calls.some(
 				([meta, message]) =>
-					message === "proxying to OpenAI Codex subscription backend" &&
+					message === "proxying Codex-shaped request to configured upstream" &&
 					(meta as { authSource?: string }).authSource === "relay-codex-vault-oauth2-refreshable",
 			),
 		).toBe(true);
@@ -178,7 +192,7 @@ describe("OpenAI Codex relay proxy", () => {
 		expect(
 			loggerMock.info.mock.calls.some(
 				([meta, message]) =>
-					message === "proxying to OpenAI Codex subscription backend" &&
+					message === "proxying Codex-shaped request to configured upstream" &&
 					(meta as { authSource?: string }).authSource === "relay-codex-vault-oauth2-refreshable",
 			),
 		).toBe(true);
@@ -470,6 +484,7 @@ describe("OpenAI Codex relay proxy", () => {
 			const payload = decodePeerBoundTokenPayload(body.token);
 			expect(payload).toMatchObject({
 				version: 1,
+				lane: "hermes",
 				tokenScope,
 				peerAddress: "127.0.0.1",
 			});
@@ -486,7 +501,7 @@ describe("OpenAI Codex relay proxy", () => {
 					peerAddress: "127.0.0.1",
 					now: new Date(payload.issuedAt),
 				}),
-			).toMatchObject({ ok: true, runId: payload.runId, tokenScope });
+			).toMatchObject({ ok: true, runId: payload.runId, tokenScope, lane: "hermes" });
 		}
 
 		// Negative cases on /_telclaude/mint-token:
@@ -769,6 +784,284 @@ describe("OpenAI Codex relay proxy", () => {
 		expect(vaultClientMock.getSecret).not.toHaveBeenCalled();
 	});
 
+	describe("fleet-llm gateway upstream (default)", () => {
+		beforeEach(() => {
+			delete process.env.TELCLAUDE_CODEX_UPSTREAM;
+			vaultClientMock.getSecret.mockResolvedValue({
+				type: "get-secret",
+				ok: true,
+				value: "gateway-client-key",
+			});
+		});
+
+		it("defaults to the fleet gateway with the vault bearer key and no ChatGPT headers", async () => {
+			const fetchSpy = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+				expect(String(input)).toBe(
+					"https://william.tailf815c1.ts.net/v1/fleet-llm/v1/models",
+				);
+				const headers = new Headers(init?.headers);
+				expect(headers.get("authorization")).toBe("Bearer gateway-client-key");
+				expect(headers.get("chatgpt-account-id")).toBeNull();
+				expect(headers.get("originator")).toBeNull();
+				expect(headers.get("user-agent")).toBeNull();
+				return new Response(JSON.stringify({ data: [{ id: "local-qwen4" }] }), {
+					status: 200,
+					headers: { "Content-Type": "application/json" },
+				});
+			});
+			vi.stubGlobal("fetch", fetchSpy);
+
+			const result = await makeRequest(
+				baseUrl,
+				"/v1/openai-codex-proxy/models",
+				undefined,
+				"GET",
+				relayAuthHeaders(undefined, "hermes"),
+			);
+
+			expect(result.status).toBe(200);
+			expect(result.body).toContain("local-qwen4");
+			expect(vaultClientMock.getSecret).toHaveBeenCalledWith("fleet-llm-router");
+			expect(vaultClientMock.getToken).not.toHaveBeenCalled();
+		});
+
+		it("maps /responses onto the gateway endpoint and keeps the logical relay proof path", async () => {
+			const requestBody = JSON.stringify({ model: "local-qwen4", input: "reply ok" });
+			const fetchSpy = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+				expect(String(input)).toBe(
+					"https://william.tailf815c1.ts.net/v1/fleet-llm/v1/responses",
+				);
+				const headers = new Headers(init?.headers);
+				expect(headers.get("authorization")).toBe("Bearer gateway-client-key");
+				return new Response(JSON.stringify({ output_text: "ok" }), {
+					status: 200,
+					headers: { "Content-Type": "application/json" },
+				});
+			});
+			vi.stubGlobal("fetch", fetchSpy);
+
+			const response = await makeRequest(
+				baseUrl,
+				"/v1/openai-codex-proxy/responses",
+				requestBody,
+				"POST",
+				relayAuthHeaders(undefined, "hermes"),
+			);
+			const proof = await makeRequest(
+				baseUrl,
+				"/v1/openai-codex-proxy/_telclaude/relay-proof/latest",
+				undefined,
+				"GET",
+				relayAuthHeaders(undefined, "hermes"),
+			);
+
+			expect(response.status).toBe(200);
+			expect(proof.status).toBe(200);
+			const parsed = JSON.parse(proof.body) as Record<string, unknown>;
+			expect(parsed).toMatchObject({
+				method: "POST",
+				path: "/backend-api/codex/responses",
+				upstreamStatus: 200,
+				model: "local-qwen4",
+			});
+		});
+
+		it("prefers the TELCLAUDE_FLEET_LLM_API_KEY env override over vault", async () => {
+			process.env.TELCLAUDE_FLEET_LLM_API_KEY = "env-gateway-key";
+			const fetchSpy = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+				const headers = new Headers(init?.headers);
+				expect(headers.get("authorization")).toBe("Bearer env-gateway-key");
+				return new Response(JSON.stringify({ data: [] }), {
+					status: 200,
+					headers: { "Content-Type": "application/json" },
+				});
+			});
+			vi.stubGlobal("fetch", fetchSpy);
+
+			const result = await makeRequest(
+				baseUrl,
+				"/v1/openai-codex-proxy/models",
+				undefined,
+				"GET",
+				relayAuthHeaders(undefined, "hermes"),
+			);
+
+			expect(result.status).toBe(200);
+			expect(vaultClientMock.getSecret).not.toHaveBeenCalled();
+		});
+
+		it("honors gateway origin, base path, and vault target overrides", async () => {
+			process.env.TELCLAUDE_CODEX_UPSTREAM_ORIGIN = "https://gateway.example";
+			process.env.TELCLAUDE_CODEX_UPSTREAM_BASE_PATH = "/fleet/v2";
+			process.env.TELCLAUDE_FLEET_LLM_VAULT_TARGET = "custom-target";
+			vaultClientMock.getSecret.mockResolvedValue({
+				type: "get-secret",
+				ok: true,
+				value: "custom-key",
+			});
+			const fetchSpy = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+				expect(String(input)).toBe("https://gateway.example/fleet/v2/models");
+				const headers = new Headers(init?.headers);
+				expect(headers.get("authorization")).toBe("Bearer custom-key");
+				return new Response(JSON.stringify({ data: [] }), {
+					status: 200,
+					headers: { "Content-Type": "application/json" },
+				});
+			});
+			vi.stubGlobal("fetch", fetchSpy);
+
+			const result = await makeRequest(
+				baseUrl,
+				"/v1/openai-codex-proxy/models",
+				undefined,
+				"GET",
+				relayAuthHeaders(undefined, "hermes"),
+			);
+
+			expect(result.status).toBe(200);
+			expect(vaultClientMock.getSecret).toHaveBeenCalledWith("custom-target");
+		});
+
+		it("fails loud when no gateway credential is provisioned", async () => {
+			isVaultAvailableMock.mockResolvedValue(false);
+			const fetchSpy = vi.fn();
+			vi.stubGlobal("fetch", fetchSpy);
+
+			const result = await makeRequest(
+				baseUrl,
+				"/v1/openai-codex-proxy/models",
+				undefined,
+				"GET",
+				relayAuthHeaders(undefined, "hermes"),
+			);
+
+			expect(result.status).toBe(500);
+			expect(result.body).toContain("fleet-llm gateway credential");
+			expect(fetchSpy).not.toHaveBeenCalled();
+		});
+
+		it("rejects an invalid gateway origin override before calling upstream", async () => {
+			process.env.TELCLAUDE_CODEX_UPSTREAM_ORIGIN = "not-a-url";
+			const fetchSpy = vi.fn();
+			vi.stubGlobal("fetch", fetchSpy);
+
+			const result = await makeRequest(
+				baseUrl,
+				"/v1/openai-codex-proxy/models",
+				undefined,
+				"GET",
+				relayAuthHeaders(undefined, "hermes"),
+			);
+
+			expect(result.status).toBe(500);
+			expect(result.body).toContain("not configured correctly");
+			expect(fetchSpy).not.toHaveBeenCalled();
+		});
+	});
+
+	describe("lane-scoped upstream selection", () => {
+		it("pins the cli lane to the ChatGPT upstream even in gateway mode", async () => {
+			delete process.env.TELCLAUDE_CODEX_UPSTREAM;
+			const fetchSpy = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+				expect(String(input)).toBe(
+					"https://chatgpt.com/backend-api/codex/models?client_version=1.0.0",
+				);
+				const headers = new Headers(init?.headers);
+				expect(headers.get("authorization")).toBe(`Bearer ${DEFAULT_CODEX_ACCESS_TOKEN}`);
+				return new Response(JSON.stringify({ data: [] }), {
+					status: 200,
+					headers: { "Content-Type": "application/json" },
+				});
+			});
+			vi.stubGlobal("fetch", fetchSpy);
+
+			const result = await makeRequest(
+				baseUrl,
+				"/v1/openai-codex-proxy/models?client_version=1.0.0",
+				undefined,
+				"GET",
+				relayAuthHeaders(undefined, "cli"),
+			);
+
+			expect(result.status).toBe(200);
+			expect(vaultClientMock.getToken).toHaveBeenCalledWith("openai-codex");
+			expect(vaultClientMock.getSecret).not.toHaveBeenCalled();
+			expect(
+				loggerMock.info.mock.calls.some(
+					([meta, message]) =>
+						message === "proxying Codex-shaped request to configured upstream" &&
+						(meta as { lane?: string; upstreamMode?: string }).lane === "cli" &&
+						(meta as { lane?: string; upstreamMode?: string }).upstreamMode === "chatgpt",
+				),
+			).toBe(true);
+		});
+
+		it("keeps the hermes lane on the ChatGPT upstream under the chatgpt opt-in", async () => {
+			// Outer beforeEach pins TELCLAUDE_CODEX_UPSTREAM=chatgpt.
+			const fetchSpy = vi.fn(async (input: RequestInfo | URL) => {
+				expect(String(input)).toBe(
+					"https://chatgpt.com/backend-api/codex/models?client_version=1.0.0",
+				);
+				return new Response(JSON.stringify({ data: [] }), {
+					status: 200,
+					headers: { "Content-Type": "application/json" },
+				});
+			});
+			vi.stubGlobal("fetch", fetchSpy);
+
+			const result = await makeRequest(
+				baseUrl,
+				"/v1/openai-codex-proxy/models?client_version=1.0.0",
+				undefined,
+				"GET",
+				relayAuthHeaders(undefined, "hermes"),
+			);
+
+			expect(result.status).toBe(200);
+			expect(vaultClientMock.getToken).toHaveBeenCalledWith("openai-codex");
+			expect(vaultClientMock.getSecret).not.toHaveBeenCalled();
+		});
+
+		it("treats lane-less legacy tokens as cli so they never reach the gateway", async () => {
+			delete process.env.TELCLAUDE_CODEX_UPSTREAM;
+			const secret = process.env.TELCLAUDE_OPENAI_CODEX_PROXY_TOKEN;
+			if (!secret) throw new Error("missing test relay proxy token secret");
+			const legacyToken = signPeerBoundTokenPayload(
+				{
+					version: 1,
+					tokenScope: "run",
+					runId: "legacy-run",
+					peerAddress: "127.0.0.1",
+					issuedAt: Date.now(),
+					expiresAt: Date.now() + 300_000,
+					nonce: "legacy-nonce",
+				},
+				secret,
+			);
+			const fetchSpy = vi.fn(async (input: RequestInfo | URL) => {
+				expect(String(input)).toBe(
+					"https://chatgpt.com/backend-api/codex/models?client_version=1.0.0",
+				);
+				return new Response(JSON.stringify({ data: [] }), {
+					status: 200,
+					headers: { "Content-Type": "application/json" },
+				});
+			});
+			vi.stubGlobal("fetch", fetchSpy);
+
+			const result = await makeRequest(
+				baseUrl,
+				"/v1/openai-codex-proxy/models?client_version=1.0.0",
+				undefined,
+				"GET",
+				{ Authorization: `Bearer ${legacyToken}` },
+			);
+
+			expect(result.status).toBe(200);
+			expect(vaultClientMock.getSecret).not.toHaveBeenCalled();
+		});
+	});
+
 	it("allows only loopback, RFC1918, and IPv6 ULA clients", () => {
 		expect(isOpenAiCodexProxyAllowedClientAddress("127.0.0.1")).toBe(true);
 		expect(isOpenAiCodexProxyAllowedClientAddress("::1")).toBe(true);
@@ -833,26 +1126,34 @@ function makeRequest(
 
 function relayAuthHeaders(
 	extra: Record<string, string | string[]> = {},
+	lane: "hermes" | "cli" = "cli",
 ): Record<string, string | string[]> {
 	return {
-		Authorization: `Bearer ${peerBoundToken({ runId: "test-run" })}`,
+		Authorization: `Bearer ${peerBoundToken({ runId: "test-run", lane })}`,
 		...extra,
 	};
 }
 
-function peerBoundToken(input: { peerAddress?: string; runId: string; now?: Date }): string {
+function peerBoundToken(input: {
+	peerAddress?: string;
+	runId: string;
+	lane?: "hermes" | "cli";
+	now?: Date;
+}): string {
 	const secret = process.env.TELCLAUDE_OPENAI_CODEX_PROXY_TOKEN;
 	if (!secret) throw new Error("missing test relay proxy token secret");
 	return mintOpenAiCodexPeerBoundProxyToken({
 		secret,
 		peerAddress: input.peerAddress ?? "127.0.0.1",
 		runId: input.runId,
+		lane: input.lane,
 		now: input.now,
 	});
 }
 
 function decodePeerBoundTokenPayload(token: string): {
 	version: 1;
+	lane: "hermes" | "cli";
 	tokenScope: "run" | "server";
 	runId: string;
 	peerAddress: string;

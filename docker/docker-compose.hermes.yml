@@ -72,6 +72,7 @@ services:
       - "generativelanguage.googleapis.com:192.0.2.1"
       - "openrouter.ai:192.0.2.1"
       - "api.x.ai:192.0.2.1"
+      - "william.tailf815c1.ts.net:192.0.2.1"
     environment:
       - API_SERVER_ENABLED=true
       - API_SERVER_HOST=0.0.0.0
@@ -80,8 +81,13 @@ services:
       - HERMES_HOME=/home/hermes/.hermes
       - HOME=/home/hermes
       - HERMES_INFERENCE_PROVIDER=openai-codex
-      - HERMES_INFERENCE_MODEL=${TELCLAUDE_HERMES_INFERENCE_MODEL:-gpt-5.5}
+      # Blank default: the entrypoint resolves the default model from the relay's
+      # upstream mode (gateway → local-qwen4, chatgpt opt-in → gpt-5.5) so the
+      # model can never mismatch the upstream the relay routes to.
+      - HERMES_INFERENCE_MODEL=${TELCLAUDE_HERMES_INFERENCE_MODEL:-}
       - HERMES_CODEX_BASE_URL=http://telclaude:8790/v1/openai-codex-proxy
+      # The relay's upstream mode, so the entrypoint can align the default model.
+      - TELCLAUDE_CODEX_UPSTREAM=${TELCLAUDE_CODEX_UPSTREAM:-}
       # The HMAC master secret (TELCLAUDE_OPENAI_CODEX_PROXY_TOKEN) stays strictly
       # on the relay; the entrypoint fetches a peer-bound token at startup via
       # POST /v1/openai-codex-proxy/_telclaude/mint-token authenticated with
@@ -145,6 +151,7 @@ services:
       - "generativelanguage.googleapis.com:192.0.2.1"
       - "openrouter.ai:192.0.2.1"
       - "api.x.ai:192.0.2.1"
+      - "william.tailf815c1.ts.net:192.0.2.1"
     environment:
       - API_SERVER_ENABLED=true
       - API_SERVER_HOST=0.0.0.0
@@ -153,8 +160,12 @@ services:
       - HERMES_HOME=/home/hermes/.hermes-social
       - HOME=/home/hermes
       - HERMES_INFERENCE_PROVIDER=openai-codex
-      - HERMES_INFERENCE_MODEL=${TELCLAUDE_HERMES_SOCIAL_INFERENCE_MODEL:-gpt-5.5}
+      # Blank default: the entrypoint resolves the default model from the relay's
+      # upstream mode (gateway → local-qwen4, chatgpt opt-in → gpt-5.5).
+      - HERMES_INFERENCE_MODEL=${TELCLAUDE_HERMES_SOCIAL_INFERENCE_MODEL:-}
       - HERMES_CODEX_BASE_URL=http://telclaude:8790/v1/openai-codex-proxy
+      # The relay's upstream mode, so the entrypoint can align the default model.
+      - TELCLAUDE_CODEX_UPSTREAM=${TELCLAUDE_CODEX_UPSTREAM:-}
       # The HMAC master secret (TELCLAUDE_OPENAI_CODEX_PROXY_TOKEN) stays strictly
       # on the relay; the entrypoint fetches a peer-bound token at startup via
       # POST /v1/openai-codex-proxy/_telclaude/mint-token authenticated with

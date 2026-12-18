@@ -43,23 +43,23 @@ describe("model routing", () => {
 		clearChatModelPreference(123);
 
 		expect(resolveModelRoute(123)).toEqual({
-			effectiveProviderId: "anthropic",
+			effectiveProviderId: "fleet-gateway",
 			fallbackState: "default",
 			detail: "Hermes default",
 		});
 	});
 
-	it("passes executable Anthropic preferences through", () => {
+	it("passes executable fleet-gateway preferences through", () => {
 		setChatModelPreference({
 			chatId: 123,
-			providerId: "anthropic",
-			modelId: "claude-sonnet-4-5-20250929",
+			providerId: "fleet-gateway",
+			modelId: "local-qwen4",
 		});
 
 		expect(resolveModelRoute(123)).toEqual(
 			expect.objectContaining({
-				effectiveProviderId: "anthropic",
-				effectiveModel: "claude-sonnet-4-5-20250929",
+				effectiveProviderId: "fleet-gateway",
+				effectiveModel: "local-qwen4",
 				fallbackState: "override",
 			}),
 		);
@@ -76,12 +76,25 @@ describe("model routing", () => {
 		expect(route.effectiveModel).toBeUndefined();
 		expect(route).toEqual(
 			expect.objectContaining({
-				effectiveProviderId: "anthropic",
+				effectiveProviderId: "fleet-gateway",
 				fallbackState: "fallback",
 				requestedProviderId: "openai",
 				requestedModelId: "gpt-5",
 			}),
 		);
+	});
+
+	it("falls back for catalog-only Anthropic preferences", () => {
+		setChatModelPreference({
+			chatId: 123,
+			providerId: "anthropic",
+			modelId: "claude-sonnet-4-5-20250929",
+		});
+
+		const route = resolveModelRoute(123);
+		expect(route.effectiveModel).toBeUndefined();
+		expect(route.fallbackState).toBe("fallback");
+		expect(route.detail).toContain("ignored preference anthropic:claude-sonnet-4-5-20250929");
 	});
 
 	it("uses profile default model when there is no chat preference", () => {
@@ -91,15 +104,15 @@ describe("model routing", () => {
 				label: "Engineer",
 				implicit: false,
 				defaultModel: {
-					providerId: "anthropic",
-					modelId: "claude-haiku-4-5-20251001",
+					providerId: "fleet-gateway",
+					modelId: "local-qwen4",
 				},
 			},
 		});
 
 		expect(route).toEqual(
 			expect.objectContaining({
-				effectiveModel: "claude-haiku-4-5-20251001",
+				effectiveModel: "local-qwen4",
 				fallbackState: "profile",
 				profileId: "engineer",
 			}),
@@ -109,8 +122,8 @@ describe("model routing", () => {
 	it("lets executable chat preferences override profile defaults", () => {
 		setChatModelPreference({
 			chatId: 123,
-			providerId: "anthropic",
-			modelId: "claude-opus-4-5-20250929",
+			providerId: "fleet-gateway",
+			modelId: "local-qwen4",
 		});
 
 		const route = resolveModelRoute(123, {
@@ -119,15 +132,15 @@ describe("model routing", () => {
 				label: "Engineer",
 				implicit: false,
 				defaultModel: {
-					providerId: "anthropic",
-					modelId: "claude-haiku-4-5-20251001",
+					providerId: "openai",
+					modelId: "gpt-5",
 				},
 			},
 		});
 
 		expect(route).toEqual(
 			expect.objectContaining({
-				effectiveModel: "claude-opus-4-5-20250929",
+				effectiveModel: "local-qwen4",
 				fallbackState: "override",
 			}),
 		);
@@ -146,16 +159,16 @@ describe("model routing", () => {
 				label: "Engineer",
 				implicit: false,
 				defaultModel: {
-					providerId: "anthropic",
-					modelId: "claude-sonnet-4-5-20250929",
+					providerId: "fleet-gateway",
+					modelId: "local-qwen4",
 				},
 			},
 		});
 
-		expect(route.effectiveModel).toBe("claude-sonnet-4-5-20250929");
+		expect(route.effectiveModel).toBe("local-qwen4");
 		expect(route.fallbackState).toBe("fallback");
 		expect(route.detail).toContain("ignored preference openai:gpt-5");
-		expect(route.detail).toContain("profile default anthropic:claude-sonnet-4-5-20250929");
+		expect(route.detail).toContain("profile default fleet-gateway:local-qwen4");
 	});
 
 	it("degrades to Hermes default when profile default is not executable", () => {
@@ -177,7 +190,8 @@ describe("model routing", () => {
 	});
 
 	it("rejects non-executable model IDs", () => {
-		expect(assertExecutableModelId("claude-haiku-4-5-20251001")).toBe("claude-haiku-4-5-20251001");
+		expect(assertExecutableModelId("local-qwen4")).toBe("local-qwen4");
+		expect(() => assertExecutableModelId("claude-haiku-4-5-20251001")).toThrow(/not executable/);
 		expect(() => assertExecutableModelId("gpt-5")).toThrow(/not executable/);
 	});
 });

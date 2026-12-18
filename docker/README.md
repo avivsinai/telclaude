@@ -365,11 +365,18 @@ The overlay (`docker-compose.hermes.yml`) adds two pinned upstream Hermes contai
 | **Capabilities** | `cap_drop: ALL`, `no-new-privileges` |
 | **Filesystem** | Read-only root; `noexec` tmpfs for `/tmp`, `/home/hermes`, `/run` |
 | **Resources** | 2GB memory, 2 CPUs, 256 PIDs |
-| **Model egress** | Model-provider hostnames (OpenAI, Anthropic, Google, OpenRouter, x.ai) pinned to a blackhole IP (`192.0.2.1`) — direct inference egress fails at the network layer |
+| **Model egress** | Model-provider hostnames (OpenAI, Anthropic, Google, OpenRouter, x.ai) and the fleet gateway host pinned to a blackhole IP (`192.0.2.1`) — direct inference egress fails at the network layer; only the relay may leave toward an upstream |
 
-Inference is routed only through the relay's OpenAI Codex proxy (`HERMES_CODEX_BASE_URL=http://telclaude:8790/v1/openai-codex-proxy`). The entrypoint (`hermes-contained-entrypoint.sh`) curates skills from the upstream Hermes skills directory (`TELCLAUDE_HERMES_SOURCE_SKILLS_DIR=/opt/hermes/skills`) into a read-only `skills.external_dirs` tree against read-only allowlists — `hermes-contained-skills.allowlist` for private/cron/observer and `hermes-social-skills.allowlist` for social — while the managed `$HERMES_HOME/skills` directory is an empty root-owned `0550` tmpfs mount. Social does not inherit the broad private allowlist. The entrypoint rejects path traversal and any entry missing a `SKILL.md`, writes the `.no-bundled-skills` marker, and mints a peer-bound Codex relay token so model traffic can only reach the relay's proxy route.
+Inference is routed only through the relay's OpenAI Codex proxy (`HERMES_CODEX_BASE_URL=http://telclaude:8790/v1/openai-codex-proxy`). By default the proxy forwards the trusted Hermes lane to the homelab fleet-llm gateway (virtual model `local-qwen4`) over Tailscale Serve — the relay reads the gateway bearer key from vault target `fleet-llm-router` (env override `TELCLAUDE_FLEET_LLM_API_KEY`). The codex-CLI lane (explicit `gpt-5.x` work units) always keeps the original ChatGPT Codex upstream — the gateway serves the qwen lane only. The gateway mode itself stays available as an opt-out for the Hermes lane with `TELCLAUDE_CODEX_UPSTREAM=chatgpt` (vault OAuth credential + Cloudflare headers), and the entrypoint aligns the default `HERMES_INFERENCE_MODEL` with the upstream mode (`local-qwen4` for gateway, `gpt-5.5` for chatgpt) so a model/upstream mismatch never ships. The entrypoint (`hermes-contained-entrypoint.sh`) curates skills from the upstream Hermes skills directory (`TELCLAUDE_HERMES_SOURCE_SKILLS_DIR=/opt/hermes/skills`) into a read-only `skills.external_dirs` tree against read-only allowlists — `hermes-contained-skills.allowlist` for private/cron/observer and `hermes-social-skills.allowlist` for social — while the managed `$HERMES_HOME/skills` directory is an empty root-owned `0550` tmpfs mount. Social does not inherit the broad private allowlist. The entrypoint rejects path traversal and any entry missing a `SKILL.md`, writes the `.no-bundled-skills` marker, and mints a peer-bound Codex relay token so model traffic can only reach the relay's proxy route.
 
-When the relay firewall is enabled, configure `security.network.additionalDomains` in the deployment config with `chatgpt.com` for the relay. The contained Hermes runtime reaches Codex only through the relay proxy.
+When the relay firewall is enabled, configure `security.network.additionalDomains` in the deployment config with both the gateway host (default `william.tailf815c1.ts.net`, the Hermes lane's upstream) and `chatgpt.com` (the codex-CLI lane's upstream, always active regardless of `TELCLAUDE_CODEX_UPSTREAM`). The contained Hermes runtime reaches inference only through the relay proxy.
+
+Provision the gateway bearer key into vault on the relay host (never pass it as an argument or write it to a file):
+
+```sh
+ssh <gateway-host> 'sudo cat /etc/fleet-llm-router/client.key'  # read the key
+telclaude vault add secret fleet-llm-router                     # paste it at the hidden prompt
+```
 
 ### Relay live MCP bridge
 
@@ -419,12 +426,14 @@ as advisory readiness without failing a minimal deployment.
 | `TELCLAUDE_HERMES_SOCIAL_API_SERVER_KEY` | Yes | Ephemeral Bearer shared between relay and the social contained API server (port `8642`). Generate separately from the private runtime key |
 | `TELCLAUDE_HERMES_MCP_RELAY_TOKEN` | Yes | Ephemeral relay-to-Hermes live MCP transport token. Generate per `compose up` and rotate with the API-server keys |
 | `TELCLAUDE_OPENAI_CODEX_PROXY_TOKEN` | Yes | Relay-scoped OpenAI Codex subscription token (relay owns the credential; Hermes only sees a peer-bound relay token) |
+| `TELCLAUDE_FLEET_LLM_API_KEY` | No | Fleet-llm gateway bearer key env override; leave blank to use the vault secret at target `fleet-llm-router` (default inference upstream) |
+| `TELCLAUDE_CODEX_UPSTREAM` | No | Codex relay proxy upstream: blank/`gateway` (default) = fleet-llm gateway; `chatgpt` = ChatGPT Codex upstream |
 | `OPERATOR_RPC_AGENT_PUBLIC_KEY` | Yes | Operator RPC public key (`pnpm dev keygen operator`); relay verifies operator RPC mutations |
 | `OPERATOR_RPC_RELAY_PRIVATE_KEY` | Yes | Operator relay private key; signs relay-observed RPC responses such as rollback evidence |
 | `NETWORK_PROBE_RUNNER_RPC_RELAY_PRIVATE_KEY` | Yes | Network-probe runner private key; signs machine-observed network-probe reports |
 | `NETWORK_PROBE_RUNNER_RPC_RELAY_PUBLIC_KEY` | Yes | Network-probe runner public key; verifies network-probe report attestations |
 | `TELCLAUDE_HERMES_IMAGE` | No | Override the pinned Hermes image digest (default pinned in the compose file) |
-| `TELCLAUDE_HERMES_INFERENCE_MODEL` | No | Hermes inference model (default `gpt-5.5`) |
+| `TELCLAUDE_HERMES_INFERENCE_MODEL` | No | Hermes inference model; when unset the entrypoint defaults it from the upstream mode (`local-qwen4` for the fleet gateway, `gpt-5.5` for the `chatgpt` opt-in) |
 | `TELCLAUDE_HERMES_LIVE_MCP_ENABLED` | No | Enable the relay live MCP bridge (default `0`) |
 | `TELCLAUDE_HERMES_RELAY_IP` / `TELCLAUDE_HERMES_SOCIAL_RELAY_IP` | No | Override the relay IP on the private/social networks (defaults `172.30.92.10` / `172.30.93.10`) |
 | `TELCLAUDE_HERMES_CONTAINED_IP` / `TELCLAUDE_HERMES_SOCIAL_IP` | No | Override private/social runtime IPs (defaults `172.30.92.11` / `172.30.93.11`) |

@@ -376,11 +376,11 @@ describe("auto-reply executeAndReply", () => {
 		expect(redactors[1]?.processChunk).toHaveBeenCalledWith("secret fallback");
 	});
 
-	it("passes the chat's Anthropic model preference into session execution", async () => {
+	it("passes the chat's model preference into session execution", async () => {
 		getChatModelPreferenceImpl.mockReturnValue({
 			chatId: 123,
-			providerId: "anthropic",
-			modelId: "claude-sonnet-4-5-20250929",
+			providerId: "fleet-gateway",
+			modelId: "local-qwen4",
 		});
 		executeHermesQueryImpl.mockReturnValueOnce(
 			(async function* () {
@@ -403,7 +403,7 @@ describe("auto-reply executeAndReply", () => {
 
 		expect(executeHermesQueryImpl).toHaveBeenCalledWith(
 			"please respond",
-			expect.objectContaining({ model: "claude-sonnet-4-5-20250929" }),
+			expect.objectContaining({ model: "local-qwen4" }),
 		);
 	});
 
@@ -664,8 +664,8 @@ describe("auto-reply executeAndReply", () => {
 						soulPath: "docs/soul.md",
 						allowedSkills: ["telegram-reply"],
 						defaultModel: {
-							providerId: "anthropic",
-							modelId: "claude-haiku-4-5-20251001",
+							providerId: "fleet-gateway",
+							modelId: "local-qwen4",
 						},
 					},
 				],
@@ -676,7 +676,7 @@ describe("auto-reply executeAndReply", () => {
 		expect(executeHermesQueryImpl).toHaveBeenCalledWith(
 			"please respond",
 			expect.objectContaining({
-				model: "claude-haiku-4-5-20251001",
+				model: "local-qwen4",
 				allowedSkills: ["telegram-reply"],
 				systemPromptAppend: expect.stringContaining('<profile-soul id="engineer"'),
 			}),

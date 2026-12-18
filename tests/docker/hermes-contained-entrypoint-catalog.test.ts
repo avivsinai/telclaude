@@ -335,13 +335,116 @@ describe("hermes-contained-entrypoint.sh generated runtime profile custody", () 
 					secret: codexRootToken,
 					peerAddress: "127.0.0.1",
 				}),
-			).toMatchObject({ ok: true, tokenScope: "run" });
+			).toMatchObject({ ok: true, tokenScope: "run", lane: "hermes" });
 			expect(
 				verifyOpenAiCodexPeerBoundProxyToken(accessToken ?? null, {
 					secret: codexRootToken,
 					peerAddress: "172.30.92.99",
 				}),
 			).toMatchObject({ ok: false, reason: "peer address mismatch" });
+		} finally {
+			relayServer.close();
+			resetOpenAiCodexProxyState();
+			if (prevCodex === undefined) delete process.env.TELCLAUDE_OPENAI_CODEX_PROXY_TOKEN;
+			else process.env.TELCLAUDE_OPENAI_CODEX_PROXY_TOKEN = prevCodex;
+			if (prevMcp === undefined) delete process.env.TELCLAUDE_HERMES_MCP_RELAY_TOKEN;
+			else process.env.TELCLAUDE_HERMES_MCP_RELAY_TOKEN = prevMcp;
+			if (prevPeers === undefined) delete process.env.TELCLAUDE_HERMES_LIVE_MCP_ALLOWED_PEERS;
+			else process.env.TELCLAUDE_HERMES_LIVE_MCP_ALLOWED_PEERS = prevPeers;
+		}
+	});
+
+	it("defaults HERMES_INFERENCE_MODEL from the relay upstream mode when unset", async () => {
+		tempRoot = fs.mkdtempSync("/tmp/hermes-entrypoint-profile-");
+		const sourceSkills = path.join(tempRoot, "source-skills");
+		const skillDir = path.join(sourceSkills, "productivity", "memory-search");
+		const allowlistPath = path.join(tempRoot, "allowlist");
+		const codexRootToken = "relay-root-codex-token-sentinel-123456";
+		const mcpTransportToken = "mcp-transport-token-sentinel-abcdef123456";
+
+		fs.mkdirSync(skillDir, { recursive: true });
+		fs.writeFileSync(path.join(skillDir, "SKILL.md"), "---\nname: memory-search\n---\n");
+		fs.writeFileSync(allowlistPath, "productivity/memory-search\n");
+
+		const prevCodex = process.env.TELCLAUDE_OPENAI_CODEX_PROXY_TOKEN;
+		const prevMcp = process.env.TELCLAUDE_HERMES_MCP_RELAY_TOKEN;
+		const prevPeers = process.env.TELCLAUDE_HERMES_LIVE_MCP_ALLOWED_PEERS;
+		process.env.TELCLAUDE_OPENAI_CODEX_PROXY_TOKEN = codexRootToken;
+		process.env.TELCLAUDE_HERMES_MCP_RELAY_TOKEN = mcpTransportToken;
+		process.env.TELCLAUDE_HERMES_LIVE_MCP_ALLOWED_PEERS = "127.0.0.1";
+
+		const relayServer = startCapabilityServer({ port: 0, host: "127.0.0.1" });
+		await once(relayServer, "listening");
+		const address = relayServer.address() as AddressInfo;
+		const mintUrl = `http://127.0.0.1:${address.port}/v1/openai-codex-proxy/_telclaude/mint-token`;
+
+		const runEntrypoint = async (
+			hermesHome: string,
+			upstream: string | undefined,
+			explicitModel?: string,
+		) => {
+			const childEnv: Record<string, string | undefined> = {
+				...process.env,
+				HERMES_HOME: hermesHome,
+				HERMES_INFERENCE_PROVIDER: "openai-codex",
+				HERMES_CODEX_BASE_URL: relayProxyUrl,
+				TELCLAUDE_HERMES_CODEX_MINT_URL: mintUrl,
+				TELCLAUDE_HERMES_MCP_URL: mcpRelayUrl,
+				TELCLAUDE_HERMES_MCP_RELAY_TOKEN: mcpTransportToken,
+				TELCLAUDE_HERMES_SKILL_ALLOWLIST: allowlistPath,
+				TELCLAUDE_HERMES_SOURCE_SKILLS_DIR: sourceSkills,
+				TELCLAUDE_HERMES_CURATED_BUNDLED_SKILLS: path.join(tempRoot, "curated"),
+				TELCLAUDE_HERMES_SKILL_CATALOG_MOUNT: path.join(tempRoot, "absent-catalog"),
+				TELCLAUDE_HERMES_ENTRYPOINT_TEST_ALLOW_TMP_HOME: "1",
+				TELCLAUDE_HERMES_MCP_STARTUP_WAIT_SECONDS: "10",
+				TELCLAUDE_CODEX_UPSTREAM: upstream ?? "",
+			};
+			delete childEnv.TELCLAUDE_OPENAI_CODEX_PROXY_TOKEN;
+			if (explicitModel === undefined) {
+				delete childEnv.HERMES_INFERENCE_MODEL;
+			} else {
+				childEnv.HERMES_INFERENCE_MODEL = explicitModel;
+			}
+			const { stdout, stderr } = await execFileAsync("sh", [entrypointPath, "provision-profile-only"], {
+				cwd: repoRoot,
+				env: childEnv,
+				encoding: "utf8",
+			});
+			return {
+				stdout,
+				stderr,
+				config: fs.readFileSync(path.join(hermesHome, "config.yaml"), "utf8"),
+			};
+		};
+
+		try {
+			// Gateway mode (default): the default model must be the gateway's
+			// virtual model so the proxy never forwards a model it 404s on.
+			const gatewayRun = await runEntrypoint(path.join(tempRoot, "home-gateway"), undefined);
+			expect(gatewayRun.stdout).toContain(
+				"HERMES_INFERENCE_MODEL unset; defaulting to local-qwen4 for upstream gateway",
+			);
+			expect(gatewayRun.config).toContain("  default: local-qwen4");
+
+			// ChatGPT opt-in: the default model must be a Codex model the
+			// ChatGPT upstream actually serves.
+			const chatgptRun = await runEntrypoint(path.join(tempRoot, "home-chatgpt"), "chatgpt");
+			expect(chatgptRun.stdout).toContain(
+				"HERMES_INFERENCE_MODEL unset; defaulting to gpt-5.5 for upstream chatgpt",
+			);
+			expect(chatgptRun.config).toContain("  default: gpt-5.5");
+
+			// Explicit override wins, but a model the fleet gateway cannot
+			// serve must warn (the gateway 404s on unknown models).
+			const explicitRun = await runEntrypoint(
+				path.join(tempRoot, "home-explicit"),
+				undefined,
+				"gpt-5.5",
+			);
+			expect(explicitRun.config).toContain("  default: gpt-5.5");
+			expect(explicitRun.stderr).toContain(
+				"WARNING: HERMES_INFERENCE_MODEL=gpt-5.5 explicitly set while upstream is the fleet gateway",
+			);
 		} finally {
 			relayServer.close();
 			resetOpenAiCodexProxyState();

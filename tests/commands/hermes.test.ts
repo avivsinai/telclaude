@@ -3357,7 +3357,7 @@ printf '%s\\n' 'HERMES_OK_DOCKEREXEC'
 				secret: "relay-scoped-proxy-token",
 				peerAddress: CLI_HEADLESS_TEST_CONTAINED_IP,
 			}),
-		).toMatchObject({ ok: true, tokenScope: "run" });
+		).toMatchObject({ ok: true, tokenScope: "run", lane: "hermes" });
 		expect(
 			verifyOpenAiCodexPeerBoundProxyToken(accessToken, {
 				secret: "relay-scoped-proxy-token",

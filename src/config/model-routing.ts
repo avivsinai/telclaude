@@ -17,6 +17,14 @@ export type ModelRoute = {
 
 const HERMES_DEFAULT_DETAIL = "Hermes default";
 
+/**
+ * Provider that backs the "Hermes default" route. The contained Hermes runtime
+ * executes only the executable catalog provider (the fleet-llm gateway); every
+ * non-executable selection falls back to it.
+ */
+export const DEFAULT_EXECUTABLE_PROVIDER_ID =
+	MODEL_CATALOG.find((provider) => provider.execution.executable)?.id ?? "fleet-gateway";
+
 export function isExecutableProviderId(providerId: string): boolean {
 	return MODEL_CATALOG.some(
 		(provider) => provider.id === providerId && provider.execution.executable,
@@ -60,7 +68,7 @@ function resolveSelectionRoute(
 
 	if (!isExecutableProviderId(requestedProviderId)) {
 		return {
-			effectiveProviderId: "anthropic",
+			effectiveProviderId: DEFAULT_EXECUTABLE_PROVIDER_ID,
 			fallbackState: "fallback",
 			detail: `${HERMES_DEFAULT_DETAIL} (ignored ${source} ${requestedProviderId}:${requestedModelId})`,
 			requestedProviderId,
@@ -71,7 +79,7 @@ function resolveSelectionRoute(
 	const actualModelProviderId = findProviderForModel(requestedModelId);
 	if (actualModelProviderId !== requestedProviderId || !isExecutableModelId(requestedModelId)) {
 		return {
-			effectiveProviderId: "anthropic",
+			effectiveProviderId: DEFAULT_EXECUTABLE_PROVIDER_ID,
 			fallbackState: "fallback",
 			detail: `${HERMES_DEFAULT_DETAIL} (unknown model: ${requestedModelId})`,
 			requestedProviderId,
@@ -131,7 +139,7 @@ export function resolveModelRoute(
 		return profileRoute;
 	}
 	return {
-		effectiveProviderId: "anthropic",
+		effectiveProviderId: DEFAULT_EXECUTABLE_PROVIDER_ID,
 		fallbackState: "default",
 		detail: HERMES_DEFAULT_DETAIL,
 	};

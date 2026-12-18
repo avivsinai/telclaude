@@ -56,7 +56,12 @@ describe("handleCodexRelayTokenMint", () => {
 			peerAddress: "172.20.0.7",
 		});
 		expect(ok.ok).toBe(true);
-		if (ok.ok) expect(ok.runId).toBe("job-1");
+		if (ok.ok) {
+			expect(ok.runId).toBe("job-1");
+			// The agent-lane mint stamps the cli lane: these tokens always stay
+			// on the ChatGPT upstream, never the fleet gateway.
+			expect(ok.lane).toBe("cli");
+		}
 
 		const wrongPeer = verifyOpenAiCodexPeerBoundProxyToken(token, {
 			secret: "test-hmac-secret",

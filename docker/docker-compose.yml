@@ -61,6 +61,19 @@ services:
       # tokens for /codex work units; runtime workers never hold this secret.
       - TELCLAUDE_OPENAI_CODEX_PROXY_TOKEN=${TELCLAUDE_OPENAI_CODEX_PROXY_TOKEN:-}
 
+      # Fleet-llm gateway upstream for the OpenAI Codex relay proxy — the
+      # DEFAULT inference path for the contained Hermes runtime. The bearer
+      # client key lives in vault at target `fleet-llm-router` (provision from
+      # /etc/fleet-llm-router/client.key on the gateway host: `telclaude vault
+      # add secret fleet-llm-router --token <key>`); the env var is an optional
+      # override for bootstrap/dev. TELCLAUDE_CODEX_UPSTREAM=chatgpt opts back
+      # into the ChatGPT Codex upstream (OAuth credential + Cloudflare headers).
+      - TELCLAUDE_FLEET_LLM_API_KEY=${TELCLAUDE_FLEET_LLM_API_KEY:-}
+      - TELCLAUDE_CODEX_UPSTREAM=${TELCLAUDE_CODEX_UPSTREAM:-}
+      - TELCLAUDE_CODEX_UPSTREAM_ORIGIN=${TELCLAUDE_CODEX_UPSTREAM_ORIGIN:-}
+      - TELCLAUDE_CODEX_UPSTREAM_BASE_PATH=${TELCLAUDE_CODEX_UPSTREAM_BASE_PATH:-}
+      - TELCLAUDE_FLEET_LLM_VAULT_TARGET=${TELCLAUDE_FLEET_LLM_VAULT_TARGET:-}
+
       # Telclaude configuration (policy + private overlay)
       - TELCLAUDE_CONFIG=/data/telclaude.json
       - TELCLAUDE_PRIVATE_CONFIG=/data/telclaude-private.json

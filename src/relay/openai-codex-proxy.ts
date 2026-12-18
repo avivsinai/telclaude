@@ -33,11 +33,104 @@ export const OPENAI_CODEX_CONTAINED_RELAY_TOKEN_TTL_MS = 5 * 60_000;
 // requests a TTL that covers its whole work-unit (so the bearer can't expire
 // mid-run); we clamp it so a token never long-outlives the job that needs it.
 export const OPENAI_CODEX_RELAY_TOKEN_MAX_TTL_MS = 15 * 60_000;
+// Logical Codex wire-protocol identifiers. They name the protocol surface the
+// contained runtime speaks to the relay; they are NOT upstream URLs.
 const CODEX_ORIGIN = "https://chatgpt.com";
-// Upstream base with the path separator in the literal, so the host can never be extended.
-const CODEX_BASE_URL = "https://chatgpt.com/";
 const CODEX_BASE_PATH = "/backend-api/codex";
 const CODEX_VAULT_TARGET = process.env.TELCLAUDE_OPENAI_CODEX_VAULT_TARGET ?? "openai-codex";
+
+// Upstream inference selection. The contained Hermes runtime always talks to
+// this proxy; the mode decides where the proxy forwards. "gateway" (default)
+// forwards to the homelab fleet-llm gateway; "chatgpt" (opt-in via
+// TELCLAUDE_CODEX_UPSTREAM=chatgpt) keeps the original ChatGPT Codex upstream
+// (vault OAuth credential + Cloudflare hints) for operators who still run it.
+export type CodexUpstreamMode = "gateway" | "chatgpt";
+
+// Proxy lane. The mint routes are the only trustworthy lane signal: the
+// bootstrap mint (contained Hermes runtimes) stamps "hermes", the agent-lane
+// mint (codex CLI work units) stamps "cli". Upstream selection is lane-scoped:
+// only the hermes lane may reach the fleet gateway; the cli lane always stays
+// on the ChatGPT Codex upstream, the only upstream that serves gpt models.
+export type CodexProxyLane = "hermes" | "cli";
+
+// Fleet-llm gateway defaults. The gateway is served over Tailscale Serve:
+// william maps /v1/fleet-llm/* to the router and strips the prefix, so the
+// base path carries the Serve prefix plus the router's /v1 namespace and the
+// logical /models and /responses suffixes map onto
+// /v1/fleet-llm/v1/models and /v1/fleet-llm/v1/responses.
+const FLEET_GATEWAY_DEFAULT_ORIGIN = "https://william.tailf815c1.ts.net";
+const FLEET_GATEWAY_DEFAULT_BASE_PATH = "/v1/fleet-llm/v1";
+const FLEET_GATEWAY_DEFAULT_VAULT_TARGET = "fleet-llm-router";
+
+type CodexUpstreamConfig = {
+	mode: CodexUpstreamMode;
+	/** Upstream origin (https, host only — never extended by the request path). */
+	origin: string;
+	/** Path prefix prepended to the logical /models|/responses suffix. */
+	prefixPath: string;
+	/** Vault target holding the upstream credential. */
+	vaultTarget: string;
+};
+
+function codexUpstreamConfig(lane: CodexProxyLane): CodexUpstreamConfig {
+	// The cli lane (codex CLI work units) keeps the original ChatGPT Codex
+	// upstream regardless of TELCLAUDE_CODEX_UPSTREAM: the gateway serves the
+	// qwen lane only, so explicit CLI models would 404 as unknown models.
+	if (lane === "cli") {
+		return chatgptCodexUpstreamConfig();
+	}
+	if (process.env.TELCLAUDE_CODEX_UPSTREAM === "chatgpt") {
+		return chatgptCodexUpstreamConfig();
+	}
+	return fleetGatewayUpstreamConfig();
+}
+
+function chatgptCodexUpstreamConfig(): CodexUpstreamConfig {
+	return {
+		mode: "chatgpt",
+		origin: CODEX_ORIGIN,
+		prefixPath: CODEX_BASE_PATH,
+		vaultTarget: CODEX_VAULT_TARGET,
+	};
+}
+
+function fleetGatewayUpstreamConfig(): CodexUpstreamConfig {
+	// `||` not `??`: compose passes empty strings for unset vars.
+	const origin = (
+		process.env.TELCLAUDE_CODEX_UPSTREAM_ORIGIN || FLEET_GATEWAY_DEFAULT_ORIGIN
+	).trim();
+	const basePath = (
+		process.env.TELCLAUDE_CODEX_UPSTREAM_BASE_PATH || FLEET_GATEWAY_DEFAULT_BASE_PATH
+	).trim();
+	const vaultTarget =
+		(process.env.TELCLAUDE_FLEET_LLM_VAULT_TARGET ?? "").trim() ||
+		FLEET_GATEWAY_DEFAULT_VAULT_TARGET;
+	let parsed: URL;
+	try {
+		parsed = new URL(origin);
+	} catch {
+		throw new Error("invalid TELCLAUDE_CODEX_UPSTREAM_ORIGIN: not a URL");
+	}
+	if (
+		parsed.protocol !== "https:" ||
+		parsed.pathname !== "/" ||
+		parsed.username ||
+		parsed.password
+	) {
+		throw new Error(
+			"invalid TELCLAUDE_CODEX_UPSTREAM_ORIGIN: expected an https origin without a path",
+		);
+	}
+	if (!basePath.startsWith("/") || basePath.includes("..") || basePath.includes("//")) {
+		throw new Error("invalid TELCLAUDE_CODEX_UPSTREAM_BASE_PATH: expected an absolute path");
+	}
+	return {
+		mode: "gateway",
+		origin: `https://${parsed.host}`,
+		prefixPath: basePath.replace(/\/+$/, ""),
+		vaultTarget,
+	};
+}
 const PROXY_TOKEN_ENV = "TELCLAUDE_OPENAI_CODEX_PROXY_TOKEN";
 const HERMES_MCP_RELAY_TOKEN_ENV = "TELCLAUDE_HERMES_MCP_RELAY_TOKEN";
 const HERMES_ALLOWED_PEERS_ENV = "TELCLAUDE_HERMES_LIVE_MCP_ALLOWED_PEERS";
@@ -75,6 +168,7 @@ type RelayOwnedCodexCredential = {
 };
 type PeerBoundProxyTokenPayload = {
 	readonly version: 1;
+	readonly lane: CodexProxyLane;
 	readonly tokenScope: OpenAiCodexPeerBoundProxyTokenScope;
 	readonly runId: string;
 	readonly peerAddress: string;
@@ -183,16 +277,32 @@ export async function handleOpenAiCodexProxyRequest(
 		return;
 	}
 
-	const authHeader = await buildAuthHeader();
-	if (!authHeader) {
-		logger.warn("[openai-codex-proxy] no refreshable Codex OAuth credential provisioned");
-		writeJson(res, 500, {
-			error: "no refreshable Codex OAuth credential provisioned - run vault import-codex-auth",
-		});
+	let upstreamConfig: CodexUpstreamConfig;
+	try {
+		upstreamConfig = codexUpstreamConfig(tokenVerification.lane);
+	} catch (error) {
+		logger.error({ error: String(error) }, "[openai-codex-proxy] invalid upstream configuration");
+		writeJson(res, 500, { error: "Codex upstream is not configured correctly." });
 		return;
 	}
 
-	const targetUrl = `${CODEX_BASE_URL}${normalizedPath.slice(1)}`;
+	const authHeader = await buildAuthHeader(upstreamConfig);
+	if (!authHeader) {
+		if (upstreamConfig.mode === "gateway") {
+			logger.warn("[openai-codex-proxy] no fleet-llm gateway credential provisioned");
+			writeJson(res, 500, {
+				error: `no fleet-llm gateway credential provisioned - set TELCLAUDE_FLEET_LLM_API_KEY or run: telclaude vault add secret ${upstreamConfig.vaultTarget} --token <client key>`,
+			});
+		} else {
+			logger.warn("[openai-codex-proxy] no refreshable Codex OAuth credential provisioned");
+			writeJson(res, 500, {
+				error: "no refreshable Codex OAuth credential provisioned - run vault import-codex-auth",
+			});
+		}
+		return;
+	}
+
+	const targetUrl = `${upstreamConfig.origin}${upstreamConfig.prefixPath}${normalizedPath.slice(CODEX_BASE_PATH.length)}`;
 	const headers = sanitizeRequestHeaders(req.headers, authHeader);
 	const hasBody = !["GET", "HEAD"].includes(method);
 	let requestBody: Buffer | undefined;
@@ -207,8 +317,14 @@ export async function handleOpenAiCodexProxyRequest(
 	}
 
 	logger.info(
-		{ method, path: normalizedPath, authSource: authHeader.source },
-		"proxying to OpenAI Codex subscription backend",
+		{
+			method,
+			path: normalizedPath,
+			lane: tokenVerification.lane,
+			upstreamMode: upstreamConfig.mode,
+			authSource: authHeader.source,
+		},
+		"proxying Codex-shaped request to configured upstream",
 	);
 	const injectedSecret = authHeader.value.replace(/^Bearer\s+/i, "");
 	const controller = new AbortController();
@@ -459,6 +575,7 @@ async function handleHermesBootstrapTokenMint(
 		secret: signingSecret,
 		peerAddress: observedPeerAddress,
 		runId,
+		lane: "hermes",
 		tokenScope,
 		ttlMs,
 	});
@@ -549,7 +666,18 @@ async function readRequestBodyLimited(
 	return Buffer.concat(chunks);
 }
 
-async function buildAuthHeader(): Promise<AuthHeader | null> {
+async function buildAuthHeader(upstream: CodexUpstreamConfig): Promise<AuthHeader | null> {
+	if (upstream.mode === "gateway") {
+		const credential = await getFleetGatewayCredential(upstream.vaultTarget);
+		if (!credential) return null;
+		return {
+			name: "Authorization",
+			value: `Bearer ${credential.value}`,
+			source: credential.source,
+			// The fleet gateway is a plain OpenAI-compatible API: no ChatGPT
+			// account headers and no Cloudflare hints.
+		};
+	}
 	const credential = await getRelayOwnedCodexCredential();
 	if (!credential) return null;
 	return {
@@ -558,6 +686,32 @@ async function buildAuthHeader(): Promise<AuthHeader | null> {
 		source: `relay-codex-${credential.source}`,
 		extraHeaders: codexCloudflareHeaders(credential.accessToken),
 	};
+}
+
+/**
+ * Fleet-llm gateway bearer credential. Env first (bootstrap/dev), then the
+ * vault "secret" credential at the configured target. Fails loud when neither
+ * is provisioned — the gateway mode never falls back to the ChatGPT upstream.
+ */
+async function getFleetGatewayCredential(vaultTarget: string): Promise<{
+	value: string;
+	source: string;
+} | null> {
+	const fromEnv = process.env.TELCLAUDE_FLEET_LLM_API_KEY?.trim();
+	if (fromEnv) {
+		return { value: fromEnv, source: "env:TELCLAUDE_FLEET_LLM_API_KEY" };
+	}
+	if (!(await isVaultAvailable())) return null;
+	try {
+		const secret = await getVaultClient().getSecret(vaultTarget);
+		if (!secret.ok) return null;
+		const value = secret.value.trim();
+		if (!value) return null;
+		return { value, source: `vault-secret:${vaultTarget}` };
+	} catch (error) {
+		logger.warn({ error: String(error) }, "[openai-codex-proxy] vault secret lookup failed");
+		return null;
+	}
 }
 
 async function getRelayOwnedCodexCredential(): Promise<RelayOwnedCodexCredential | null> {
@@ -756,6 +910,9 @@ export function mintOpenAiCodexPeerBoundProxyToken(input: {
 	readonly secret: string;
 	readonly peerAddress: string;
 	readonly runId: string;
+	// Defaults to "cli": the conservative lane — a token without an explicit
+	// hermes lane never reaches the fleet gateway upstream.
+	readonly lane?: CodexProxyLane;
 	readonly tokenScope?: OpenAiCodexPeerBoundProxyTokenScope;
 	readonly now?: Date;
 	readonly ttlMs?: number | null;
@@ -771,6 +928,7 @@ export function mintOpenAiCodexPeerBoundProxyToken(input: {
 			: now + (input.ttlMs ?? 60_000);
 	const payload: PeerBoundProxyTokenPayload = {
 		version: 1,
+		lane: input.lane ?? "cli",
 		tokenScope,
 		runId: input.runId,
 		peerAddress: normalizeObservedPeerAddress(input.peerAddress) ?? input.peerAddress,
@@ -835,6 +993,7 @@ export function handleCodexRelayTokenMint(
 		secret,
 		peerAddress,
 		runId,
+		lane: "cli",
 		tokenScope: "run",
 		ttlMs,
 	});
@@ -849,7 +1008,12 @@ export function verifyOpenAiCodexPeerBoundProxyToken(
 		readonly now?: Date;
 	},
 ):
-	| { ok: true; runId: string; tokenScope: OpenAiCodexPeerBoundProxyTokenScope }
+	| {
+			ok: true;
+			runId: string;
+			tokenScope: OpenAiCodexPeerBoundProxyTokenScope;
+			lane: CodexProxyLane;
+	  }
 	| { ok: false; reason: string } {
 	if (!token) return { ok: false, reason: "missing token" };
 	const parts = token.split(".");
@@ -896,7 +1060,10 @@ export function verifyOpenAiCodexPeerBoundProxyToken(
 		return { ok: false, reason: "token expired" };
 	}
 	if (payload.issuedAt > now + 5_000) return { ok: false, reason: "token issued in the future" };
-	return { ok: true, runId: payload.runId, tokenScope: payload.tokenScope };
+	// Tokens minted before the lane field existed carry no lane; treat them as
+	// "cli" so they never silently reach the fleet gateway upstream.
+	const lane: CodexProxyLane = payload.lane === "hermes" ? "hermes" : "cli";
+	return { ok: true, runId: payload.runId, tokenScope: payload.tokenScope, lane };
 }
 
 function signPeerBoundProxyToken(encodedPayload: string, secret: string): string {
