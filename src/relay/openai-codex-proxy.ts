@@ -1,7 +1,10 @@
 import crypto from "node:crypto";
+import { existsSync } from "node:fs";
 import type http from "node:http";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
+
+import { Agent, fetch as undiciFetch } from "undici";
 
 import { getChildLogger } from "../logging.js";
 import { getVaultClient, isVaultAvailable } from "../vault-daemon/client.js";
@@ -62,6 +65,19 @@ const FLEET_GATEWAY_DEFAULT_ORIGIN = "https://william.tailf815c1.ts.net";
 const FLEET_GATEWAY_DEFAULT_BASE_PATH = "/v1/fleet-llm/v1";
 const FLEET_GATEWAY_DEFAULT_VAULT_TARGET = "fleet-llm-router";
 
+// Gateway-only Unix socket transport (william: fleet-llm-gateway-relay.socket).
+// The relay sandbox firewall blocks CGNAT/RFC1918 egress by design, so the
+// tailnet-served gateway is unreachable from this container; the host exposes a
+// root-owned, group-writable Unix socket that systemd-socket-proxyd forwards to
+// the loopback-only gateway. When TELCLAUDE_FLEET_LLM_GATEWAY_SOCKET is set the
+// proxy dials that socket instead of a network origin. The URL origin is a
+// placeholder that is never dialed (the undici Agent connects via socketPath);
+// the .invalid TLD guarantees a DNS failure if the dispatcher is ever bypassed.
+// The gateway serves /v1/* directly on this path (no Tailscale Serve prefix to
+// strip), so the base path is fixed.
+const FLEET_GATEWAY_SOCKET_ORIGIN = "http://fleet-llm-gateway.invalid";
+const FLEET_GATEWAY_SOCKET_BASE_PATH = "/v1";
+
 type CodexUpstreamConfig = {
 	mode: CodexUpstreamMode;
 	/** Upstream origin (https, host only — never extended by the request path). */
@@ -70,6 +86,8 @@ type CodexUpstreamConfig = {
 	prefixPath: string;
 	/** Vault target holding the upstream credential. */
 	vaultTarget: string;
+	/** Unix socket path for the gateway-only transport; unset = network origin. */
+	socketPath?: string;
 };
 
 function codexUpstreamConfig(lane: CodexProxyLane): CodexUpstreamConfig {
@@ -105,6 +123,24 @@ function fleetGatewayUpstreamConfig(): CodexUpstreamConfig {
 	const vaultTarget =
 		(process.env.TELCLAUDE_FLEET_LLM_VAULT_TARGET ?? "").trim() ||
 		FLEET_GATEWAY_DEFAULT_VAULT_TARGET;
+	// `||` not `??`: compose passes empty strings for unset vars.
+	const socketPath = (process.env.TELCLAUDE_FLEET_LLM_GATEWAY_SOCKET || "").trim();
+	if (socketPath) {
+		// Fail closed on a missing socket: never silently fall back to the
+		// (sandbox-blocked) network origin.
+		if (!existsSync(socketPath)) {
+			throw new Error(
+				`invalid TELCLAUDE_FLEET_LLM_GATEWAY_SOCKET: socket not found: ${socketPath}`,
+			);
+		}
+		return {
+			mode: "gateway",
+			origin: FLEET_GATEWAY_SOCKET_ORIGIN,
+			prefixPath: FLEET_GATEWAY_SOCKET_BASE_PATH,
+			vaultTarget,
+			socketPath,
+		};
+	}
 	let parsed: URL;
 	try {
 		parsed = new URL(origin);
@@ -131,6 +167,20 @@ function fleetGatewayUpstreamConfig(): CodexUpstreamConfig {
 		vaultTarget,
 	};
 }
+
+// One undici Agent per gateway socket path, reused across requests so the
+// connection pool survives; cleared by resetOpenAiCodexProxyState() in tests.
+const gatewaySocketAgents = new Map<string, Agent>();
+
+function gatewaySocketDispatcher(socketPath: string): Agent {
+	let agent = gatewaySocketAgents.get(socketPath);
+	if (!agent) {
+		agent = new Agent({ connect: { socketPath } });
+		gatewaySocketAgents.set(socketPath, agent);
+	}
+	return agent;
+}
+
 const PROXY_TOKEN_ENV = "TELCLAUDE_OPENAI_CODEX_PROXY_TOKEN";
 const HERMES_MCP_RELAY_TOKEN_ENV = "TELCLAUDE_HERMES_MCP_RELAY_TOKEN";
 const HERMES_ALLOWED_PEERS_ENV = "TELCLAUDE_HERMES_LIVE_MCP_ALLOWED_PEERS";
@@ -188,6 +238,10 @@ export function isOpenAiCodexProxyRequest(url: string): boolean {
 export function resetOpenAiCodexProxyState(): void {
 	rateLimiter.stopCleanup();
 	latestResponseProofByPeer.clear();
+	for (const agent of gatewaySocketAgents.values()) {
+		void agent.close();
+	}
+	gatewaySocketAgents.clear();
 }
 
 export async function handleOpenAiCodexProxyRequest(
@@ -344,7 +398,13 @@ export async function handleOpenAiCodexProxyRequest(
 
 	let upstream: Response;
 	try {
-		upstream = await fetch(targetUrl, {
+		// The socket transport pairs undici's Agent with undici's own fetch:
+		// Node's bundled fetch speaks the legacy dispatch-handler API and
+		// rejects undici 8 dispatchers ("invalid onRequestStart method"), so
+		// mixing the two fails before the socket is ever dialed. The network
+		// path keeps the global fetch — unchanged behavior when the socket
+		// env var is unset.
+		const fetchInit: RequestInit = {
 			method,
 			headers,
 			body: requestBody,
@@ -352,7 +412,13 @@ export async function handleOpenAiCodexProxyRequest(
 			redirect: "manual",
 			signal: controller.signal,
 			...(hasBody ? { duplex: "half" } : {}),
-		});
+		};
+		upstream = upstreamConfig.socketPath
+			? await undiciFetch(targetUrl, {
+					...fetchInit,
+					dispatcher: gatewaySocketDispatcher(upstreamConfig.socketPath),
+				})
+			: await fetch(targetUrl, fetchInit);
 	} catch (err) {
 		res.off("close", onClientClose);
 		logger.warn(

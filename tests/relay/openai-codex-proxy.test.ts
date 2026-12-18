@@ -1,7 +1,10 @@
 import crypto from "node:crypto";
 import { once } from "node:events";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
 import type { AddressInfo } from "node:net";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -53,6 +56,7 @@ const ORIGINAL_ENV = {
 	TELCLAUDE_CODEX_UPSTREAM_BASE_PATH: process.env.TELCLAUDE_CODEX_UPSTREAM_BASE_PATH,
 	TELCLAUDE_FLEET_LLM_VAULT_TARGET: process.env.TELCLAUDE_FLEET_LLM_VAULT_TARGET,
 	TELCLAUDE_FLEET_LLM_API_KEY: process.env.TELCLAUDE_FLEET_LLM_API_KEY,
+	TELCLAUDE_FLEET_LLM_GATEWAY_SOCKET: process.env.TELCLAUDE_FLEET_LLM_GATEWAY_SOCKET,
 };
 const DEFAULT_CODEX_ACCESS_TOKEN = fakeCodexJwt("acct_123");
 
@@ -69,6 +73,7 @@ describe("OpenAI Codex relay proxy", () => {
 		// upstream for the OAuth-path tests below. The gateway suite unsets it.
 		process.env.TELCLAUDE_CODEX_UPSTREAM = "chatgpt";
 		delete process.env.TELCLAUDE_FLEET_LLM_API_KEY;
+		delete process.env.TELCLAUDE_FLEET_LLM_GATEWAY_SOCKET;
 		isVaultAvailableMock.mockReset().mockResolvedValue(true);
 		vaultClientMock.getToken.mockReset();
 		vaultClientMock.getToken.mockResolvedValue({
@@ -104,6 +109,7 @@ describe("OpenAI Codex relay proxy", () => {
 		restoreEnv("TELCLAUDE_CODEX_UPSTREAM_BASE_PATH");
 		restoreEnv("TELCLAUDE_FLEET_LLM_VAULT_TARGET");
 		restoreEnv("TELCLAUDE_FLEET_LLM_API_KEY");
+		restoreEnv("TELCLAUDE_FLEET_LLM_GATEWAY_SOCKET");
 		resetOpenAiCodexProxyState();
 		vi.unstubAllGlobals();
 	});
@@ -1059,6 +1065,200 @@ describe("OpenAI Codex relay proxy", () => {
 
 			expect(result.status).toBe(200);
 			expect(vaultClientMock.getSecret).not.toHaveBeenCalled();
+		});
+	});
+
+	describe("fleet-llm gateway Unix socket transport", () => {
+		let socketDir = "";
+		let socketPath = "";
+		let upstreamServer: net.Server | null = null;
+		let upstreamRequests: Array<{
+			method: string;
+			path: string;
+			authorization: string | null;
+		}> = [];
+
+		function startSocketGateway(): Promise<void> {
+			upstreamServer = net.createServer((socket) => {
+				let buffer = "";
+				let responded = false;
+				socket.on("data", (chunk) => {
+					buffer += chunk.toString();
+					if (responded) return;
+					const headerEnd = buffer.indexOf("\r\n\r\n");
+					if (headerEnd === -1) return;
+					const head = buffer.slice(0, headerEnd);
+					const contentLength = Number(
+						head
+							.split("\r\n")
+							.map((line) => line.split(": "))
+							.find(([name]) => name.toLowerCase() === "content-length")?.[1] ?? 0,
+					);
+					const needed = headerEnd + 4 + (Number.isFinite(contentLength) ? contentLength : 0);
+					if (buffer.length < needed) return;
+					responded = true;
+					const [requestLine, ...headerLines] = head.split("\r\n");
+					const [method, requestPath] = (requestLine ?? "").split(" ");
+					const authorization =
+						headerLines
+							.map((line) => line.split(": "))
+							.find(([name]) => name.toLowerCase() === "authorization")?.[1] ?? null;
+					upstreamRequests.push({
+						method: method ?? "",
+						path: requestPath ?? "",
+						authorization,
+					});
+					const body = JSON.stringify({ data: [{ id: "local-qwen4" }] });
+					socket.end(
+						`HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n` +
+							`content-length: ${Buffer.byteLength(body)}\r\nconnection: close\r\n\r\n${body}`,
+					);
+				});
+			});
+			return new Promise((resolve, reject) => {
+				upstreamServer?.once("error", reject);
+				upstreamServer?.listen(socketPath, () => resolve());
+			});
+		}
+
+		beforeEach(async () => {
+			delete process.env.TELCLAUDE_CODEX_UPSTREAM;
+			vaultClientMock.getSecret.mockResolvedValue({
+				type: "get-secret",
+				ok: true,
+				value: "gateway-client-key",
+			});
+			socketDir = mkdtempSync(path.join(os.tmpdir(), "telclaude-gw-sock-"));
+			socketPath = path.join(socketDir, "gateway.sock");
+			upstreamRequests = [];
+			await startSocketGateway();
+		});
+
+		afterEach(async () => {
+			resetOpenAiCodexProxyState();
+			if (upstreamServer) {
+				await new Promise<void>((resolve) => {
+					upstreamServer?.close(() => resolve());
+				});
+				upstreamServer = null;
+			}
+			rmSync(socketDir, { recursive: true, force: true });
+			delete process.env.TELCLAUDE_FLEET_LLM_GATEWAY_SOCKET;
+		});
+
+		it("dials the configured socket with the fixed /v1 base path and vault bearer", async () => {
+			process.env.TELCLAUDE_FLEET_LLM_GATEWAY_SOCKET = socketPath;
+
+			const result = await makeRequest(
+				baseUrl,
+				"/v1/openai-codex-proxy/models",
+				undefined,
+				"GET",
+				relayAuthHeaders(undefined, "hermes"),
+			);
+
+			expect(result.status).toBe(200);
+			expect(result.body).toContain("local-qwen4");
+			expect(upstreamRequests).toHaveLength(1);
+			expect(upstreamRequests[0]).toMatchObject({
+				method: "GET",
+				path: "/v1/models",
+				authorization: "Bearer gateway-client-key",
+			});
+			expect(vaultClientMock.getSecret).toHaveBeenCalledWith("fleet-llm-router");
+			expect(vaultClientMock.getToken).not.toHaveBeenCalled();
+		});
+
+		it("fails closed when the configured socket is missing, without any upstream call", async () => {
+			const missingPath = path.join(socketDir, "absent.sock");
+			process.env.TELCLAUDE_FLEET_LLM_GATEWAY_SOCKET = missingPath;
+			const fetchSpy = vi.fn(async () => {
+				throw new Error("fetch must not be called when the socket is missing");
+			});
+			vi.stubGlobal("fetch", fetchSpy);
+
+			const result = await makeRequest(
+				baseUrl,
+				"/v1/openai-codex-proxy/models",
+				undefined,
+				"GET",
+				relayAuthHeaders(undefined, "hermes"),
+			);
+
+			expect(result.status).toBe(500);
+			expect(fetchSpy).not.toHaveBeenCalled();
+			expect(upstreamRequests).toHaveLength(0);
+			expect(
+				loggerMock.error.mock.calls.some(([meta]) =>
+					String((meta as { error?: string }).error ?? "").includes("socket not found"),
+				),
+			).toBe(true);
+		});
+
+		it("fails closed (502) when the configured path is a regular file, not a socket", async () => {
+			const filePath = path.join(socketDir, "regular-file");
+			writeFileSync(filePath, "not a socket", "utf8");
+			process.env.TELCLAUDE_FLEET_LLM_GATEWAY_SOCKET = filePath;
+
+			const result = await makeRequest(
+				baseUrl,
+				"/v1/openai-codex-proxy/models",
+				undefined,
+				"GET",
+				relayAuthHeaders(undefined, "hermes"),
+			);
+
+			// existsSync passes but the connect fails; the request must fail
+			// closed — never fall back to the (sandbox-blocked) HTTPS origin.
+			expect(result.status).toBe(502);
+			expect(upstreamRequests).toHaveLength(0);
+		});
+
+		it("keeps the cli lane on the ChatGPT upstream even with the socket configured", async () => {
+			process.env.TELCLAUDE_FLEET_LLM_GATEWAY_SOCKET = socketPath;
+			const fetchSpy = vi.fn(async (input: RequestInfo | URL) => {
+				expect(String(input)).toBe(
+					"https://chatgpt.com/backend-api/codex/models?client_version=1.0.0",
+				);
+				return new Response(JSON.stringify({ data: [] }), {
+					status: 200,
+					headers: { "Content-Type": "application/json" },
+				});
+			});
+			vi.stubGlobal("fetch", fetchSpy);
+
+			const result = await makeRequest(
+				baseUrl,
+				"/v1/openai-codex-proxy/models?client_version=1.0.0",
+				undefined,
+				"GET",
+				relayAuthHeaders(undefined, "cli"),
+			);
+
+			expect(result.status).toBe(200);
+			expect(fetchSpy).toHaveBeenCalledTimes(1);
+			expect(upstreamRequests).toHaveLength(0);
+		});
+
+		it("still rejects an http:// network origin when the socket is unset", async () => {
+			delete process.env.TELCLAUDE_FLEET_LLM_GATEWAY_SOCKET;
+			process.env.TELCLAUDE_CODEX_UPSTREAM_ORIGIN = "http://gateway.example";
+			const fetchSpy = vi.fn(async () => {
+				throw new Error("fetch must not be called for an invalid origin");
+			});
+			vi.stubGlobal("fetch", fetchSpy);
+
+			const result = await makeRequest(
+				baseUrl,
+				"/v1/openai-codex-proxy/models",
+				undefined,
+				"GET",
+				relayAuthHeaders(undefined, "hermes"),
+			);
+
+			expect(result.status).toBe(500);
+			expect(fetchSpy).not.toHaveBeenCalled();
+			expect(upstreamRequests).toHaveLength(0);
 		});
 	});
 
