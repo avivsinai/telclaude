@@ -46,6 +46,11 @@ profile telclaude-vault flags=(attach_disconnected,mediate_deleted) {
 
   # Data directory (encrypted credentials)
   /data/** rwk,
+  # The /data directory inode itself: writeVault fsyncs the parent directory
+  # after an atomic rename by opening it O_RDONLY (src/vault-daemon/store.ts),
+  # and /data/** does not match the directory. Without this rule the open is
+  # denied and every mutation returns an error after the data has persisted.
+  /data/ r,
 
   # Unix sockets for relay and scoped google-services communication
   /run/vault/** rwk,
