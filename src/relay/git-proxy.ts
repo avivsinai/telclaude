@@ -22,7 +22,7 @@ import http from "node:http";
 import net from "node:net";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { Agent } from "undici";
+import { Agent, fetch as undiciFetch } from "undici";
 
 import { getChildLogger } from "../logging.js";
 import { createPinnedLookup } from "../sandbox/fetch-guard.js";
@@ -1202,12 +1202,16 @@ async function proxyLfsActionRequest(
 			connect: { lookup: createPinnedLookup(hostname, addresses) },
 		});
 		shouldRetireAction = shouldRetireLfsActionAfterFailedAttempt(record.action);
-		const upstreamResponse = await fetch(record.href, {
+		// Pair the undici 8 pinned-lookup Agent with undici's own fetch: Node's
+		// bundled fetch speaks the legacy dispatch-handler API and rejects
+		// undici 8 dispatchers ("invalid onRequestStart method"). The main git
+		// path keeps the global fetch — it passes no dispatcher.
+		const upstreamResponse = await undiciFetch(record.href, {
 			method,
 			headers,
 			body: requestBody,
 			duplex: "half",
-			dispatcher: agent as never,
+			dispatcher: agent,
 			redirect: "manual",
 		});
 		shouldRetireAction = shouldRetireLfsActionAfterResponse(record.action, upstreamResponse.status);
