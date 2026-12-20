@@ -89,15 +89,15 @@ let cachedSigner: PairingSigner | null = null;
  * Written with 0600 perms, inside CONFIG_DIR (already 0700).
  */
 function loadOrCreateKeypair(): StoredKeypair {
-	if (fs.existsSync(KEYPAIR_PATH)) {
-		try {
-			const raw = fs.readFileSync(KEYPAIR_PATH, "utf8");
-			const parsed = JSON.parse(raw) as StoredKeypair;
-			if (parsed.privateKeyPem && parsed.publicKeyPem) {
-				return parsed;
-			}
-			logger.warn({ path: KEYPAIR_PATH }, "pairing keypair corrupt; regenerating");
-		} catch (err) {
+	try {
+		const raw = fs.readFileSync(KEYPAIR_PATH, "utf8");
+		const parsed = JSON.parse(raw) as StoredKeypair;
+		if (parsed.privateKeyPem && parsed.publicKeyPem) {
+			return parsed;
+		}
+		logger.warn({ path: KEYPAIR_PATH }, "pairing keypair corrupt; regenerating");
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
 			logger.warn(
 				{ path: KEYPAIR_PATH, error: String(err) },
 				"failed to read pairing keypair; regenerating",
@@ -117,11 +117,16 @@ function loadOrCreateKeypair(): StoredKeypair {
 		publicKeyPem: publicKey.toString(),
 	};
 
-	fs.writeFileSync(KEYPAIR_PATH, JSON.stringify(stored), { mode: 0o600 });
+	// Write a fresh 0600 file (O_EXCL: never through an existing file or symlink),
+	// then rename it into place, so the private key never sits in a file with
+	// older, wider permissions and a reader never sees a partial file.
+	const tmpPath = `${KEYPAIR_PATH}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`;
 	try {
-		fs.chmodSync(KEYPAIR_PATH, 0o600);
-	} catch {
-		logger.warn({ path: KEYPAIR_PATH }, "could not set keypair file perms to 0600");
+		fs.writeFileSync(tmpPath, JSON.stringify(stored), { mode: 0o600, flag: "wx" });
+		fs.renameSync(tmpPath, KEYPAIR_PATH);
+	} catch (err) {
+		fs.rmSync(tmpPath, { force: true });
+		throw err;
 	}
 
 	logger.info({ path: KEYPAIR_PATH }, "pairing keypair generated");
