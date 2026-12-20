@@ -58,7 +58,8 @@ export const DEFAULT_PAIRED_TIER: PermissionTier = "READ_ONLY";
 
 /**
  * URL-safe alphabet excluding ambiguous characters (0/O, 1/l/I, etc.).
- * 32-character alphabet → log2(32) = 5 bits per char → 8 chars = 40 bits of entropy.
+ * 31-character alphabet → log2(31) ≈ 4.95 bits per char → 8 chars ≈ 39.6 bits of entropy
+ * (uniform only because generateCode draws with crypto.randomInt, not a byte modulo).
  */
 const CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 const CODE_LENGTH = 8;
@@ -263,10 +264,9 @@ function rowToPaired(row: PairedChatRow): PairedChat {
 // ═══════════════════════════════════════════════════════════════════════════════
 
 function generateCode(): string {
-	const bytes = crypto.randomBytes(CODE_LENGTH);
 	let code = "";
 	for (let i = 0; i < CODE_LENGTH; i++) {
-		code += CODE_ALPHABET[bytes[i] % CODE_ALPHABET.length];
+		code += CODE_ALPHABET[crypto.randomInt(CODE_ALPHABET.length)];
 	}
 	return code;
 }
