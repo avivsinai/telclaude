@@ -390,10 +390,14 @@ function scanFile(filePath: string, relativeToSkill: string): ScanFinding[] {
 
 	// Open once and stat, sniff and read through the descriptor, so all checks see
 	// the same file. O_NOFOLLOW refuses a file that was swapped for a symlink after
-	// collectFiles listed it as a regular file.
+	// collectFiles listed it as a regular file, and O_NONBLOCK keeps a file swapped
+	// for a FIFO from blocking the open (fstat + isFile then rejects it).
 	let fd: number;
 	try {
-		fd = fs.openSync(filePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+		fd = fs.openSync(
+			filePath,
+			fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0),
+		);
 	} catch {
 		return findings;
 	}
