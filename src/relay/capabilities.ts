@@ -237,15 +237,19 @@ async function upsertConfiguredProviderRuntime(input: ProviderConfigInput): Prom
 	};
 }
 
-async function removeConfiguredProviderRuntime(providerId: string): Promise<{
-	payload: RelayProvidersPayload;
-	removedProvider: boolean;
-	removedPrivateEndpoint: boolean;
-}> {
+async function removeConfiguredProviderRuntime(providerId: string): Promise<
+	| {
+			ok: true;
+			payload: RelayProvidersPayload;
+			removedProvider: boolean;
+			removedPrivateEndpoint: boolean;
+	  }
+	| { ok: false; providerId: string }
+> {
 	const normalizedId = validateProviderId(providerId);
 	const configured = loadConfig().providers ?? [];
 	if (!configured.some((provider) => provider.id === normalizedId)) {
-		throw new Error(`Provider '${normalizedId}' is not configured.`);
+		return { ok: false, providerId: normalizedId };
 	}
 
 	const rawConfig = readConfigFile();
@@ -253,6 +257,7 @@ async function removeConfiguredProviderRuntime(providerId: string): Promise<{
 	writeConfigFile(rawConfig);
 	await refreshConfiguredProvidersRuntimeState();
 	return {
+		ok: true,
 		payload: getConfiguredProvidersPayload(),
 		removedProvider: removed.removedProvider,
 		removedPrivateEndpoint: removed.removedPrivateEndpoint,
@@ -1245,21 +1250,16 @@ export function startCapabilityServer(options: CapabilityServerOptions = {}): ht
 					return;
 				}
 
-				try {
-					const result = await removeConfiguredProviderRuntime(providerId);
-					writeJson(res, 200, {
-						...result.payload,
-						removedProvider: result.removedProvider,
-						removedPrivateEndpoint: result.removedPrivateEndpoint,
-					});
-				} catch (error) {
-					const message = error instanceof Error ? error.message : String(error);
-					if (message.includes("is not configured")) {
-						writeJson(res, 404, { error: message });
-						return;
-					}
-					throw error;
+				const result = await removeConfiguredProviderRuntime(providerId);
+				if (!result.ok) {
+					writeJson(res, 404, { error: `Provider '${result.providerId}' is not configured.` });
+					return;
 				}
+				writeJson(res, 200, {
+					...result.payload,
+					removedProvider: result.removedProvider,
+					removedPrivateEndpoint: result.removedPrivateEndpoint,
+				});
 				return;
 			}
 
