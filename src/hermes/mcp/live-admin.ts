@@ -310,7 +310,8 @@ async function handleAdminRequest(
 	try {
 		body = await readBody(request);
 	} catch (error) {
-		writeJson(response, 413, { error: errorMessage(error) });
+		log.warn({ error: errorMessage(error) }, "Hermes live MCP admin request body rejected");
+		writeJson(response, 413, { error: "Request body too large." });
 		return;
 	}
 
