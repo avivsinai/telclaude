@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **CodeQL hardening** — Pairing codes draw each character uniformly with `crypto.randomInt`; the pairing keypair is written to a fresh 0600 file and renamed into place; the skill scanner stats, sniffs and reads each file through one non-blocking, no-follow descriptor; provider schema references escape every provider-supplied string; the live MCP admin socket and `config.providers.remove` no longer echo internal error text.
 - Narrow Fastify listener addresses before reading their TCP ports, keeping dashboard and webhook ephemeral-port reporting compatible with Fastify 5.12.8.
 
 ### Added
