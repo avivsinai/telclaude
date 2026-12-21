@@ -7,6 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-21
 ### Changed
 
 - **Hermes inference defaults to the homelab fleet-llm gateway** — The OpenAI Codex relay proxy forwards to the fleet gateway (`local-qwen4` over Tailscale Serve) by default; the bearer key comes from vault target `fleet-llm-router` (env override `TELCLAUDE_FLEET_LLM_API_KEY`). `HERMES_INFERENCE_MODEL` defaults to `local-qwen4`, and the catalog's executable provider is the new `fleet-gateway` (Anthropic is catalog-only, so preferences on it fall back to the gateway default). The ChatGPT Codex upstream stays available as an opt-in via `TELCLAUDE_CODEX_UPSTREAM=chatgpt`. Gateway endpoint overrides: `TELCLAUDE_CODEX_UPSTREAM_ORIGIN`, `TELCLAUDE_CODEX_UPSTREAM_BASE_PATH`, `TELCLAUDE_FLEET_LLM_VAULT_TARGET`.
@@ -19,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **Cut a release from GitHub Actions** — Dispatch `.github/workflows/release-request.yml` with `version` (`X.Y.Z`). It runs the same prep as `scripts/release.sh`, pushes `release/vX.Y.Z`, and opens the squash-auto-merge `chore(release): vX.Y.Z` PR. Requires the org release GitHub App (`RELEASE_APP_CLIENT_ID` / `RELEASE_APP_PRIVATE_KEY`). `scripts/release.sh --ci` / `--no-push` still works locally for dry-runs.
+
 
 ## [0.10.0] - 2026-10-21
 ### Added
