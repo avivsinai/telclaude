@@ -236,7 +236,13 @@ export class VaultClient {
 					socket.end();
 
 					try {
-						const parsed = JSON.parse(line);
+						let parsed: unknown;
+						try {
+							parsed = JSON.parse(line);
+						} catch {
+							reject(new Error("Invalid response from vault: malformed JSON"));
+							return;
+						}
 						const response = VaultResponseSchema.parse(parsed);
 						resolve(response);
 					} catch (err) {

@@ -1,6 +1,6 @@
 import { once } from "node:events";
 import fs from "node:fs";
-import { createConnection } from "node:net";
+import { createConnection, createServer } from "node:net";
 import os from "node:os";
 import path from "node:path";
 
@@ -39,6 +39,27 @@ afterEach(() => {
 		fs.rmSync(dir, { recursive: true, force: true });
 	}
 	cleanupDirs.clear();
+});
+
+describe("vault client response errors", () => {
+	it("does not expose a secret in a malformed JSON response", async () => {
+		const { socketPath } = createTempPaths();
+		const server = createServer((socket) => {
+			socket.once("data", () => socket.end("sk-FAKE-abcdefghijkl\n"));
+		});
+		await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+
+		try {
+			const client = new VaultClient({ socketPath, timeout: 1000 });
+			await expect(client.getSecret("openai-api-key")).rejects.toThrow(
+				/^Invalid response from vault: malformed JSON$/,
+			);
+		} finally {
+			await new Promise<void>((resolve, reject) => {
+				server.close((error) => (error ? reject(error) : resolve()));
+			});
+		}
+	});
 });
 
 describe("vault daemon socket permissions", () => {

@@ -117,6 +117,17 @@ export class VaultStore {
 	private cachedSalt: Buffer | null = null;
 	private mutex = new Mutex();
 
+	private parseDecryptedEntry(decrypted: string): CredentialEntry {
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(decrypted);
+		} catch {
+			// SECURITY: Decrypted JSON contains credentials; parse errors can quote it.
+			throw new Error("Invalid decrypted credential: malformed JSON");
+		}
+		return CredentialEntrySchema.parse(parsed);
+	}
+
 	constructor(options: VaultStoreOptions = {}) {
 		const dataDir =
 			process.env.TELCLAUDE_DATA_DIR || join(process.env.HOME || "/tmp", ".telclaude");
@@ -217,7 +228,7 @@ export class VaultStore {
 			const encKey = this.getEncryptionKey(vault);
 			const aad = this.buildAad(key, vault.salt);
 			const decrypted = this.decrypt(encrypted, encKey, aad);
-			const currentEntry = CredentialEntrySchema.parse(JSON.parse(decrypted));
+			const currentEntry = this.parseDecryptedEntry(decrypted);
 
 			if (
 				currentEntry.protocol !== protocol ||
@@ -266,7 +277,7 @@ export class VaultStore {
 			const encKey = this.getEncryptionKey(vault);
 			const aad = this.buildAad(key, vault.salt);
 			const decrypted = this.decrypt(encrypted, encKey, aad);
-			const entry = CredentialEntrySchema.parse(JSON.parse(decrypted));
+			const entry = this.parseDecryptedEntry(decrypted);
 
 			// SECURITY: Assert decrypted metadata matches requested storage key
 			// (prevents cross-key ciphertext substitution, including on legacy v1 entries).
@@ -345,7 +356,7 @@ export class VaultStore {
 			try {
 				const aad = this.buildAad(key, vault.salt);
 				const decrypted = this.decrypt(encrypted, encKey, aad);
-				const entry = CredentialEntrySchema.parse(JSON.parse(decrypted));
+				const entry = this.parseDecryptedEntry(decrypted);
 
 				if (entry.protocol !== parsed.protocol || entry.target !== parsed.target) {
 					logger.warn({ key }, "skipping entry with mismatched protocol/target metadata");
