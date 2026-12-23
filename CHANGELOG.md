@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Security: do not quote malformed vault JSON in client errors, request logs or decrypted-entry errors.
+
 ## [0.11.0] - 2026-12-21
 ### Changed
 
