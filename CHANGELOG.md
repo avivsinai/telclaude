@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Security: do not quote malformed vault JSON in client errors, request logs or decrypted-entry errors.
 - Daily usage caps hold for the whole UTC day: the 60-second cleanup no longer deletes the day counters.
 - Gmail drafts have the blank line between headers and body, so a body line can no longer be read as a header.
+- `telclaude maintenance cron run` exits 1 when the job fails, in text and `--json` mode.
 
 ## [0.11.0] - 2026-12-21
 ### Changed
