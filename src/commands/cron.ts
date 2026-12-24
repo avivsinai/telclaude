@@ -505,6 +505,7 @@ export function registerCronCommand(program: Command): void {
 					timeoutMs: cfg.cron.timeoutSeconds * 1000,
 					executor: (job, signal) => executeCronAction(job, cfg, signal),
 				});
+				if (!result.ok) process.exitCode = 1;
 				const runs = listCronRuns(id, 1);
 				if (opts.json) {
 					console.log(

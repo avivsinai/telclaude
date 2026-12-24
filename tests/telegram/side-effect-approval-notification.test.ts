@@ -6,21 +6,21 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 let resetDatabase: typeof import("../../src/storage/db.js").resetDatabase;
 let registerAllCardRenderers: typeof import("../../src/telegram/cards/renderers/index.js").registerAllCardRenderers;
-let sendHouseholdProviderApprovalNotificationCard: typeof import("../../src/telegram/side-effect-approval-notification.js").sendHouseholdProviderApprovalNotificationCard;
+let sendSideEffectApprovalNotificationCard: typeof import("../../src/telegram/side-effect-approval-notification.js").sendSideEffectApprovalNotificationCard;
 
 const ORIGINAL_DATA_DIR = process.env.TELCLAUDE_DATA_DIR;
 
-describe("household provider approval notification", () => {
+describe("side-effect approval notification", () => {
 	let tempDir: string;
 
 	beforeEach(async () => {
-		tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "tc-household-approval-card-"));
+		tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "tc-side-effect-approval-card-"));
 		process.env.TELCLAUDE_DATA_DIR = tempDir;
 		vi.resetModules();
 		({ resetDatabase } = await import("../../src/storage/db.js"));
 		resetDatabase();
 		({ registerAllCardRenderers } = await import("../../src/telegram/cards/renderers/index.js"));
-		({ sendHouseholdProviderApprovalNotificationCard } = await import(
+		({ sendSideEffectApprovalNotificationCard } = await import(
 			"../../src/telegram/side-effect-approval-notification.js"
 		));
 		registerAllCardRenderers();
@@ -37,9 +37,10 @@ describe("household provider approval notification", () => {
 		const syntheticIsraeliId = "123456782";
 		const syntheticOtp = "654321";
 
-		await sendHouseholdProviderApprovalNotificationCard({ sendMessage } as unknown as Api, {
+		await sendSideEffectApprovalNotificationCard({ sendMessage } as unknown as Api, {
 			chatId: 111,
 			nonce: "abcd1234abcd1234",
+			domain: "household",
 			service: `clalit ת.ז ${syntheticIsraeliId}`,
 			action: `prescription_renewal code ${syntheticOtp}`,
 		});
@@ -47,10 +48,26 @@ describe("household provider approval notification", () => {
 		const [chatId, text, options] = sendMessage.mock.calls[0] ?? [];
 		expect(chatId).toBe(111);
 		expect(text).toContain("/approve abcd1234abcd1234");
+		expect(text).toContain("Domain: household");
 		expect(text).toContain("REDACTED:israeli\\_id");
 		expect(text).toContain("REDACTED:otp\\_code");
 		expect(text).not.toContain(syntheticIsraeliId);
 		expect(text).not.toContain(syntheticOtp);
 		expect(options?.reply_markup?.inline_keyboard ?? []).toEqual([]);
+	});
+
+	it("fails the send when redaction would hide the approval code", async () => {
+		const sendMessage = vi.fn(async () => ({ message_id: 17 }));
+
+		await expect(
+			sendSideEffectApprovalNotificationCard({ sendMessage } as unknown as Api, {
+				chatId: 111,
+				nonce: "808156b245728928",
+				domain: "private",
+				service: "gmail",
+				action: "create_draft",
+			}),
+		).rejects.toThrow("approval code cannot be shown after redaction");
+		expect(sendMessage).not.toHaveBeenCalled();
 	});
 });

@@ -157,7 +157,7 @@ import {
 	sendPostAuthStatusCard,
 } from "./onboarding.js";
 import { computeBackoff, resolveReconnectPolicy, sleepWithAbort } from "./reconnect.js";
-import type { StreamingResponse } from "./streaming.js";
+import type { StreamDelivery, StreamingResponse } from "./streaming.js";
 import { buildSystemInfoContext } from "./system-context.js";
 import type { TelegramInboundMessage, TelegramMediaType } from "./types.js";
 import { createTypingControllerFromCallback } from "./typing.js";
@@ -1553,6 +1553,13 @@ async function executeAndReply(ctx: ExecutionContext): Promise<void> {
 	);
 }
 
+/** Audit result of a successful Hermes turn, by what the user got to see. */
+const DELIVERY_AUDIT = {
+	delivered: { outcome: "success" },
+	blocked: { outcome: "blocked", errorType: "output_secret_filter" },
+	failed: { outcome: "error", errorType: "telegram_delivery_failed" },
+} as const satisfies Record<StreamDelivery, { outcome: string; errorType?: string }>;
+
 /**
  * Internal session-locked execution.
  */
@@ -1875,7 +1882,7 @@ async function executeWithSession(
 				// Use accumulated response or fallback to chunk result
 				// If using fallback response, also run it through redactor
 				let finalResponse = responseText;
-				if (!finalResponse && chunk.result.response) {
+				if (!finalResponse.trim() && chunk.result.response) {
 					// Fallback response needs redaction too - use same config for consistency
 					const fallbackRedactor = createStreamingRedactor(
 						undefined,
@@ -1894,7 +1901,8 @@ async function executeWithSession(
 					);
 				}
 
-				if (finalResponse) {
+				let delivery: StreamDelivery = "delivered";
+				if (finalResponse.trim()) {
 					// Auto-detect generated media in Claude's response.
 					// This enables skills like image-generator and text-to-speech to work:
 					// - Skill teaches Claude to generate media and include path in response
@@ -1926,9 +1934,7 @@ async function executeWithSession(
 					// Send text only if this is NOT a voice-only response
 					if (!isVoiceOnlyResponse) {
 						if (streamer) {
-							// Finish the streaming response with keyboard
-							// The streamer already has the content from append() calls
-							await streamer.finish();
+							delivery = await streamer.finish(finalResponse);
 						} else {
 							// Non-streaming fallback
 							await msg.reply(finalResponse);
@@ -1975,21 +1981,30 @@ async function executeWithSession(
 					sessionEntry.systemSent = true;
 					setSession(sessionKey, sessionEntry);
 
-					try {
-						captureTelegramTurnMemory({
-							chatId: String(msg.chatId),
-							sessionKey,
-							sessionId: sessionEntry.sessionId,
-							userText: buildMemoryCaptureText(processedContext),
-							assistantText: finalResponse,
-							profileId: activeProfile.profile.id,
-							createdAt: Date.now(),
-						});
-					} catch (memoryError) {
-						logger.warn(
-							{ error: String(memoryError), chatId: msg.chatId },
-							"failed to capture telegram turn memory",
-						);
+					if (delivery === "delivered") {
+						try {
+							captureTelegramTurnMemory({
+								chatId: String(msg.chatId),
+								sessionKey,
+								sessionId: sessionEntry.sessionId,
+								userText: buildMemoryCaptureText(processedContext),
+								assistantText: finalResponse,
+								profileId: activeProfile.profile.id,
+								createdAt: Date.now(),
+							});
+						} catch (memoryError) {
+							logger.warn(
+								{ error: String(memoryError), chatId: msg.chatId },
+								"failed to capture telegram turn memory",
+							);
+						}
+					}
+				} else {
+					const notice = "_(No response generated)_";
+					if (streamer) {
+						delivery = await streamer.finish(notice);
+					} else {
+						await msg.reply(notice);
 					}
 				}
 
@@ -2004,7 +2019,7 @@ async function executeWithSession(
 					observerConfidence,
 					permissionTier: tier,
 					executionTimeMs: chunk.result.durationMs,
-					outcome: "success",
+					...DELIVERY_AUDIT[delivery],
 					costUsd: chunk.result.costUsd,
 				});
 			}
@@ -2034,6 +2049,7 @@ async function executeWithSession(
 		}
 	} finally {
 		typingController.stop();
+		streamer?.stopTypingIndicator();
 	}
 }
 
@@ -2331,7 +2347,7 @@ export async function monitorTelegramProvider(
 			}
 
 			// Periodic cleanup of expired entries in SQLite
-			// cleanupExpired() handles approvals, linkCodes, rateLimits, totpSessions, adminClaims
+			// cleanupExpired() handles approvals, linkCodes, totpSessions, adminClaims
 			const cleanupInterval = setInterval(() => {
 				cleanupExpired();
 				runManagedSkillHousekeeping("periodic");

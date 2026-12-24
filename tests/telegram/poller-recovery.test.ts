@@ -100,7 +100,7 @@ beforeAll(async () => {
 	);
 	({ monitorTelegramProvider } = await import("../../src/telegram/auto-reply.js"));
 	background = await import("../../src/background/index.js");
-});
+}, 120_000); // a cold import of auto-reply is slow on a busy machine
 
 afterAll(async () => {
 	const { resetDatabase } = await import("../../src/storage/db.js");

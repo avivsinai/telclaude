@@ -19,11 +19,11 @@ export type TelclaudeLiveMcpSideEffectApprovalBinding = {
 };
 
 export type TelclaudeLiveMcpSideEffectApprovalPublisher = (input: {
-	readonly record: Extract<TelclaudeMcpSideEffectRecord, { kind: "provider" }>;
-	readonly nonce: string;
 	readonly chatId: number;
-	readonly createdAt: number;
-	readonly expiresAt: number;
+	readonly nonce: string;
+	readonly domain: string;
+	readonly service: string;
+	readonly action: string;
 }) => void | Promise<void>;
 
 export type TelclaudeLiveMcpSideEffectApprovalConsumeInput = {
@@ -45,6 +45,8 @@ export type TelclaudeLiveMcpSideEffectApprovalConsumeResult =
 			readonly reason: string;
 	  }
 	| { readonly handled: false };
+
+const PROVIDER_IDENTIFIER = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 
 let activeBinding: TelclaudeLiveMcpSideEffectApprovalBinding | null = null;
 
@@ -70,23 +72,17 @@ export function requestTelclaudeLiveMcpSideEffectApproval(
 		if (!requested.ok) {
 			throw new Error(requested.reason);
 		}
-		if (
-			publish &&
-			record.kind === "provider" &&
-			record.domain === "household" &&
-			requested.autoGranted !== true
-		) {
+		if (publish && requested.autoGranted !== true) {
 			try {
 				await publish({
-					record,
-					nonce: requested.nonce,
 					chatId,
-					createdAt: requested.createdAt,
-					expiresAt: requested.expiresAt,
+					nonce: requested.nonce,
+					domain: record.domain,
+					...approvalNotificationFields(record),
 				});
 			} catch {
 				denyApproval(requested.nonce, chatId);
-				throw new Error("household provider approval notification failed");
+				throw new Error("side-effect approval notification failed");
 			}
 		}
 	});
@@ -143,6 +139,24 @@ export async function consumeTelclaudeLiveMcpSideEffectApproval(
 		actionRef: consumed.actionRef,
 		approvalId: consumed.approvalId,
 	};
+}
+
+/** The notification leaves the relay, so it never carries targets, bodies, params or accounts. */
+function approvalNotificationFields(
+	record: Exclude<TelclaudeMcpSideEffectRecord, { kind: "scheduled-outbound" }>,
+): { service: string; action: string } {
+	switch (record.kind) {
+		case "provider":
+			// The runtime chooses these strings; free text here could carry content or forge card lines.
+			if (!PROVIDER_IDENTIFIER.test(record.service) || !PROVIDER_IDENTIFIER.test(record.action)) {
+				throw new Error("provider service and action must be plain identifiers");
+			}
+			return { service: record.service, action: record.action };
+		case "browser-write":
+			return { service: "browser", action: record.actionVerb };
+		case "outbound":
+			return { service: "outbound", action: record.channel };
+	}
 }
 
 function isTelclaudeLiveMcpSideEffectApproval(approval: PendingApproval): boolean {
