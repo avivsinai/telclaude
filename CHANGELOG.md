@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 - Security: do not quote malformed vault JSON in client errors, request logs or decrypted-entry errors.
+- Security: a TOTP secrets file that exists but cannot be read now blocks messages that need a 2FA check, and the file stays in place. Before, the file was renamed to `.corrupted.<time>` and 2FA was silently off. To recover, fix the owner and permissions of the file or restore it from a backup; the TOTP daemon log names the file.
+- Security: the vault no longer replaces its signing key when it cannot decrypt the stored one (for example after a start with the wrong `VAULT_ENCRYPTION_KEY`). Signing requests fail until the original key is back.
 
 ## [0.11.0] - 2026-12-21
 ### Changed

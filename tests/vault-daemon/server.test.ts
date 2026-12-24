@@ -320,6 +320,28 @@ describe("vault signing key isolation and scoped socket ACL", () => {
 		}
 	});
 
+	it("keeps the signing key when the vault starts once with the wrong encryption key", async () => {
+		const { socketPath, vaultFilePath } = createTempPaths();
+		const client = new VaultClient({ socketPath, timeout: 5000 });
+		const publicKeyWith = async (encryptionKey: string) => {
+			handle = await startServer({
+				socketPath,
+				storeOptions: { filePath: vaultFilePath, encryptionKey },
+			});
+			const response = await client.getPublicKey();
+			await handle.stop();
+			return response;
+		};
+
+		const original = await publicKeyWith("test-vault-encryption-key-original");
+		expect(original).toMatchObject({ type: "get-public-key", ok: true });
+
+		expect(await publicKeyWith("test-vault-encryption-key-mistaken")).toMatchObject({
+			type: "error",
+		});
+		expect(await publicKeyWith("test-vault-encryption-key-original")).toEqual(original);
+	});
+
 	it("hard-forbids exporting private Ed25519 signing keys via get", async () => {
 		const { socketPath, vaultFilePath } = createTempPaths();
 		handle = await startServer({

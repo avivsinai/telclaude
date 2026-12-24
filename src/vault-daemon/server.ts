@@ -83,6 +83,16 @@ async function getOrCreateSigningKeys(): Promise<{ privateKey: string; publicKey
 		};
 	}
 
+	// SECURITY: get() also returns null for an entry it cannot decrypt. Generating
+	// here would overwrite the original key for good.
+	if (await store.has("signing", SIGNING_KEY_TARGET)) {
+		throw new Error(
+			`Vault entry signing:${SIGNING_KEY_TARGET} exists but cannot be decrypted. ` +
+				"Restore the original VAULT_ENCRYPTION_KEY or a vault backup. If the key is lost, " +
+				`remove the entry with: telclaude maintenance vault remove signing ${SIGNING_KEY_TARGET}`,
+		);
+	}
+
 	// Auto-generate Ed25519 keypair
 	logger.info("auto-generating Ed25519 signing keypair");
 	const { privateKey, publicKey } = crypto.generateKeyPairSync("ed25519", {

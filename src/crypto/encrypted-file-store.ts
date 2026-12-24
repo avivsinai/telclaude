@@ -90,11 +90,6 @@ export class EncryptedFileStore {
 	}
 
 	private readFile(): EncryptedFileData {
-		if (!existsSync(this.filePath)) {
-			const salt = randomBytes(16);
-			return { salt: salt.toString("base64"), secrets: new Map() };
-		}
-
 		try {
 			const content = readFileSync(this.filePath, "utf8");
 			const parsed = JSON.parse(content) as {
@@ -124,27 +119,20 @@ export class EncryptedFileStore {
 
 			return { salt: parsed.salt, secrets: safeSecrets };
 		} catch (err) {
-			// SECURITY: Don't silently reset on corruption - a fresh empty store
-			// would destroy every existing secret on the next write. Quarantine the
-			// existing file for manual recovery, and only then start fresh. If the
-			// rename fails, fail closed rather than risk overwriting credentials.
-			const backupPath = `${this.filePath}.corrupted.${Date.now()}`;
-			try {
-				renameSync(this.filePath, backupPath);
-				logger.error(
-					{ filePath: this.filePath, backupPath, error: String(err) },
-					"encrypted file corrupted, moved to backup - starting fresh",
-				);
-			} catch {
-				logger.error(
-					{ filePath: this.filePath, error: String(err) },
-					"encrypted file corrupted and backup failed",
-				);
-				throw new Error(`Encrypted file corrupted: ${String(err)}. Manual recovery required.`);
+			if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+				return { salt: randomBytes(16).toString("base64"), secrets: new Map() };
 			}
-
-			const salt = randomBytes(16);
-			return { salt: salt.toString("base64"), secrets: new Map() };
+			// SECURITY: Fail CLOSED and leave the file in place. An empty store here
+			// reads as "no 2FA configured". Parse errors can quote file content.
+			const reason = err instanceof SyntaxError ? "malformed JSON" : String(err);
+			logger.error(
+				{ filePath: this.filePath, reason },
+				"encrypted file unreadable - failing closed",
+			);
+			throw new Error(
+				`Encrypted file ${this.filePath} is unreadable or corrupted (${reason}). ` +
+					"Fix its owner and permissions, or restore it from a backup.",
+			);
 		}
 	}
 
