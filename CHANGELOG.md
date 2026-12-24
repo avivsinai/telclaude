@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 - Security: do not quote malformed vault JSON in client errors, request logs or decrypted-entry errors.
+- Telegram: the bot polls again by itself after a 409 (second poller on the same token) and within about 5 s of the end of a network outage. Before, one 409 stopped polling until a restart, and an outage could add up to 1 h of silence. A revoked token (401) now stops the relay instead of leaving it up without polling.
 
 ## [0.11.0] - 2026-12-21
 ### Changed
