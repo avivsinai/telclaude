@@ -8,19 +8,30 @@
  *   Chunk 2: "6789abcdef..."
  *   Neither chunk individually matches the pattern.
  *
- * Solution: Keep an overlap buffer to catch split secrets.
+ * Solution: Keep the raw tail in a buffer and redact only the part that is
+ * emitted. Text is held back while it can still be part of a secret. A buffer
+ * that was already redacted cannot recognize the rest of a key that arrives later.
  */
 
 import { getChildLogger } from "../logging.js";
 import {
+	detectConfiguredHighEntropyBlobs,
 	filterOutput,
 	filterOutputWithConfig,
+	findRedactionSafeCut,
 	redactSecrets,
 	redactSecretsWithConfig,
 	type SecretFilterConfig,
 } from "./output-filter.js";
 
 const logger = getChildLogger({ module: "streaming-redactor" });
+
+/**
+ * Longest open match that is scanned again on each chunk. Past this size the
+ * redactor fails closed: it emits nothing more until flush() redacts the whole
+ * remainder at once. No text is lost and none is released unscanned.
+ */
+const MAX_LIVE_HOLD = 8192;
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // Types
@@ -37,7 +48,9 @@ export interface RedactionStats {
 // ═══════════════════════════════════════════════════════════════════════════════
 
 export class StreamingRedactor {
+	/** Raw, not yet redacted text. */
 	private buffer = "";
+	private readonly knownBlobs = new Set<string>();
 	private readonly OVERLAP_SIZE: number;
 	private readonly secretFilterConfig?: SecretFilterConfig;
 	private stats: RedactionStats = {
@@ -49,8 +62,8 @@ export class StreamingRedactor {
 	/**
 	 * Create a streaming redactor.
 	 *
-	 * @param overlapSize - Characters to keep in buffer for overlap detection.
-	 *                      Should be >= longest expected secret pattern (~100 chars).
+	 * @param overlapSize - Non-whitespace characters to keep in buffer, so that the
+	 *                      start of a pattern is still there when the rest arrives.
 	 * @param secretFilterConfig - Optional config for additional patterns and entropy detection.
 	 */
 	constructor(overlapSize = 100, secretFilterConfig?: SecretFilterConfig) {
@@ -67,20 +80,45 @@ export class StreamingRedactor {
 	processChunk(chunk: string): string {
 		this.stats.chunksProcessed++;
 
-		// Combine buffer with new chunk
-		const combined = this.buffer + chunk;
+		const holdExceeded = this.buffer.length > MAX_LIVE_HOLD;
+		this.buffer += chunk;
+		if (holdExceeded) return "";
 
-		// Check for secrets in combined text (use config if provided)
+		// Whitespace does not use up the overlap: patterns such as `PASSWORD = value`
+		// allow any amount of it.
+		let cut = this.buffer.length;
+		for (let kept = 0; cut > 0 && kept < this.OVERLAP_SIZE; ) {
+			if (/\S/.test(this.buffer[--cut])) kept++;
+		}
+		cut = findRedactionSafeCut(this.buffer, cut, this.secretFilterConfig);
+		if (cut === 0) return "";
+
+		if (this.secretFilterConfig) {
+			for (const blob of detectConfiguredHighEntropyBlobs(this.buffer, this.secretFilterConfig)) {
+				this.knownBlobs.add(blob);
+			}
+		}
+		const toEmit = this.redact(this.buffer.slice(0, cut));
+		this.buffer = this.buffer.slice(cut);
+		return toEmit;
+	}
+
+	/**
+	 * Flush remaining buffer on stream end.
+	 *
+	 * @returns Final text to emit
+	 */
+	flush(): string {
+		const final = this.redact(this.buffer);
+		this.buffer = "";
+		return final;
+	}
+
+	private redact(text: string): string {
 		const filterResult = this.secretFilterConfig
-			? filterOutputWithConfig(combined, this.secretFilterConfig)
-			: filterOutput(combined);
-		let processed = combined;
-
+			? filterOutputWithConfig(text, this.secretFilterConfig)
+			: filterOutput(text);
 		if (filterResult.blocked) {
-			// Redact secrets (use config if provided)
-			processed = this.secretFilterConfig
-				? redactSecretsWithConfig(combined, this.secretFilterConfig)
-				: redactSecrets(combined);
 			this.stats.secretsRedacted += filterResult.matches.length;
 			for (const match of filterResult.matches) {
 				if (!this.stats.patternsMatched.includes(match.pattern)) {
@@ -92,49 +130,9 @@ export class StreamingRedactor {
 				"secrets redacted in stream",
 			);
 		}
-
-		// Calculate safe emit point (everything except overlap buffer)
-		const safeLength = Math.max(0, processed.length - this.OVERLAP_SIZE);
-
-		if (safeLength === 0) {
-			// Not enough content to emit safely, keep buffering
-			this.buffer = processed;
-			return "";
-		}
-
-		// Emit safe portion, keep overlap in buffer
-		const toEmit = processed.slice(0, safeLength);
-		this.buffer = processed.slice(safeLength);
-
-		return toEmit;
-	}
-
-	/**
-	 * Flush remaining buffer on stream end.
-	 *
-	 * @returns Final text to emit
-	 */
-	flush(): string {
-		// Final scan of remaining buffer (use config if provided)
-		const filterResult = this.secretFilterConfig
-			? filterOutputWithConfig(this.buffer, this.secretFilterConfig)
-			: filterOutput(this.buffer);
-		let final = this.buffer;
-
-		if (filterResult.blocked) {
-			final = this.secretFilterConfig
-				? redactSecretsWithConfig(this.buffer, this.secretFilterConfig)
-				: redactSecrets(this.buffer);
-			this.stats.secretsRedacted += filterResult.matches.length;
-			for (const match of filterResult.matches) {
-				if (!this.stats.patternsMatched.includes(match.pattern)) {
-					this.stats.patternsMatched.push(match.pattern);
-				}
-			}
-		}
-
-		this.buffer = "";
-		return final;
+		return this.secretFilterConfig
+			? redactSecretsWithConfig(text, this.secretFilterConfig, this.knownBlobs)
+			: redactSecrets(text);
 	}
 
 	/**
@@ -142,6 +140,7 @@ export class StreamingRedactor {
 	 */
 	reset(): void {
 		this.buffer = "";
+		this.knownBlobs.clear();
 		this.stats = {
 			chunksProcessed: 0,
 			secretsRedacted: 0,

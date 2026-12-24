@@ -354,14 +354,16 @@ export class StreamingResponse {
 			return;
 		}
 
-		// Filter content for secrets (during streaming, we just check - don't block)
+		// Do not show content that finish() will block, for example an encoded secret.
 		const filterResult = filterWithOptionalConfig(this.content, this.config.secretFilterConfig);
 
 		if (filterResult.blocked) {
 			logger.debug(
 				{ chatId: this.chatId },
-				"secrets detected during streaming, will handle on finish",
+				"secrets detected during streaming, live update skipped",
 			);
+			this.lastUpdateTime = Date.now(); // The force-update timer retries at its normal interval
+			return;
 		}
 
 		// Content for the current streaming message (from rollover offset)

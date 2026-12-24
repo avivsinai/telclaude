@@ -24,7 +24,12 @@ export interface SecretPattern {
 	pattern: RegExp;
 	severity: "critical" | "high";
 	description: string;
-	/** Optional semantic validator for regex candidates (for example, checksums). */
+	/**
+	 * Optional semantic validator for regex candidates (for example, checksums).
+	 * Patterns that need a far terminator also accept end-of-text and reject that
+	 * candidate here: one failed scan then consumes the text, instead of one scan
+	 * per repeated prefix, and the streaming redactor sees the match as still open.
+	 */
 	validate?: (match: string) => boolean;
 	/** Never retain prefix/suffix characters in FilterMatch.redactedMatch. */
 	redactMatchCompletely?: boolean;
@@ -44,6 +49,8 @@ function isChecksumValidIsraeliId(value: string): boolean {
 
 	return checksum % 10 === 0;
 }
+
+const GCP_PRIVATE_KEY_FIELD = /"private_key"\s*:/;
 
 /**
  * CORE secret patterns - NEVER configurable, NEVER removable.
@@ -88,18 +95,24 @@ export const CORE_SECRET_PATTERNS: SecretPattern[] = [
 	},
 
 	// === CRITICAL: Private keys ===
+	// Match through the END line, or to the end of the text when END is missing:
+	// redaction replaces the match, so a header-only match would leave the key.
 	{
 		name: "ssh_private_key",
-		pattern: /-----BEGIN\s+(RSA\s+|EC\s+|OPENSSH\s+|DSA\s+)?PRIVATE\s+KEY-----/,
+		pattern:
+			/-----BEGIN\s+(?:(?:RSA|EC|OPENSSH|DSA|ENCRYPTED)\s+)?PRIVATE\s+KEY-----[\s\S]*?(?:-----END\s+(?:(?:RSA|EC|OPENSSH|DSA|ENCRYPTED)\s+)?PRIVATE\s+KEY-----|$)/,
 		severity: "critical",
 		description: "SSH private key - would allow server compromise",
+		redactMatchCompletely: true,
 		core: true,
 	},
 	{
 		name: "pgp_private_key",
-		pattern: /-----BEGIN\s+PGP\s+PRIVATE\s+KEY\s+BLOCK-----/,
+		pattern:
+			/-----BEGIN\s+PGP\s+PRIVATE\s+KEY\s+BLOCK-----[\s\S]*?(?:-----END\s+PGP\s+PRIVATE\s+KEY\s+BLOCK-----|$)/,
 		severity: "critical",
 		description: "PGP private key - would allow decryption/impersonation",
+		redactMatchCompletely: true,
 		core: true,
 	},
 
@@ -148,9 +161,12 @@ export const CORE_SECRET_PATTERNS: SecretPattern[] = [
 	},
 	{
 		name: "gcp_service_account",
-		pattern: /"type"\s*:\s*"service_account"[\s\S]*?"private_key"\s*:/,
+		pattern:
+			/"type"\s*:\s*"service_account"[\s\S]*?(?:"private_key"\s*:\s*(?:"(?:[^"\\]+|\\[\s\S]?)*(?:"|$))?|$)/,
 		severity: "high",
 		description: "GCP service account key",
+		validate: (match) => GCP_PRIVATE_KEY_FIELD.test(match),
+		redactMatchCompletely: true,
 		core: true,
 	},
 
@@ -210,18 +226,20 @@ export const CORE_SECRET_PATTERNS: SecretPattern[] = [
 	// === HIGH: JWTs (can contain sensitive claims) ===
 	{
 		name: "jwt",
-		pattern: /\beyJ[a-zA-Z0-9_-]*\.eyJ[a-zA-Z0-9_-]*\.[a-zA-Z0-9_-]*/,
+		pattern: /\beyJ[a-zA-Z0-9_-]*(?:\.eyJ[a-zA-Z0-9_-]*\.[a-zA-Z0-9_-]*)?/,
 		severity: "high",
 		description: "JSON Web Token",
+		validate: (match) => match.includes("."),
 		core: true,
 	},
 
 	// === HIGH: Database connection strings with passwords ===
 	{
 		name: "connection_string_password",
-		pattern: /\b(mongodb|postgres|mysql|redis):\/\/[^:]+:([^@]+)@/,
+		pattern: /\b(mongodb|postgres|mysql|redis):\/\/[^:]+(?::[^@]*(?:@|$)|$)/,
 		severity: "high",
 		description: "Database connection string with password",
+		validate: (match) => /^\w+:\/\/[^:]+:[^@]+@$/.test(match),
 		core: true,
 	},
 
@@ -595,6 +613,8 @@ export function calculateEntropy(str: string): number {
 	return entropy;
 }
 
+const HIGH_ENTROPY_BLOB_PATTERN = /[=:]\s*['"]?([a-zA-Z0-9+/=]{32,}|[a-fA-F0-9]{32,})['"]?/g;
+
 /**
  * Detect high-entropy blobs that might be encoded secrets.
  * Looks for base64-like or hex-like strings with high randomness.
@@ -605,8 +625,7 @@ export function detectHighEntropyBlobs(
 	minLength: number,
 ): string[] {
 	const suspiciousBlobs: string[] = [];
-	const blobPattern = /[=:]\s*['"]?([a-zA-Z0-9+/=]{32,}|[a-fA-F0-9]{32,})['"]?/g;
-	for (const match of text.matchAll(blobPattern)) {
+	for (const match of text.matchAll(HIGH_ENTROPY_BLOB_PATTERN)) {
 		const blob = match[1];
 		if (blob && blob.length >= minLength) {
 			const entropy = calculateEntropy(blob);
@@ -616,6 +635,62 @@ export function detectHighEntropyBlobs(
 		}
 	}
 	return suspiciousBlobs;
+}
+
+/** Entropy detection with the user's settings (enabled by default). */
+export function detectConfiguredHighEntropyBlobs(
+	text: string,
+	config?: SecretFilterConfig,
+): string[] {
+	if (config?.entropyDetection?.enabled === false) return [];
+	return detectHighEntropyBlobs(
+		text,
+		config?.entropyDetection?.threshold ?? 4.5,
+		config?.entropyDetection?.minLength ?? 32,
+	);
+}
+
+/** Tokens, joined over whitespace next to `=` or `:` so a name stays with its value. */
+const TOKEN_OR_ASSIGNMENT_PATTERN = /\S+(?:(?:(?<=[=:])\s+|\s+(?=[=:]))\S+)*/g;
+
+/**
+ * Move `cut` left until it splits neither a token, an assignment nor a candidate
+ * match, so both sides can be redacted on their own.
+ *
+ * Validators are not applied: a candidate that is open at the end of the text
+ * can still become a secret when more text arrives.
+ */
+export function findRedactionSafeCut(
+	text: string,
+	cut: number,
+	config?: SecretFilterConfig,
+): number {
+	const patterns = [TOKEN_OR_ASSIGNMENT_PATTERN, ...COMPILED_GLOBAL_PATTERNS];
+	if (config) {
+		patterns.push(HIGH_ENTROPY_BLOB_PATTERN);
+		for (const { pattern } of config.additionalPatterns ?? []) {
+			try {
+				patterns.push(new RegExp(pattern, "g"));
+			} catch {
+				// Invalid regex pattern, skip
+			}
+		}
+	}
+
+	const spans: Array<{ start: number; end: number }> = [];
+	for (const pattern of patterns) {
+		for (const match of text.matchAll(pattern)) {
+			if (match.index >= cut) break;
+			spans.push({ start: match.index, end: match.index + match[0].length });
+		}
+	}
+
+	let safeCut = cut;
+	for (const { start, end } of spans.sort((a, b) => b.end - a.end)) {
+		if (end <= safeCut) break;
+		if (start < safeCut) safeCut = start;
+	}
+	return safeCut;
 }
 
 /**
@@ -650,19 +725,13 @@ export function filterOutputWithConfig(text: string, config?: SecretFilterConfig
 		}
 	}
 
-	// Apply entropy detection (enabled by default)
-	if (config?.entropyDetection?.enabled !== false) {
-		const threshold = config?.entropyDetection?.threshold ?? 4.5;
-		const minLength = config?.entropyDetection?.minLength ?? 32;
-		const blobs = detectHighEntropyBlobs(text, threshold, minLength);
-		for (const blob of blobs) {
-			allMatches.push({
-				pattern: "HIGH_ENTROPY",
-				severity: "high",
-				description: "High-entropy blob detected (possible encoded secret)",
-				redactedMatch: redact(blob),
-			});
-		}
+	for (const blob of detectConfiguredHighEntropyBlobs(text, config)) {
+		allMatches.push({
+			pattern: "HIGH_ENTROPY",
+			severity: "high",
+			description: "High-entropy blob detected (possible encoded secret)",
+			redactedMatch: redact(blob),
+		});
 	}
 
 	const uniqueMatches = deduplicateMatches(allMatches);
@@ -679,9 +748,14 @@ export function filterOutputWithConfig(text: string, config?: SecretFilterConfig
  *
  * @param text - The text to redact
  * @param config - Optional secret filter configuration
+ * @param knownBlobs - High-entropy blobs already seen elsewhere in the same stream
  * @returns Text with all detected secrets replaced
  */
-export function redactSecretsWithConfig(text: string, config?: SecretFilterConfig): string {
+export function redactSecretsWithConfig(
+	text: string,
+	config?: SecretFilterConfig,
+	knownBlobs: Iterable<string> = [],
+): string {
 	// Start with CORE pattern redaction
 	let result = redactSecrets(text);
 
@@ -697,16 +771,12 @@ export function redactSecretsWithConfig(text: string, config?: SecretFilterConfi
 		}
 	}
 
-	// Apply entropy detection (enabled by default)
-	if (config?.entropyDetection?.enabled !== false) {
-		const threshold = config?.entropyDetection?.threshold ?? 4.5;
-		const minLength = config?.entropyDetection?.minLength ?? 32;
-		const blobs = detectHighEntropyBlobs(result, threshold, minLength);
-		for (const blob of new Set(blobs)) {
-			// Replace ALL occurrences: detectHighEntropyBlobs only finds blobs
-			// preceded by [=:], but the same value can be echoed elsewhere too.
-			result = result.split(blob).join("[REDACTED:HIGH_ENTROPY]");
-		}
+	// Replace ALL occurrences: detectHighEntropyBlobs only finds blobs preceded by
+	// [=:], but the same value can be echoed elsewhere too. Longest first, so that
+	// a blob is not reduced to its tail by a shorter one that it starts with.
+	const blobs = new Set([...knownBlobs, ...detectConfiguredHighEntropyBlobs(result, config)]);
+	for (const blob of [...blobs].sort((a, b) => b.length - a.length)) {
+		result = result.split(blob).join("[REDACTED:HIGH_ENTROPY]");
 	}
 
 	return result;

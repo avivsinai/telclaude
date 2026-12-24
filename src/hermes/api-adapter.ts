@@ -99,7 +99,7 @@ export class HermesApiRuntimeAdapter implements HermesRuntimeAdapter {
 					sawTerminalEvent = true;
 					yield {
 						...mapped,
-						response: mapped.response ?? response,
+						response: mapped.response ?? redactHermesRuntimeText(response),
 					};
 					continue;
 				}
@@ -288,9 +288,7 @@ function parseSseFrame(frame: string): HermesRunSseEvent | null {
 function mapRunEvent(event: HermesRunSseEvent): HermesRuntimeEvent | null {
 	switch (event.event) {
 		case "message.delta":
-			return typeof event.delta === "string"
-				? { type: "text_delta", text: redactHermesRuntimeText(event.delta) }
-				: null;
+			return typeof event.delta === "string" ? { type: "text_delta", text: event.delta } : null;
 		case "tool.started":
 			return typeof event.tool === "string"
 				? {
