@@ -213,7 +213,7 @@ describe("cron scheduler", () => {
 			expect.stringContaining("result is unknown"),
 		);
 
-		await vi.advanceTimersByTimeAsync(48 * 60 * 60_000);
+		await vi.advanceTimersByTimeAsync(25 * 60 * 60_000);
 		// The first attempt, then one every 10 minutes up to hour 24.
 		expect(notifyFailure).toHaveBeenCalledTimes(1 + 24 * 6);
 	});
