@@ -460,11 +460,8 @@ export class WhatsAppBridgeRuntime {
 			return;
 		}
 
-		const content = {
-			...extractText(message.message),
-			...(await extractAttachments(api, message)),
-		};
-		if (!content.text && content.attachments.length === 0 && !content.contentUndelivered) {
+		const content = await extractContent(api, message);
+		if (!content) {
 			logWhatsAppInboundForwardOutcome(logger, { kind: "skipped", reason: "no_content" });
 			return;
 		}
@@ -760,73 +757,10 @@ function parseSendRequest(
 	return { ok: true, request };
 }
 
-function extractText(message: unknown): { readonly text?: string } {
-	const text = extractTextValue(message);
-	return text ? { text } : {};
-}
-
-function extractTextValue(message: unknown): string | undefined {
-	if (!isRecord(message)) return undefined;
-	if (typeof message.conversation === "string") return message.conversation;
-	if (
-		isRecord(message.extendedTextMessage) &&
-		typeof message.extendedTextMessage.text === "string"
-	) {
-		return message.extendedTextMessage.text;
-	}
-	for (const key of ["imageMessage", "videoMessage", "documentMessage"] as const) {
-		const entry = message[key];
-		if (isRecord(entry) && typeof entry.caption === "string") return entry.caption;
-	}
-	for (const key of ["ephemeralMessage", "viewOnceMessage", "viewOnceMessageV2"] as const) {
-		const nested = message[key];
-		if (isRecord(nested)) {
-			const found = extractTextValue(nested.message);
-			if (found) return found;
-		}
-	}
-	if (isRecord(message.documentWithCaptionMessage)) {
-		return extractTextValue(message.documentWithCaptionMessage.message);
-	}
-	return undefined;
-}
-
-type InboundAttachments = Pick<WhatsAppInboundBridgeEvent, "attachments" | "contentUndelivered">;
-
-const UNDELIVERED: InboundAttachments = { attachments: [], contentUndelivered: true };
-
-async function extractAttachments(api: BaileysApi, message: unknown): Promise<InboundAttachments> {
-	const content = unwrapMessage(isRecord(message) ? message.message : undefined);
-	if (!isRecord(content)) return { attachments: [] };
-	if (UNREADABLE_CONTENT_KEYS.some((key) => isRecord(content[key]))) return UNDELIVERED;
-	const media = MEDIA_CONTENT_KEYS.map((key) => content[key]).find(isRecord);
-	if (!media) return { attachments: [] };
-	if (
-		typeof media.mimetype !== "string" ||
-		!api.downloadMediaMessage ||
-		Number(media.fileLength ?? 0) > MAX_INBOUND_MEDIA_BYTES
-	) {
-		return UNDELIVERED;
-	}
-	try {
-		const downloaded = await api.downloadMediaMessage(
-			message,
-			"buffer",
-			{},
-			{ logger: pino({ level: "silent" }) },
-		);
-		const bytes = Buffer.from(downloaded);
-		if (bytes.byteLength === 0 || bytes.byteLength > MAX_INBOUND_MEDIA_BYTES) return UNDELIVERED;
-		return {
-			attachments: [
-				{ mediaType: media.mimetype, bytesBase64: bytes.toString("base64"), scanState: "pending" },
-			],
-		};
-	} catch (err) {
-		logger.warn({ err: errorMessage(err) }, "media download failed");
-		return UNDELIVERED;
-	}
-}
+type InboundContent = Pick<
+	WhatsAppInboundBridgeEvent,
+	"text" | "attachments" | "contentUndelivered"
+>;
 
 const MEDIA_CONTENT_KEYS = [
 	"imageMessage",
@@ -836,24 +770,92 @@ const MEDIA_CONTENT_KEYS = [
 	"stickerMessage",
 ];
 
-const UNREADABLE_CONTENT_KEYS = [
-	"locationMessage",
-	"liveLocationMessage",
-	"contactMessage",
-	"contactsArrayMessage",
-	"ptvMessage",
-];
+// Nothing to answer. The photos of an album follow as messages of their own.
+const CONTROL_CONTENT_KEYS = new Set([
+	"albumMessage",
+	"encReactionMessage",
+	"fastRatchetKeySenderKeyDistributionMessage",
+	"keepInChatMessage",
+	"messageContextInfo",
+	"pinInChatMessage",
+	"pollUpdateMessage",
+	"protocolMessage",
+	"reactionMessage",
+	"secretEncryptedMessage",
+	"senderKeyDistributionMessage",
+]);
 
+/** Returns null when the message has nothing that the sender expects an answer to. */
+async function extractContent(
+	api: BaileysApi,
+	message: Record<string, unknown>,
+): Promise<InboundContent | null> {
+	const content = unwrapMessage(message.message);
+	if (!isRecord(content)) return null;
+	const text = extractText(content);
+	const undelivered: InboundContent = {
+		...(text ? { text } : {}),
+		attachments: [],
+		contentUndelivered: true,
+	};
+	const media = MEDIA_CONTENT_KEYS.map((key) => content[key]).find(isRecord);
+	if (!media) {
+		if (text) return { text, attachments: [] };
+		const hasUnreadableContent = Object.entries(content).some(
+			([key, value]) => isRecord(value) && !CONTROL_CONTENT_KEYS.has(key),
+		);
+		return hasUnreadableContent ? undelivered : null;
+	}
+	if (
+		typeof media.mimetype !== "string" ||
+		!api.downloadMediaMessage ||
+		Number(media.fileLength ?? 0) > MAX_INBOUND_MEDIA_BYTES
+	) {
+		return undelivered;
+	}
+	try {
+		const downloaded = await api.downloadMediaMessage(
+			message,
+			"buffer",
+			{},
+			{ logger: pino({ level: "silent" }) },
+		);
+		const bytes = Buffer.from(downloaded);
+		if (bytes.byteLength === 0 || bytes.byteLength > MAX_INBOUND_MEDIA_BYTES) return undelivered;
+		return {
+			...(text ? { text } : {}),
+			attachments: [
+				{ mediaType: media.mimetype, bytesBase64: bytes.toString("base64"), scanState: "pending" },
+			],
+		};
+	} catch (err) {
+		logger.warn({ err: errorMessage(err) }, "media download failed");
+		return undelivered;
+	}
+}
+
+function extractText(content: Record<string, unknown>): string | undefined {
+	if (typeof content.conversation === "string") return content.conversation;
+	if (
+		isRecord(content.extendedTextMessage) &&
+		typeof content.extendedTextMessage.text === "string"
+	) {
+		return content.extendedTextMessage.text;
+	}
+	for (const key of ["imageMessage", "videoMessage", "documentMessage"] as const) {
+		const entry = content[key];
+		if (isRecord(entry) && typeof entry.caption === "string") return entry.caption;
+	}
+	return undefined;
+}
+
+/** WhatsApp wraps content (disappearing, view-once, album photo, edit) as `{ <kind>: { message } }`. */
 function unwrapMessage(message: unknown): unknown {
 	if (!isRecord(message)) return message;
-	for (const key of ["ephemeralMessage", "viewOnceMessage", "viewOnceMessageV2"] as const) {
-		const nested = message[key];
-		if (isRecord(nested) && nested.message) return unwrapMessage(nested.message);
-	}
-	if (isRecord(message.documentWithCaptionMessage)) {
-		return unwrapMessage(message.documentWithCaptionMessage.message);
-	}
-	return message;
+	const wrapper = Object.values(message).find(
+		(value): value is Record<string, unknown> => isRecord(value) && isRecord(value.message),
+	);
+	return wrapper ? unwrapMessage(wrapper.message) : message;
 }
 
 function readDisconnectStatusCode(value: unknown): number | null {

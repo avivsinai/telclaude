@@ -66,9 +66,12 @@ describe("WhatsApp bridge inbound forwarding", () => {
 		await new Promise((resolve) => setImmediate(resolve));
 	}
 
-	it("forwards only the decrypted message, not its empty stub or a reaction", async () => {
+	it("forwards only the decrypted message, not its empty stub, a reaction or an edit", async () => {
 		await receive("MSG-1", { messageStubType: 2 });
 		await receive("MSG-2", { message: { reactionMessage: { text: "+", key: { id: "MSG-0" } } } });
+		await receive("MSG-3", {
+			message: { editedMessage: { message: { protocolMessage: { type: 14 } } } },
+		});
 		await receive("MSG-1", { message: { conversation: "hello" } });
 
 		expect(forwarded.map(({ messageId, text }) => ({ messageId, text }))).toEqual([
@@ -88,6 +91,23 @@ describe("WhatsApp bridge inbound forwarding", () => {
 			expect.objectContaining({ text: "look", attachments: [], contentUndelivered: true }),
 		]);
 		expect(baileys.downloadMediaMessage).not.toHaveBeenCalled();
+	});
+
+	it("forwards the photos of an album", async () => {
+		baileys.downloadMediaMessage.mockResolvedValue(Buffer.from("photo"));
+		await receive("MSG-1", { message: { albumMessage: { expectedImageCount: 2 } } });
+		await receive("MSG-2", {
+			message: {
+				associatedChildMessage: { message: { imageMessage: { mimetype: "image/jpeg" } } },
+			},
+		});
+
+		expect(forwarded).toEqual([
+			expect.objectContaining({
+				messageId: "MSG-2",
+				attachments: [expect.objectContaining({ mediaType: "image/jpeg" })],
+			}),
+		]);
 	});
 
 	it("reports a photo that could not be downloaded and a location instead of dropping them", async () => {
