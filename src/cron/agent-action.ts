@@ -68,7 +68,7 @@ export function resolveCronDeliveryDestination(job: CronJob): CronTelegramDestin
 
 async function collectQueryResponse(
 	queryStream: AsyncGenerator<StreamChunk, void, unknown>,
-): Promise<{ success: boolean; response: string; error?: string }> {
+): Promise<{ success: boolean; response: string; error?: string; queueRefusal?: boolean }> {
 	let responseText = "";
 
 	for await (const chunk of queryStream) {
@@ -82,6 +82,7 @@ async function collectQueryResponse(
 					success: false,
 					response: responseText,
 					error: chunk.result.error ?? "scheduled prompt failed",
+					queueRefusal: chunk.result.queueRefusal,
 				};
 			}
 			return {
@@ -237,9 +238,26 @@ export async function executeScheduledAgentPromptAction(
 		},
 	});
 
+	const send = (text: string) =>
+		(deps.sendMessage ?? sendTelegramMessage)({
+			token: botToken,
+			chatId: destination.chatId,
+			text,
+			messageThreadId: destination.threadId,
+			secretFilterConfig: cfg.security?.secretFilter,
+		});
+
 	const queryResult = await collectQueryResponse(queryStream);
 	if (!queryResult.success) {
 		logger.warn({ jobId: job.id, error: queryResult.error }, "scheduled agent prompt failed");
+		if (queryResult.queueRefusal) {
+			const notice = await send(
+				`The scheduled task "${job.name}" did not run. Telclaude was busy with another task for too long, or it was shutting down.${job.schedule.kind === "at" ? " Please schedule it again." : ""}`,
+			);
+			if (!notice.success) {
+				logger.warn({ jobId: job.id, error: notice.error }, "cron refusal notice not delivered");
+			}
+		}
 		return {
 			ok: false,
 			message: queryResult.error ?? "scheduled prompt failed",
@@ -262,13 +280,7 @@ export async function executeScheduledAgentPromptAction(
 		};
 	}
 
-	const sendResult = await (deps.sendMessage ?? sendTelegramMessage)({
-		token: botToken,
-		chatId: destination.chatId,
-		text: responseText,
-		messageThreadId: destination.threadId,
-		secretFilterConfig: cfg.security?.secretFilter,
-	});
+	const sendResult = await send(responseText);
 	if (!sendResult.success) {
 		return {
 			ok: false,

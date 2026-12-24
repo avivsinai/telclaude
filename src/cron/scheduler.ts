@@ -1,3 +1,4 @@
+import { TURN_WAIT_LIMIT_MS } from "../hermes/turn-queue.js";
 import { getChildLogger } from "../logging.js";
 import {
 	claimCronJobById,
@@ -5,7 +6,7 @@ import {
 	completeClaimedCronJob,
 	resetRunningCronJobs,
 } from "./store.js";
-import type { CronActionResult, CronJob } from "./types.js";
+import type { CronAction, CronActionResult, CronJob } from "./types.js";
 
 const logger = getChildLogger({ module: "cron-scheduler" });
 
@@ -27,14 +28,24 @@ export type CronExecutor = (job: CronJob, signal: AbortSignal) => Promise<CronAc
 /** Grace period after abort signal before we forcefully reject (10s). */
 const ABORT_GRACE_MS = 10_000;
 
+/** Actions that run Hermes turns. A turn has its own time limit, which starts after the queue. */
+const HERMES_TURN_ACTIONS: ReadonlySet<CronAction["kind"]> = new Set([
+	"agent-prompt",
+	"private-heartbeat",
+	"social-heartbeat",
+]);
+
 async function runWithTimeout(
 	executor: CronExecutor,
 	job: CronJob,
-	timeoutMs: number,
+	actionTimeoutMs: number,
 ): Promise<CronActionResult> {
-	if (timeoutMs <= 0) {
+	if (actionTimeoutMs <= 0) {
 		return executor(job, new AbortController().signal);
 	}
+	const timeoutMs = HERMES_TURN_ACTIONS.has(job.action.kind)
+		? actionTimeoutMs + TURN_WAIT_LIMIT_MS
+		: actionTimeoutMs;
 
 	const controller = new AbortController();
 

@@ -29,6 +29,7 @@ import {
 } from "./whatsapp-inbound-cl1.js";
 import {
 	dispatchWhatsAppInboundToHermes,
+	WHATSAPP_INBOUND_TURN_NOT_STARTED,
 	type WhatsAppInboundDispatchInput,
 	type WhatsAppInboundDispatchResult,
 } from "./whatsapp-inbound-dispatcher.js";
@@ -342,23 +343,24 @@ function scheduleWhatsAppInboundDispatch(
 			});
 			if (!dispatch.ok) {
 				logWhatsAppInboundRelayOutcome(logger, { kind: "failed", code: dispatch.code });
-				return;
+				if (dispatch.code !== WHATSAPP_INBOUND_TURN_NOT_STARTED) return;
+			} else {
+				logWhatsAppInboundRelayOutcome(logger, {
+					kind: "accepted",
+					duplicate: false,
+					intercepted: false,
+					dispatched: true,
+					toolUses: dispatch.toolUses,
+					toolResults: dispatch.toolResults,
+					outboundToolUses: dispatch.outboundToolUses,
+				});
 			}
-			logWhatsAppInboundRelayOutcome(logger, {
-				kind: "accepted",
-				duplicate: false,
-				intercepted: false,
-				dispatched: true,
-				toolUses: dispatch.toolUses,
-				toolResults: dispatch.toolResults,
-				outboundToolUses: dispatch.outboundToolUses,
-			});
-			const response = dispatch.response.trim();
+			const response = dispatch.ok ? dispatch.response.trim() : dispatch.reason;
 			if (!response) {
 				logWhatsAppInboundReplyOutcome(logger, { kind: "reply_skipped_empty" });
 				return;
 			}
-			if (dispatch.outboundExecuteSucceeded) {
+			if (dispatch.ok && dispatch.outboundExecuteSucceeded) {
 				logWhatsAppInboundReplyOutcome(logger, { kind: "reply_skipped_execute" });
 				return;
 			}

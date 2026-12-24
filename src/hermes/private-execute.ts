@@ -134,7 +134,10 @@ export async function* executeHermesQuery(
 				signal: options.signal,
 			});
 		} catch (error) {
-			yield turnNotStarted(error instanceof Error ? error.message : String(error));
+			const refusal = turnNotStarted(error instanceof Error ? error.message : String(error));
+			// The caller that cancels a turn needs no notice.
+			if (!options.signal?.aborted) refusal.result.queueRefusal = true;
+			yield refusal;
 			return;
 		}
 	}
@@ -194,7 +197,7 @@ export async function* executeHermesQuery(
 	if (done) yield done;
 }
 
-function turnNotStarted(error: string): StreamChunk {
+function turnNotStarted(error: string): Extract<StreamChunk, { type: "done" }> {
 	return {
 		type: "done",
 		result: { response: "", success: false, error, costUsd: 0, numTurns: 0, durationMs: 0 },
