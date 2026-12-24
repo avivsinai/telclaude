@@ -123,6 +123,47 @@ describe("Gmail draft header sanitization", () => {
 		expect(headerLines.some((line) => line.startsWith("X-Injected:"))).toBe(false);
 	});
 
+	it("separates the body from the headers so a body line cannot become a header", async () => {
+		const createDraft = vi.fn().mockResolvedValue({ data: { id: "draft-1" } });
+		vi.doMock("googleapis", () => ({
+			google: {
+				auth: {
+					OAuth2: vi.fn().mockImplementation(function () {
+						return { setCredentials: vi.fn() };
+					}),
+				},
+				gmail: vi.fn().mockReturnValue({
+					users: {
+						drafts: {
+							create: createDraft,
+						},
+					},
+				}),
+			},
+		}));
+
+		const { handleGmail } = await import("../../src/google-services/handlers/gmail.js");
+		await handleGmail(
+			{
+				service: "gmail",
+				action: "create_draft",
+				params: {
+					to: "user@example.com",
+					subject: "Hello",
+					body: "Bcc: other@example.com\n\nrest",
+				},
+			},
+			"mock-token",
+		);
+
+		const raw = createDraft.mock.calls[0]?.[0]?.requestBody?.message?.raw as string;
+		expect(Buffer.from(raw, "base64url").toString("utf-8")).toBe(
+			"To: user@example.com\r\nSubject: Hello\r\n" +
+				"Content-Type: text/plain; charset=utf-8\r\n\r\n" +
+				"Bcc: other@example.com\n\nrest",
+		);
+	});
+
 	it("rejects empty required headers after sanitization", async () => {
 		const createDraft = vi.fn().mockResolvedValue({ data: { id: "draft-1" } });
 		vi.doMock("googleapis", () => ({
