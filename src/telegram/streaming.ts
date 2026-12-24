@@ -128,6 +128,9 @@ export function createCompactKeyboard(): InlineKeyboard {
 		.text("❓", "action:help");
 }
 
+/** What the user got to see when a streamed turn ended. */
+export type StreamDelivery = "delivered" | "blocked" | "failed";
+
 /**
  * Streaming response manager for a single message.
  *
@@ -145,7 +148,7 @@ export function createCompactKeyboard(): InlineKeyboard {
  *   await streamer.append(chunk.content);
  * }
  *
- * await streamer.finish();
+ * const delivery = await streamer.finish(finalText);
  * ```
  */
 export class StreamingResponse {
@@ -262,9 +265,9 @@ export class StreamingResponse {
 	}
 
 	/**
-	 * Stop the typing indicator.
+	 * Stop the typing indicator. Idempotent; finish() and abort() call it too.
 	 */
-	private stopTypingIndicator(): void {
+	stopTypingIndicator(): void {
 		if (this.typingController) {
 			this.typingController.stop();
 			this.typingController = null;
@@ -633,10 +636,13 @@ export class StreamingResponse {
 	/**
 	 * Finish the streaming response with final content and optional keyboard.
 	 *
+	 * @param finalText - Text to show when nothing was streamed; streamed text wins
 	 * @param options.keyboard - Custom keyboard, or null to disable
-	 * @returns The final message, or null if sending failed
 	 */
-	async finish(options?: { keyboard?: InlineKeyboard | null }): Promise<Message | null> {
+	async finish(
+		finalText: string,
+		options?: { keyboard?: InlineKeyboard | null },
+	): Promise<StreamDelivery> {
 		this.stopTypingIndicator();
 		this.clearForceUpdateTimer();
 
@@ -650,7 +656,11 @@ export class StreamingResponse {
 
 		if (!this.messageId) {
 			logger.warn({ chatId: this.chatId }, "cannot finish stream - no message ID");
-			return null;
+			return "failed";
+		}
+
+		if (!this.content.trim()) {
+			this.content = finalText;
 		}
 
 		// Filter final content for secrets — check the FULL content across all messages.
@@ -680,18 +690,15 @@ export class StreamingResponse {
 			} catch {
 				// Best effort
 			}
-			return null;
+			return "blocked";
 		}
 
 		// Only finalize the remaining content from the current message (after rollover offset).
 		// Previous rollover messages are already finalized.
 		const remainingContent = this.content.slice(this.rolledContentOffset);
 
-		// Handle empty remaining content
-		const finalContent = remainingContent.trim() ? remainingContent : "_(No response generated)_";
-
 		// Split remaining content for Telegram's message limit
-		const chunks = sanitizeAndSplitResponse(finalContent);
+		const chunks = remainingContent.trim() ? sanitizeAndSplitResponse(remainingContent) : [];
 
 		// Determine keyboard to use
 		const keyboard =
@@ -700,107 +707,109 @@ export class StreamingResponse {
 				: undefined;
 
 		try {
-			// First chunk replaces the current streaming message
-			const firstChunk = chunks[0];
-			let textToSend: string;
-			let parseMode: "MarkdownV2" | undefined;
-
-			if (this.useMarkdown) {
-				textToSend = convertToTelegramMarkdown(firstChunk);
-				parseMode = "MarkdownV2";
-			} else {
-				textToSend = firstChunk;
-				parseMode = undefined;
+			if (chunks.length === 0) {
+				// The rollover messages already hold the whole answer.
+				await this.api.deleteMessage(this.chatId, this.messageId).catch(() => {});
 			}
-
-			const result = await this.api.editMessageText(this.chatId, this.messageId, textToSend, {
-				parse_mode: parseMode,
-				reply_markup: chunks.length === 1 ? keyboard : undefined,
-			});
-
-			// Additional chunks are sent as new messages
-			let lastResult: Message = result as Message;
-			for (let i = 1; i < chunks.length; i++) {
-				const chunk = chunks[i];
-				const isLast = i === chunks.length - 1;
-
-				const chunkText = this.useMarkdown ? convertToTelegramMarkdown(chunk) : chunk;
-
-				lastResult = await this.api.sendMessage(this.chatId, chunkText, {
-					parse_mode: this.useMarkdown ? "MarkdownV2" : undefined,
-					reply_markup: isLast ? keyboard : undefined,
-					message_thread_id: this.messageThreadId,
-				});
+			for (const [i, chunk] of chunks.entries()) {
+				const replyMarkup = i === chunks.length - 1 ? keyboard : undefined;
+				// First chunk replaces the current streaming message
+				if (i === 0 && (await this.editFinalChunk(this.messageId, chunk, replyMarkup))) {
+					continue;
+				}
+				const sent = await this.withPlainTextFallback(chunk, (text, parseMode) =>
+					this.api.sendMessage(this.chatId, text, {
+						parse_mode: parseMode,
+						reply_markup: replyMarkup,
+						message_thread_id: this.messageThreadId,
+					}),
+				);
 				// Track for reaction context
-				recordBotMessage(this.chatId, lastResult.message_id);
+				recordBotMessage(this.chatId, sent.message_id);
+				if (i === 0) {
+					// The new message replaces the streaming message that could not be edited.
+					await this.api.deleteMessage(this.chatId, this.messageId).catch(() => {});
+				}
 			}
-
-			logger.info(
-				{
-					chatId: this.chatId,
-					messageId: this.messageId,
-					contentLength: this.content.length,
-					chunks: chunks.length,
-					rolledMessages: this.finalizedMessageIds.length,
-					usedMarkdown: this.useMarkdown,
-				},
-				"streaming response finished",
-			);
-
-			// Signal successful completion via status reaction
-			if (this.reactionController) {
-				await this.reactionController.setDone();
-			}
-
-			return lastResult;
 		} catch (err) {
-			return this.handleFinishError(err, chunks, keyboard);
+			logger.error({ chatId: this.chatId, error: String(err) }, "streaming finish failed");
+			await this.api
+				.sendMessage(
+					this.chatId,
+					"⚠️ The full answer could not be delivered. Ask me to repeat it.",
+					{
+						message_thread_id: this.messageThreadId,
+					},
+				)
+				.catch(() => {});
+			await this.reactionController?.setError();
+			return "failed";
+		}
+
+		logger.info(
+			{
+				chatId: this.chatId,
+				messageId: this.messageId,
+				contentLength: this.content.length,
+				chunks: chunks.length,
+				rolledMessages: this.finalizedMessageIds.length,
+				usedMarkdown: this.useMarkdown,
+			},
+			"streaming response finished",
+		);
+
+		// Signal successful completion via status reaction
+		await this.reactionController?.setDone();
+
+		return "delivered";
+	}
+
+	/**
+	 * Put the final text in the streaming message.
+	 * Returns false when Telegram rejects the edit, so the caller can send a new message.
+	 */
+	private async editFinalChunk(
+		messageId: number,
+		chunk: string,
+		replyMarkup?: InlineKeyboard,
+	): Promise<boolean> {
+		try {
+			await this.withPlainTextFallback(chunk, (text, parseMode) =>
+				this.api.editMessageText(this.chatId, messageId, text, {
+					parse_mode: parseMode,
+					reply_markup: replyMarkup,
+				}),
+			);
+			return true;
+		} catch (err) {
+			if (String(err).includes("message is not modified")) return true;
+			logger.warn(
+				{ chatId: this.chatId, error: String(err) },
+				"final edit rejected, sending the answer as a new message",
+			);
+			return false;
 		}
 	}
 
 	/**
-	 * Handle errors during finish.
-	 * Attempts plain text fallback.
+	 * Deliver final text as MarkdownV2, or as plain text when Telegram rejects the markup.
 	 */
-	private async handleFinishError(
-		err: unknown,
-		chunks: string[],
-		keyboard?: InlineKeyboard,
-	): Promise<Message | null> {
-		const errStr = String(err);
-
-		// Try plain text fallback
-		if (
-			this.useMarkdown &&
-			(errStr.includes("can't parse entities") || errStr.includes("Bad Request"))
-		) {
-			logger.warn({ error: errStr }, "markdown parse error on finish, retrying with plain text");
-
-			if (this.messageId) {
-				try {
-					const result = await this.api.editMessageText(this.chatId, this.messageId, chunks[0], {
-						reply_markup: chunks.length === 1 ? keyboard : undefined,
-					});
-
-					let lastResult: Message = result as Message;
-					for (let i = 1; i < chunks.length; i++) {
-						const isLast = i === chunks.length - 1;
-						lastResult = await this.api.sendMessage(this.chatId, chunks[i], {
-							reply_markup: isLast ? keyboard : undefined,
-							message_thread_id: this.messageThreadId,
-						});
-						// Track for reaction context
-						recordBotMessage(this.chatId, lastResult.message_id);
-					}
-					return lastResult;
-				} catch (fallbackErr) {
-					logger.error({ error: String(fallbackErr) }, "plain text finish also failed");
-				}
+	private async withPlainTextFallback<T>(
+		chunk: string,
+		deliver: (text: string, parseMode?: "MarkdownV2") => Promise<T>,
+	): Promise<T> {
+		if (this.useMarkdown) {
+			try {
+				return await deliver(convertToTelegramMarkdown(chunk), "MarkdownV2");
+			} catch (err) {
+				const errStr = String(err);
+				const markupRejected =
+					errStr.includes("can't parse entities") || errStr.includes("Bad Request");
+				if (!markupRejected || errStr.includes("message is not modified")) throw err;
+				logger.warn({ error: errStr }, "markdown parse error on finish, retrying with plain text");
 			}
 		}
-
-		logger.error({ error: errStr }, "streaming finish failed");
-		return null;
+		return deliver(chunk);
 	}
 
 	/**

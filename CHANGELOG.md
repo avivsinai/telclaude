@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 - Security: do not quote malformed vault JSON in client errors, request logs or decrypted-entry errors.
+- Telegram: a streamed turn always ends with the final text or a clear notice. The final text is shown when no delta arrived, an empty answer stops the typing indicator, a rejected final edit is sent as a new message, and the audit log and memory record an answer as delivered only when it was.
 
 ## [0.11.0] - 2026-12-21
 ### Changed
