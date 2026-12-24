@@ -364,7 +364,7 @@ export function revokeHouseholdReminderBindingState(input: {
 	const reminderIds = getDb()
 		.prepare(
 			`SELECT DISTINCT id FROM household_reminders
-			 WHERE binding_id = ? AND status IN ('pending_confirmation','scheduled','paused_confirmation')`,
+			 WHERE binding_id = ? AND status IN ('pending_confirmation','scheduled')`,
 		)
 		.all(bindingId) as Array<{ id: string }>;
 	const result = getDb().transaction(() => {
@@ -394,7 +394,7 @@ export function revokeHouseholdReminderBindingState(input: {
 				`UPDATE household_reminders
 				 SET status = 'cancelled', updated_at_ms = ?
 				 WHERE binding_id = ?
-				   AND status IN ('pending_confirmation','scheduled','paused_confirmation')`,
+				   AND status IN ('pending_confirmation','scheduled')`,
 			)
 			.run(nowMs, bindingId);
 		const leases = getDb()
@@ -453,12 +453,6 @@ export function prepareHouseholdReminderUpdate(input: {
 
 	getDb().transaction(() => {
 		insertProposal(proposal, payload);
-		if (
-			!setReminderStatus(current.id, current.revision, "scheduled", "paused_confirmation", nowMs)
-		) {
-			throw new Error("household reminder changed while preparing update");
-		}
-		pauseHouseholdReminderCronWakeup(current.id, nowMs);
 	})();
 	return { reminder: requireReminder(current.id, current.revision), proposal };
 }
@@ -492,12 +486,6 @@ export function prepareHouseholdReminderCancellation(input: {
 
 	getDb().transaction(() => {
 		insertProposal(proposal, null);
-		if (
-			!setReminderStatus(current.id, current.revision, "scheduled", "paused_confirmation", nowMs)
-		) {
-			throw new Error("household reminder changed while preparing cancellation");
-		}
-		pauseHouseholdReminderCronWakeup(current.id, nowMs);
 	})();
 	return { reminder: requireReminder(current.id, current.revision), proposal };
 }
@@ -517,23 +505,27 @@ export function confirmHouseholdReminderProposal(input: {
 		if (!row) return { ok: false as const, code: "proposal_not_found" as const };
 		const verifiedProposal = verifyProposalPayload(row);
 		if (!verifiedProposal.ok) return { ok: false as const, code: "invalid_state" as const };
-		if (
-			verifiedProposal.payload &&
-			!isScheduleWithinWindow(verifiedProposal.payload.schedule, nowMs)
-		) {
-			return { ok: false as const, code: "invalid_state" as const };
-		}
 		if (householdReminderBindingFingerprint(binding) !== row.binding_fingerprint) {
 			return { ok: false as const, code: "binding_changed" as const };
 		}
 		if (consentHash !== row.consent_hash) {
 			return { ok: false as const, code: "consent_changed" as const };
 		}
-		if (row.expires_at_ms < nowMs) {
-			if (!expireProposal(row, nowMs)) {
-				return { ok: false as const, code: "invalid_state" as const };
-			}
+		if (
+			row.expires_at_ms <= nowMs ||
+			(verifiedProposal.payload &&
+				!isScheduleWithinWindow(verifiedProposal.payload.schedule, nowMs))
+		) {
+			expireProposal(row, nowMs);
 			return { ok: false as const, code: "proposal_expired" as const };
+		}
+		if (
+			row.action !== "create" &&
+			getReminderRevision(row.reminder_id, row.base_revision)?.status !== "scheduled"
+		) {
+			// The reminder was sent or failed while the question was open.
+			expireProposal(row, nowMs);
+			return { ok: false as const, code: "invalid_state" as const };
 		}
 
 		let reminder: HouseholdReminder;
@@ -564,13 +556,7 @@ export function confirmHouseholdReminderProposal(input: {
 			if (
 				!current ||
 				!payload ||
-				!setReminderStatus(
-					row.reminder_id,
-					row.base_revision,
-					"paused_confirmation",
-					"superseded",
-					nowMs,
-				)
+				!setReminderStatus(row.reminder_id, row.base_revision, "scheduled", "superseded", nowMs)
 			) {
 				return { ok: false as const, code: "invalid_state" as const };
 			}
@@ -589,15 +575,7 @@ export function confirmHouseholdReminderProposal(input: {
 			});
 			reminder = requireReminder(row.reminder_id, row.proposed_revision);
 		} else {
-			if (
-				!setReminderStatus(
-					row.reminder_id,
-					row.base_revision,
-					"paused_confirmation",
-					"cancelled",
-					nowMs,
-				)
-			) {
+			if (!setReminderStatus(row.reminder_id, row.base_revision, "scheduled", "cancelled", nowMs)) {
 				return { ok: false as const, code: "invalid_state" as const };
 			}
 			reminder = requireReminder(row.reminder_id, row.base_revision);
@@ -638,32 +616,26 @@ export function rejectHouseholdReminderProposal(input: {
 		if (consentHash !== row.consent_hash) {
 			return { ok: false as const, code: "consent_changed" as const };
 		}
-		if (row.expires_at_ms < nowMs) {
-			if (!expireProposal(row, nowMs)) {
-				return { ok: false as const, code: "invalid_state" as const };
-			}
+		if (row.expires_at_ms <= nowMs) {
+			expireProposal(row, nowMs);
 			return { ok: false as const, code: "proposal_expired" as const };
 		}
-		const restoredStatus = row.action === "create" ? "cancelled" : "scheduled";
-		const expectedStatus = row.action === "create" ? "pending_confirmation" : "paused_confirmation";
 		if (
-			!setReminderStatus(row.reminder_id, row.base_revision, expectedStatus, restoredStatus, nowMs)
+			row.action === "create" &&
+			!setReminderStatus(
+				row.reminder_id,
+				row.base_revision,
+				"pending_confirmation",
+				"cancelled",
+				nowMs,
+			)
 		) {
 			return { ok: false as const, code: "invalid_state" as const };
 		}
 		resolveProposal(row, "rejected", nowMs);
-		const reminder = requireReminder(row.reminder_id, row.base_revision);
-		if (reminder.status === "scheduled") {
-			upsertHouseholdReminderCronWakeup({
-				reminderId: reminder.id,
-				revision: reminder.revision,
-				resolvedAtMs: reminder.schedule.resolvedAtMs,
-				nowMs,
-			});
-		}
 		return {
 			ok: true as const,
-			reminder,
+			reminder: requireReminder(row.reminder_id, row.base_revision),
 		};
 	})();
 }
@@ -1131,8 +1103,9 @@ export function completeHouseholdReminderFire(input: {
 				input.attemptCount,
 			);
 		if (changed.changes !== 1) return null;
-		setReminderStatus(row.reminder_id, row.revision, "scheduled", "completed", nowMs);
-		pauseHouseholdReminderCronWakeup(row.reminder_id, nowMs);
+		if (setReminderStatus(row.reminder_id, row.revision, "scheduled", "completed", nowMs)) {
+			pauseHouseholdReminderCronWakeup(row.reminder_id, nowMs);
+		}
 		return getHouseholdReminderFire(row.fire_id);
 	})();
 }
@@ -1174,8 +1147,10 @@ export function failHouseholdReminderFire(input: {
 				input.attemptCount,
 			);
 		if (changed.changes !== 1) return null;
-		if (nextState === "dead_lettered") {
-			setReminderStatus(row.reminder_id, row.revision, "scheduled", "failed_terminal", nowMs);
+		if (
+			nextState === "dead_lettered" &&
+			setReminderStatus(row.reminder_id, row.revision, "scheduled", "failed_terminal", nowMs)
+		) {
 			pauseHouseholdReminderCronWakeup(row.reminder_id, nowMs);
 		}
 		return getHouseholdReminderFire(row.fire_id);
@@ -1704,21 +1679,17 @@ function resolveProposal(
 	}
 }
 
-function expireProposal(row: ProposalRow, nowMs: number): boolean {
-	const expected = row.action === "create" ? "pending_confirmation" : "paused_confirmation";
-	const next = row.action === "create" ? "cancelled" : "scheduled";
-	if (!setReminderStatus(row.reminder_id, row.base_revision, expected, next, nowMs)) return false;
-	resolveProposal(row, "expired", nowMs);
-	const reminder = requireReminder(row.reminder_id, row.base_revision);
-	if (reminder.status === "scheduled") {
-		upsertHouseholdReminderCronWakeup({
-			reminderId: reminder.id,
-			revision: reminder.revision,
-			resolvedAtMs: reminder.schedule.resolvedAtMs,
+function expireProposal(row: ProposalRow, nowMs: number): void {
+	if (row.action === "create") {
+		setReminderStatus(
+			row.reminder_id,
+			row.base_revision,
+			"pending_confirmation",
+			"cancelled",
 			nowMs,
-		});
+		);
 	}
-	return true;
+	resolveProposal(row, "expired", nowMs);
 }
 
 function verifyProposalPayload(

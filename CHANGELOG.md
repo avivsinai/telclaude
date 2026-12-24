@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Security: redact the whole secret, not only its first part. Private keys (PEM, `ENCRYPTED` PEM, PGP and GCP service-account JSON) are removed with their body; when the END line is missing, everything after the BEGIN line is removed. A key that is split over stream chunks no longer leaves its tail in the answer. Live text is held back while a secret can still be open, and the answer appears when the turn ends.
 - Security: a live Telegram update is skipped while its text contains a detected secret.
 - A page that repeats a JWT, connection-string or GCP key prefix no longer blocks the relay for seconds.
+- Household reminders: a reminder stays active while a change or cancel question is open. An unanswered question expires after 10 minutes and no longer blocks new questions or the answer to a media confirmation. At the first start, reminders that were paused this way become active again; one whose time has passed is marked as failed and reported.
 
 ## [0.11.0] - 2026-12-21
 ### Changed

@@ -352,7 +352,7 @@ describe("household reminder store", () => {
 				consent: CONSENT_A,
 				nowMs: reminderSchedule.resolvedAtMs,
 			}),
-		).toEqual({ ok: false, code: "invalid_state" });
+		).toEqual({ ok: false, code: "proposal_expired" });
 	});
 
 	it("rejects confirmation after binding drift or expiry", async () => {
@@ -549,7 +549,7 @@ describe("household reminder store", () => {
 		);
 	});
 
-	it("pauses updates/cancellations and restores or supersedes atomically", async () => {
+	it("keeps the reminder on a rejected change and supersedes or cancels it on a confirmed one", async () => {
 		const store = await import("../../src/household-reminders/store.js");
 		const initial = confirmedReminder(store);
 		const metrics = await import("../../src/household-metrics/store.js");
@@ -564,7 +564,7 @@ describe("household reminder store", () => {
 			nowMs: NOW_MS + 2_000,
 		});
 		expect(store.getHouseholdReminderForAuthority(initial.id, AUTHORITY_A)?.status).toBe(
-			"paused_confirmation",
+			"scheduled",
 		);
 		expect(
 			store.rejectHouseholdReminderProposal({
@@ -608,7 +608,7 @@ describe("household reminder store", () => {
 			nowMs: NOW_MS + 4_000,
 		});
 		expect(store.getHouseholdReminderForAuthority(initial.id, AUTHORITY_A)?.status).toBe(
-			"paused_confirmation",
+			"scheduled",
 		);
 		expect(
 			store.confirmHouseholdReminderProposal({
@@ -692,7 +692,7 @@ describe("household reminder store", () => {
 		);
 	});
 
-	it("atomically installs, pauses, restores, and replaces the typed reminder wake-up", async () => {
+	it("atomically installs and replaces the typed reminder wake-up", async () => {
 		const store = await import("../../src/household-reminders/store.js");
 		const { getCronJob } = await import("../../src/cron/store.js");
 		const created = store.prepareHouseholdReminderCreate({
@@ -729,7 +729,7 @@ describe("household reminder store", () => {
 			schedule: schedule("2026-08-01T10:00", "2026-08-01T07:00:00.000Z", 180),
 			nowMs: NOW_MS + 2_000,
 		});
-		expect(getCronJob(jobId)).toMatchObject({ enabled: false, nextRunAtMs: null });
+		expect(getCronJob(jobId)).toMatchObject({ enabled: true, action: { revision: 1 } });
 		store.rejectHouseholdReminderProposal({
 			proposalRef: update.proposal.ref,
 			authority: AUTHORITY_A,
@@ -759,6 +759,192 @@ describe("household reminder store", () => {
 			enabled: true,
 			nextRunAtMs: Date.parse("2026-08-01T07:00:00.000Z"),
 			action: { revision: 2 },
+		});
+	});
+
+	it("keeps the reminder active while a change is unanswered and lets a new question replace an expired one", async () => {
+		const store = await import("../../src/household-reminders/store.js");
+		const { getCronJob } = await import("../../src/cron/store.js");
+		const metrics = await import("../../src/household-metrics/store.js");
+		const { getDb } = await import("../../src/storage/db.js");
+		const initial = confirmedReminder(store);
+		metrics.configureHouseholdMetrics({ enabled: true });
+		const context = { authority: AUTHORITY_A, binding: BINDING_A, consent: CONSENT_A };
+
+		const update = store.prepareHouseholdReminderUpdate({
+			reminderId: initial.id,
+			...context,
+			text: "להביא גם הפניה",
+			schedule: schedule("2026-08-01T10:00", "2026-08-01T07:00:00.000Z", 180),
+			nowMs: NOW_MS + 2_000,
+			proposalTtlMs: 1_000,
+		});
+		expect(update.reminder.status).toBe("scheduled");
+		expect(getCronJob(`household-reminder:${initial.id}`)).toMatchObject({
+			enabled: true,
+			nextRunAtMs: initial.schedule.resolvedAtMs,
+			action: { revision: 1 },
+		});
+
+		const cancellation = store.prepareHouseholdReminderCancellation({
+			reminderId: initial.id,
+			...context,
+			nowMs: NOW_MS + 3_000,
+		});
+		expect(store.getPendingHouseholdReminderProposal(AUTHORITY_A, BINDING_A)?.ref).toBe(
+			cancellation.proposal.ref,
+		);
+		expect(
+			getDb()
+				.prepare("SELECT status FROM household_reminder_proposals WHERE ref = ?")
+				.get(update.proposal.ref),
+		).toEqual({ status: "expired" });
+		expect(metrics.collectHouseholdMetricRollups()).toEqual([
+			{ bindingKey: "parent-a", metricKind: "proposal_expired", count: 1 },
+		]);
+	});
+
+	it("sends the old reminder while a change is open and then refuses the late change", async () => {
+		const store = await import("../../src/household-reminders/store.js");
+		const initial = confirmedReminder(store);
+		const context = { authority: AUTHORITY_A, binding: BINDING_A, consent: CONSENT_A };
+		const fireAtMs = initial.schedule.resolvedAtMs;
+		const change = {
+			reminderId: initial.id,
+			...context,
+			text: "להביא גם הפניה",
+			schedule: schedule("2026-08-01T10:00", "2026-08-01T07:00:00.000Z", 180),
+			nowMs: fireAtMs - 60_000,
+		};
+		const declined = store.prepareHouseholdReminderUpdate(change);
+		const answerNo = () =>
+			store.rejectHouseholdReminderProposal({
+				proposalRef: declined.proposal.ref,
+				...context,
+				nowMs: fireAtMs + 1,
+			});
+		expect(answerNo).not.toThrow();
+
+		const accepted = store.prepareHouseholdReminderUpdate({ ...change, nowMs: fireAtMs + 2 });
+		deliverFire(store, initial, fireAtMs + 3);
+		expect(
+			store.confirmHouseholdReminderProposal({
+				proposalRef: accepted.proposal.ref,
+				...context,
+				nowMs: fireAtMs + 10,
+			}),
+		).toEqual({ ok: false, code: "invalid_state" });
+		expect(store.getPendingHouseholdReminderProposal(AUTHORITY_A, BINDING_A)).toBeNull();
+	});
+
+	it("keeps the new wake-up when the fire of the replaced revision fails late", async () => {
+		const store = await import("../../src/household-reminders/store.js");
+		const { getCronJob } = await import("../../src/cron/store.js");
+		const initial = confirmedReminder(store);
+		const context = { authority: AUTHORITY_A, binding: BINDING_A, consent: CONSENT_A };
+		const fireAtMs = initial.schedule.resolvedAtMs;
+		const { fire } = store.claimHouseholdReminderFire({
+			reminderId: initial.id,
+			revision: 1,
+			scheduledForMs: fireAtMs,
+			nowMs: fireAtMs,
+		});
+		const update = store.prepareHouseholdReminderUpdate({
+			reminderId: initial.id,
+			...context,
+			text: "להביא גם הפניה",
+			schedule: schedule("2026-08-01T10:00", "2026-08-01T07:00:00.000Z", 180),
+			nowMs: fireAtMs + 1,
+		});
+		store.confirmHouseholdReminderProposal({
+			proposalRef: update.proposal.ref,
+			...context,
+			nowMs: fireAtMs + 2,
+		});
+
+		store.failHouseholdReminderFire({
+			fireId: fire.fireId,
+			attemptCount: 1,
+			failureClass: "reminder_prepare_failed",
+			retryable: false,
+			nowMs: fireAtMs + 3,
+		});
+
+		expect(getCronJob(`household-reminder:${initial.id}`)).toMatchObject({
+			enabled: true,
+			nextRunAtMs: Date.parse("2026-08-01T07:00:00.000Z"),
+			action: { revision: 2 },
+		});
+	});
+
+	it("expires an unanswered reminder question when a media confirmation takes the chat", async () => {
+		const store = await import("../../src/household-reminders/store.js");
+		const leaseStore = await import("../../src/relay/interactive-choice-lease.js");
+		const created = store.prepareHouseholdReminderCreate({
+			authority: AUTHORITY_A,
+			binding: BINDING_A,
+			consent: CONSENT_A,
+			text: "להביא מסמכים",
+			schedule: schedule("2026-08-01T09:00", "2026-08-01T06:00:00.000Z", 180),
+			source: { kind: "parent" },
+			nowMs: NOW_MS,
+			proposalTtlMs: 500,
+		});
+
+		leaseStore.claimInteractiveChoiceLease({
+			...AUTHORITY_A,
+			bindingId: BINDING_A.bindingId,
+			conversationId: BINDING_A.conversationId,
+			kind: "media_confirmation",
+			ownerRef: "media-confirmation-1",
+			createdAtMs: NOW_MS + 500,
+			expiresAtMs: NOW_MS + 60_000,
+		});
+
+		expect(store.getPendingHouseholdReminderProposal(AUTHORITY_A, BINDING_A)).toBeNull();
+		expect(store.getHouseholdReminderForAuthority(created.reminder.id, AUTHORITY_A)?.status).toBe(
+			"cancelled",
+		);
+	});
+
+	it("restores reminders that an earlier version left paused by an unanswered question", async () => {
+		const store = await import("../../src/household-reminders/store.js");
+		const { getCronJob } = await import("../../src/cron/store.js");
+		const { closeDb, getDb } = await import("../../src/storage/db.js");
+		const pause = (reminderId: string) => {
+			getDb()
+				.prepare("UPDATE household_reminders SET status = 'paused_confirmation' WHERE id = ?")
+				.run(reminderId);
+			getDb()
+				.prepare("UPDATE cron_jobs SET enabled = 0, next_run_at = NULL WHERE id = ?")
+				.run(`household-reminder:${reminderId}`);
+		};
+		const missed = confirmedReminder(store);
+		const upcoming = confirmedReminder(
+			store,
+			schedule("2026-08-02T09:00", "2026-08-02T06:00:00.000Z", 180),
+		);
+		pause(missed.id);
+		pause(upcoming.id);
+		closeDb();
+		vi.spyOn(Date, "now").mockReturnValue(missed.schedule.resolvedAtMs + 60_000);
+		getDb();
+		vi.restoreAllMocks();
+
+		expect(store.getHouseholdReminderForAuthority(upcoming.id, AUTHORITY_A)?.status).toBe(
+			"scheduled",
+		);
+		expect(getCronJob(`household-reminder:${upcoming.id}`)).toMatchObject({
+			enabled: true,
+			nextRunAtMs: upcoming.schedule.resolvedAtMs,
+		});
+		expect(store.getHouseholdReminderForAuthority(missed.id, AUTHORITY_A)?.status).toBe(
+			"failed_terminal",
+		);
+		expect(getCronJob(`household-reminder:${missed.id}`)).toMatchObject({
+			enabled: false,
+			lastStatus: "error",
+			lastError: expect.stringContaining("paused by an unanswered question"),
 		});
 	});
 
@@ -933,13 +1119,41 @@ function schedule(localDateTime: string, resolvedAt: string, offsetMinutes: numb
 	};
 }
 
-function confirmedReminder(store: typeof import("../../src/household-reminders/store.js")) {
+function deliverFire(
+	store: typeof import("../../src/household-reminders/store.js"),
+	reminder: ReturnType<typeof confirmedReminder>,
+	nowMs: number,
+) {
+	const { fire } = store.claimHouseholdReminderFire({
+		reminderId: reminder.id,
+		revision: reminder.revision,
+		scheduledForMs: reminder.schedule.resolvedAtMs,
+		nowMs,
+	});
+	const attempt = { fireId: fire.fireId, attemptCount: fire.attemptCount, nowMs };
+	store.markHouseholdReminderFirePrepared({
+		...attempt,
+		outboundRef: "scheduled-effect:fire-1",
+		edgePreparedHash: HASH_A,
+		idempotencyKey: HASH_B,
+		whatsappMessageId: "TC-REMINDER-1",
+	});
+	store.markHouseholdReminderFireDispatched(attempt);
+	if (!store.completeHouseholdReminderFire({ ...attempt, receiptStatus: "sent" })) {
+		throw new Error("test reminder fire was not delivered");
+	}
+}
+
+function confirmedReminder(
+	store: typeof import("../../src/household-reminders/store.js"),
+	reminderSchedule = schedule("2026-08-01T09:00", "2026-08-01T06:00:00.000Z", 180),
+) {
 	const created = store.prepareHouseholdReminderCreate({
 		authority: AUTHORITY_A,
 		binding: BINDING_A,
 		consent: CONSENT_A,
 		text: "להביא מסמכים",
-		schedule: schedule("2026-08-01T09:00", "2026-08-01T06:00:00.000Z", 180),
+		schedule: reminderSchedule,
 		source: { kind: "parent" },
 		nowMs: NOW_MS,
 	});
