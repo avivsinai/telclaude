@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A page that repeats a JWT, connection-string or GCP key prefix no longer blocks the relay for seconds.
 - WhatsApp: a photo followed quickly by a text is no longer dropped as replayed. A repeated message id is still refused, now also for login codes and confirmation replies.
 - WhatsApp: the sender gets one notice when a turn fails, ends without an answer, or writes a household reply that the safety check refuses. The notice says that part of the request may already be done.
+- WhatsApp: a photo, video or file between about 3 MiB and 22 MiB is no longer refused as invalid.
 - WhatsApp: media above 22 MiB, media that cannot be downloaded, and content that the bot cannot read (a location, contact or poll) are answered with a notice instead of an endless upload or an empty turn.
 - WhatsApp: message intake has its own request limit, so long model streams no longer block it. The bridge retries a busy or restarting relay for up to 4.5 minutes, then stops.
 - WhatsApp: a message that first fails to decrypt is answered when the readable copy arrives, and a reaction, edit or delete no longer starts a turn. The photos of an album are forwarded.

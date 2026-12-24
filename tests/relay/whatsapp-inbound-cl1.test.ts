@@ -643,6 +643,39 @@ describe("WhatsApp inbound CL-1 pipeline", () => {
 		expect(delivered).toHaveBeenCalledTimes(2);
 	});
 
+	it("accepts a video of several MiB", async () => {
+		const { createAttachmentQuarantineStore } = await import(
+			"../../src/relay/attachment-quarantine-store.js"
+		);
+		const { createRelayConversationStore } = await import(
+			"../../src/hermes/relay-conversation-store.js"
+		);
+		const { createWhatsAppInboundCl1Pipeline, signWhatsAppInboundBridgeEvent } = await import(
+			"../../src/relay/whatsapp-inbound-cl1.js"
+		);
+		const pipeline = createWhatsAppInboundCl1Pipeline({
+			signatureSecret: SECRET,
+			conversationStore: createRelayConversationStore({ nowMs: () => NOW }),
+			quarantineStore: createAttachmentQuarantineStore({ now: () => NOW }),
+			resolveIdentity: () => householdIdentity(),
+			nowMs: () => NOW,
+			onInboundEvent: async () => {},
+		});
+		const event = whatsappEvent({
+			conversationKey: "15551234567@s.whatsapp.net",
+			attachments: [
+				{
+					mediaType: "video/mp4",
+					bytesBase64: Buffer.alloc(8 * 1024 * 1024, 7).toString("base64"),
+				},
+			],
+		});
+
+		await expect(
+			pipeline.ingest({ event, signature: signWhatsAppInboundBridgeEvent(event, SECRET) }),
+		).resolves.toMatchObject({ ok: true, duplicate: false, intercepted: false });
+	});
+
 	it("does not commit dedup state until attachments validate, so a corrected retry reaches Gabriel", async () => {
 		const { createAttachmentQuarantineStore } = await import(
 			"../../src/relay/attachment-quarantine-store.js"

@@ -531,7 +531,8 @@ function decodeBase64Bytes(value: string, maxBytes: number): Uint8Array {
 	if (trimmed.length > maximumEncodedLength) {
 		throw new Error("WhatsApp inbound attachment bytes exceed the byte cap");
 	}
-	if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(trimmed)) {
+	// A repeated group here overflows the regexp stack on media of a few MiB.
+	if (trimmed.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(trimmed)) {
 		throw new Error("WhatsApp inbound attachment bytesBase64 is not valid base64");
 	}
 	const bytes = Buffer.from(trimmed, "base64");
