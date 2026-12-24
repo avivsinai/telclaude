@@ -837,9 +837,9 @@ describe("household reminder store", () => {
 		expect(store.getPendingHouseholdReminderProposal(AUTHORITY_A, BINDING_A)).toBeNull();
 	});
 
-	it("keeps the new wake-up when the fire of the replaced revision fails late", async () => {
+	it("keeps the new wake-up when the fire of the replaced revision fails, and reports a failed current one", async () => {
 		const store = await import("../../src/household-reminders/store.js");
-		const { getCronJob } = await import("../../src/cron/store.js");
+		const { getCronJob, listDueCronAlerts } = await import("../../src/cron/store.js");
 		const initial = confirmedReminder(store);
 		const context = { authority: AUTHORITY_A, binding: BINDING_A, consent: CONSENT_A };
 		const fireAtMs = initial.schedule.resolvedAtMs;
@@ -875,6 +875,24 @@ describe("household reminder store", () => {
 			nextRunAtMs: Date.parse("2026-08-01T07:00:00.000Z"),
 			action: { revision: 2 },
 		});
+		expect(listDueCronAlerts(fireAtMs + 4)).toEqual([]);
+
+		const current = store.claimHouseholdReminderFire({
+			reminderId: initial.id,
+			revision: 2,
+			scheduledForMs: Date.parse("2026-08-01T07:00:00.000Z"),
+			nowMs: fireAtMs + 5,
+		});
+		store.failHouseholdReminderFire({
+			fireId: current.fire.fireId,
+			attemptCount: 1,
+			failureClass: "reminder_prepare_failed",
+			retryable: false,
+			nowMs: fireAtMs + 6,
+		});
+		expect(listDueCronAlerts(fireAtMs + 6)).toMatchObject([
+			{ id: `household-reminder:${initial.id}`, enabled: false },
+		]);
 	});
 
 	it("expires an unanswered reminder question when a media confirmation takes the chat", async () => {
