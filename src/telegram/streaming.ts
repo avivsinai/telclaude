@@ -32,7 +32,7 @@ import { MAX_STREAMING_UPDATE_LENGTH } from "./constants.js";
 import { createDraftStreamLoop, type DraftStreamLoop } from "./draft-stream-loop.js";
 import { filterWithOptionalConfig } from "./outbound.js";
 import { computeBackoff, DEFAULT_RECONNECT_POLICY } from "./reconnect.js";
-import { sanitizeAndSplitResponse } from "./sanitize.js";
+import { cutMessage, sanitizeAndSplitResponse } from "./sanitize.js";
 import {
 	createStatusReactionController,
 	type StatusReactionController,
@@ -179,6 +179,8 @@ export class StreamingResponse {
 
 	/** Offset into this.content where the current streaming message starts. */
 	private rolledContentOffset = 0;
+	/** Code fence line that reopens the block a rollover cut through, or "". */
+	private reopenedFence = "";
 	/** Message IDs of finalized rollover messages (for tracking). */
 	private readonly finalizedMessageIds: number[] = [];
 
@@ -295,6 +297,11 @@ export class StreamingResponse {
 		return this.content;
 	}
 
+	/** Text of the current streaming message, which starts after the last rollover. */
+	private currentMessageContent(): string {
+		return this.reopenedFence + this.content.slice(this.rolledContentOffset);
+	}
+
 	/**
 	 * Get the message ID of the streaming message.
 	 */
@@ -368,7 +375,7 @@ export class StreamingResponse {
 		}
 
 		// Content for the current streaming message (from rollover offset)
-		const currentContent = this.content.slice(this.rolledContentOffset);
+		const currentContent = this.currentMessageContent();
 
 		// If current message content exceeds the limit, roll over to a new message
 		if (currentContent.length > MAX_STREAMING_UPDATE_LENGTH) {
@@ -426,7 +433,11 @@ export class StreamingResponse {
 	private async rollOverToNewMessage(currentContent: string): Promise<void> {
 		if (!this.messageId) return;
 
-		const finalizeContent = currentContent.slice(0, MAX_STREAMING_UPDATE_LENGTH);
+		const {
+			head: finalizeContent,
+			cut,
+			reopen,
+		} = cutMessage(currentContent, MAX_STREAMING_UPDATE_LENGTH);
 
 		// SECURITY: Filter the chunk BEFORE finalizing — once sent, it cannot be recalled.
 		const filterResult = filterWithOptionalConfig(finalizeContent, this.config.secretFilterConfig);
@@ -489,13 +500,15 @@ export class StreamingResponse {
 		// Save pre-rollover state so we can revert on continuation failure
 		const prevMessageId = this.messageId;
 		const prevOffset = this.rolledContentOffset;
+		const prevFence = this.reopenedFence;
 
 		// Tentatively advance state
 		this.finalizedMessageIds.push(this.messageId);
-		this.rolledContentOffset += finalizeContent.length;
+		this.rolledContentOffset += cut - this.reopenedFence.length;
+		this.reopenedFence = reopen;
 
 		// Send a new message for the continuation
-		const continuationContent = this.content.slice(this.rolledContentOffset);
+		const continuationContent = this.currentMessageContent();
 		const streamingContent = `${continuationContent}\n\n⏳ _generating..._`;
 		try {
 			const textToSend = this.useMarkdown
@@ -531,8 +544,9 @@ export class StreamingResponse {
 			// Cap content to streaming limit so the plain-text retry fits in one message.
 			this.finalizedMessageIds.pop();
 			this.rolledContentOffset = prevOffset;
+			this.reopenedFence = prevFence;
 			this.messageId = prevMessageId;
-			const fallbackContent = this.content.slice(this.rolledContentOffset);
+			const fallbackContent = this.currentMessageContent();
 			const cappedContent =
 				fallbackContent.length > MAX_STREAMING_UPDATE_LENGTH
 					? `...\n${fallbackContent.slice(-(MAX_STREAMING_UPDATE_LENGTH - 50))}`
@@ -695,10 +709,10 @@ export class StreamingResponse {
 
 		// Only finalize the remaining content from the current message (after rollover offset).
 		// Previous rollover messages are already finalized.
-		const remainingContent = this.content.slice(this.rolledContentOffset);
+		const hasRemaining = this.content.slice(this.rolledContentOffset).trim() !== "";
 
 		// Split remaining content for Telegram's message limit
-		const chunks = remainingContent.trim() ? sanitizeAndSplitResponse(remainingContent) : [];
+		const chunks = hasRemaining ? sanitizeAndSplitResponse(this.currentMessageContent()) : [];
 
 		// Determine keyboard to use
 		const keyboard =
