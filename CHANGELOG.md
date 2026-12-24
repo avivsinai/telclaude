@@ -15,6 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `/approve` accepts provider writes prepared by a linked operator (`providerActorId` was missing from the approval token schema).
 - Telegram: a streamed turn always ends with the final text or a clear notice. The final text is shown when no delta arrived, an empty answer stops the typing indicator, a rejected final edit is sent as a new message, and the audit log and memory record an answer as delivered only when it was.
 - Telegram: long answers are cut at a line or word end when streaming too, and a code block that spans two messages is closed and reopened, so the code stays formatted in both.
+- Security: redact the whole secret, not only its first part. Private keys (PEM, `ENCRYPTED` PEM, PGP and GCP service-account JSON) are removed with their body; when the END line is missing, everything after the BEGIN line is removed. A key that is split over stream chunks no longer leaves its tail in the answer. Live text is held back while a secret can still be open, and the answer appears when the turn ends.
+- Security: a live Telegram update is skipped while its text contains a detected secret.
+- A page that repeats a JWT, connection-string or GCP key prefix no longer blocks the relay for seconds.
 
 ## [0.11.0] - 2026-12-21
 ### Changed

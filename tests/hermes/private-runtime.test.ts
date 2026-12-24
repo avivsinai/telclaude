@@ -95,10 +95,11 @@ describe("Hermes private runtime seam", () => {
 		);
 
 		expect(chunks).toEqual([
-			{ type: "text", content: "hello " },
+			{ type: "text", content: "" },
 			{ type: "tool_use", toolName: "tc_memory_search", input: { query: "family" } },
 			{ type: "tool_result", toolName: "tc_memory_search", output: { count: 0 } },
-			{ type: "text", content: "world" },
+			{ type: "text", content: "" },
+			{ type: "text", content: "hello world" },
 			{
 				type: "done",
 				result: {
@@ -144,7 +145,7 @@ describe("Hermes private runtime seam", () => {
 
 		expect(JSON.stringify(chunks)).not.toContain(token);
 		expect(chunks).toEqual([
-			{ type: "text", content: "hello [REDACTED:telegram_bot_token]" },
+			{ type: "text", content: "" },
 			{
 				type: "tool_use",
 				toolName: "tc_provider",
@@ -155,6 +156,7 @@ describe("Hermes private runtime seam", () => {
 				toolName: "tc_provider",
 				output: { response: "done [REDACTED:telegram_bot_token]" },
 			},
+			{ type: "text", content: "hello [REDACTED:telegram_bot_token]" },
 			{
 				type: "done",
 				result: {
