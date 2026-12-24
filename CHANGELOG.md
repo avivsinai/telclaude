@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 - Security: do not quote malformed vault JSON in client errors, request logs or decrypted-entry errors.
+- Daily usage caps hold for the whole UTC day: the 60-second cleanup no longer deletes the day counters.
 
 ## [0.11.0] - 2026-12-21
 ### Changed
