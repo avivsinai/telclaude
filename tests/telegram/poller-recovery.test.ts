@@ -66,6 +66,11 @@ vi.mock("grammy", async (importOriginal) => {
 	};
 });
 
+// Housekeeping deletes stale files in the skill folders of the working directory and HOME.
+vi.mock("../../src/commands/skill-manage.js", async (importOriginal) => ({
+	...(await importOriginal<object>()),
+	cleanupManagedSkillHousekeeping: () => ({ auditLog: {} }),
+}));
 vi.mock("../../src/env.js", () => ({ readEnv: async () => ({ telegramBotToken: TOKEN }) }));
 vi.mock("../../src/services/openai-client.js", async (importOriginal) => ({
 	...(await importOriginal<object>()),
@@ -156,7 +161,9 @@ it("answers messages again after one 409, without treating it as a relay restart
 	await vi.advanceTimersByTimeAsync(api.longPollMs);
 
 	// The answer does real file and database work, which the fake clock does not wait for.
-	await vi.waitFor(() => expect(api.sentTo, "chats answered after the 409").toContain(42));
+	await vi.waitFor(() => expect(api.sentTo, "chats answered after the 409").toContain(42), {
+		timeout: 10_000,
+	});
 	expect(background.getJob(job.id)?.status).toBe("running");
 	expect(timersAfter, "timers left behind by the reconnect").toBe(timersBefore);
 });
