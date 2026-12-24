@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `telclaude maintenance cron run` exits 1 when the job fails, in text and `--json` mode.
 - Send the approval code to the approver's Telegram chat for every Hermes provider write, browser write and outbound send that is not auto-granted. Before, only household provider writes sent a code. If the card cannot be sent, or redaction would hide the code on it, the prepared action is revoked and must be prepared again. A provider service or action name must be a plain identifier (letters, digits, `_`, `.`, `-`; at most 64 characters).
 - `/approve` accepts provider writes prepared by a linked operator (`providerActorId` was missing from the approval token schema).
+- Telegram: a streamed turn always ends with the final text or a clear notice. The final text is shown when no delta arrived, an empty answer stops the typing indicator, a rejected final edit is sent as a new message, and the audit log and memory record an answer as delivered only when it was.
+- Telegram: long answers are cut at a line or word end when streaming too, and a code block that spans two messages is closed and reopened, so the code stays formatted in both.
 
 ## [0.11.0] - 2026-12-21
 ### Changed

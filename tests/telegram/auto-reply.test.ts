@@ -141,6 +141,7 @@ import { createRelayConversationStore } from "../../src/hermes/relay-conversatio
 import { __test as autoReplyTest } from "../../src/telegram/auto-reply.js";
 import { registerAllCardRenderers } from "../../src/telegram/cards/renderers/index.js";
 import { matchTelegramControlCommand } from "../../src/telegram/control-commands.js";
+import { StreamingResponse } from "../../src/telegram/streaming.js";
 import { createWizardPrompter } from "../../src/telegram/wizard/index.js";
 
 const makeMsg = () => ({
@@ -183,6 +184,43 @@ const baseCtx = () => ({
 	recentlySent: new Set<string>(),
 	auditLogger: { log: vi.fn(async () => {}) },
 });
+
+/** A successful Hermes turn that streams `delta` (if any) and ends with `response`. */
+const successfulTurn = async function* (response: string, delta?: string) {
+	if (delta) yield { type: "text", content: delta };
+	yield {
+		type: "done",
+		result: { response, success: true, costUsd: 0, numTurns: 1, durationMs: 1 },
+	};
+};
+
+/** Context whose reply is a real StreamingResponse on top of a fake Bot API. */
+const streamingCtx = () => {
+	let nextMessageId = 1;
+	const api = {
+		sendMessage: vi.fn(async (_chatId: number, _text: string) => ({
+			message_id: nextMessageId++,
+		})),
+		editMessageText: vi.fn(async (_chatId: number, message_id: number, _text: string) => ({
+			message_id,
+		})),
+		deleteMessage: vi.fn(async () => true),
+		sendChatAction: vi.fn(async () => true),
+	};
+	const base = baseCtx();
+	const ctx = {
+		...base,
+		msg: {
+			...base.msg,
+			startStreaming: async () => {
+				const streamer = new StreamingResponse(api as never, 123);
+				await streamer.start();
+				return streamer;
+			},
+		},
+	};
+	return { api, ctx };
+};
 
 const ORIGINAL_DATA_DIR = process.env.TELCLAUDE_DATA_DIR;
 const ORIGINAL_MEDIA_OUTBOX_DIR = process.env.TELCLAUDE_MEDIA_OUTBOX_DIR;
@@ -374,6 +412,62 @@ describe("auto-reply executeAndReply", () => {
 		expect(replies).toEqual(["[REDACTED] fallback"]);
 		// Second redactor (fallback) should have processed the response
 		expect(redactors[1]?.processChunk).toHaveBeenCalledWith("secret fallback");
+	});
+
+	it("shows the final text of a streamed turn that sent no delta", async () => {
+		executeHermesQueryImpl.mockReturnValueOnce(successfulTurn("The real answer is 42"));
+
+		const { api, ctx } = streamingCtx();
+		await autoReplyTest.executeAndReply(ctx as never);
+
+		expect(api.editMessageText.mock.lastCall?.[2]).toContain("The real answer is 42");
+	});
+
+	it("finishes an empty streamed turn and stops the typing indicator", async () => {
+		vi.useFakeTimers();
+		try {
+			executeHermesQueryImpl.mockReturnValueOnce(successfulTurn(""));
+
+			const { api, ctx } = streamingCtx();
+			await autoReplyTest.executeAndReply(ctx as never);
+			await vi.advanceTimersByTimeAsync(20_000);
+
+			expect(api.sendChatAction).toHaveBeenCalledTimes(0);
+			expect(api.editMessageText.mock.lastCall?.[2]).toContain("No response generated");
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("sends the answer as a new message when the final edit is rejected", async () => {
+		executeHermesQueryImpl.mockReturnValueOnce(successfulTurn("full answer", "full answer"));
+
+		const { api, ctx } = streamingCtx();
+		api.editMessageText.mockRejectedValue(new Error("429: Too Many Requests: retry after 90"));
+		await autoReplyTest.executeAndReply(ctx as never);
+
+		expect(api.sendMessage.mock.lastCall?.[1]).toContain("full answer");
+		expect(ctx.auditLogger.log).toHaveBeenCalledWith(
+			expect.objectContaining({ outcome: "success" }),
+		);
+	});
+
+	it.each([
+		{ name: "undeliverable", answer: "full answer", outcome: "error" },
+		{ name: "secret-blocked", answer: `ghp_${"a1B2".repeat(9)}`, outcome: "blocked" },
+	])("does not record a $name answer as a delivered turn", async ({ answer, outcome }) => {
+		executeHermesQueryImpl.mockReturnValueOnce(successfulTurn(answer, answer));
+
+		const { api, ctx } = streamingCtx();
+		if (outcome === "error") {
+			const rateLimited = new Error("429: Too Many Requests: retry after 90");
+			api.editMessageText.mockRejectedValue(rateLimited);
+			api.sendMessage.mockResolvedValueOnce({ message_id: 1 }).mockRejectedValue(rateLimited);
+		}
+		await autoReplyTest.executeAndReply(ctx as never);
+
+		expect(ctx.auditLogger.log.mock.calls).toEqual([[expect.objectContaining({ outcome })]]);
+		expect(captureTelegramTurnMemoryImpl).not.toHaveBeenCalled();
 	});
 
 	it("passes the chat's model preference into session execution", async () => {
