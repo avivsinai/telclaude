@@ -148,7 +148,7 @@ const makeMsg = () => ({
 	chatId: 123,
 	body: "please respond",
 	id: "msg-1",
-	sendComposing: vi.fn(),
+	sendComposing: vi.fn(async () => {}),
 	reply: vi.fn(async (text: string) => {
 		replies.push(text);
 	}),
@@ -468,6 +468,56 @@ describe("auto-reply executeAndReply", () => {
 
 		expect(ctx.auditLogger.log.mock.calls).toEqual([[expect.objectContaining({ outcome })]]);
 		expect(captureTelegramTurnMemoryImpl).not.toHaveBeenCalled();
+	});
+
+	describe("a second message during a turn", () => {
+		let finishFirst: () => void;
+
+		beforeEach(() => {
+			vi.useFakeTimers();
+			const firstMayFinish = new Promise<void>((resolve) => {
+				finishFirst = resolve;
+			});
+			executeHermesQueryImpl
+				.mockImplementationOnce(async function* () {
+					await firstMayFinish;
+					yield* successfulTurn("first answer");
+				})
+				.mockImplementationOnce(() => successfulTurn("second answer"));
+		});
+
+		afterEach(() => {
+			vi.useRealTimers();
+		});
+
+		it("waits until a long turn ends", async () => {
+			const first = autoReplyTest.executeAndReply(baseCtx() as never);
+			const second = autoReplyTest.executeAndReply(baseCtx() as never);
+			await vi.advanceTimersByTimeAsync(10 * 60_000);
+			expect(executeHermesQueryImpl).toHaveBeenCalledTimes(1);
+
+			finishFirst();
+			await Promise.all([first, second]);
+			expect(replies).toEqual(["first answer", "second answer"]);
+		});
+
+		it("gets a notice when the turn does not end", async () => {
+			const first = autoReplyTest.executeAndReply(baseCtx() as never);
+			const ctx = baseCtx();
+			const second = autoReplyTest.executeAndReply(ctx as never);
+			await vi.advanceTimersByTimeAsync(60 * 60_000);
+			await second;
+
+			expect(executeHermesQueryImpl).toHaveBeenCalledTimes(1);
+			expect(replies).toEqual([
+				"Another task is still running, so this message was not processed. Please send it again later.",
+			]);
+			expect(ctx.auditLogger.log.mock.calls).toEqual([
+				[expect.objectContaining({ outcome: "error", errorType: "turn_not_started" })],
+			]);
+			finishFirst();
+			await first;
+		});
 	});
 
 	it("passes the chat's model preference into session execution", async () => {

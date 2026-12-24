@@ -220,6 +220,7 @@ export async function executeScheduledAgentPromptAction(
 		enableSkills: true,
 		allowedSkills: job.action.allowedSkills,
 		timeoutMs: cfg.cron.timeoutSeconds * 1000,
+		signal,
 		userId: job.ownerId ?? `cron:${job.id}`,
 		chatId: destination.chatId,
 		threadId: destination.threadId,

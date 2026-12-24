@@ -472,6 +472,7 @@ describe("scheduled agent cron action", () => {
 
 	it("routes scheduled private prompts through Hermes", async () => {
 		const { executeScheduledAgentPromptAction } = await import("../../src/cron/agent-action.js");
+		const job = new AbortController();
 
 		const executeHermes = vi.fn(async function* () {
 			yield {
@@ -510,7 +511,7 @@ describe("scheduled agent cron action", () => {
 				cron: { timeoutSeconds: 30 },
 				security: {},
 			} as never,
-			new AbortController().signal,
+			job.signal,
 			{
 				executeHermes,
 				sendMessage,
@@ -528,6 +529,7 @@ describe("scheduled agent cron action", () => {
 				mcpAuthority: { providerScopes: [] },
 			}),
 		);
+		expect(executeHermes.mock.calls[0]?.[1].signal).toBe(job.signal);
 		expect(sendMessage).toHaveBeenCalledWith(expect.objectContaining({ text: "hermes path" }));
 	});
 

@@ -9,6 +9,7 @@ import {
 	type HermesRuntimeMcpAuthorityActivation,
 } from "./private-runtime.js";
 import { hermesSessionMap } from "./session-map.js";
+import { hermesTurnQueue, TURN_WAIT_LIMIT_MS } from "./turn-queue.js";
 
 export type HermesQueryOptions = {
 	cwd: string;
@@ -114,34 +115,28 @@ export async function* executeHermesQuery(
 	try {
 		runtime = runtimeAdapters[runtimeDomain] ?? buildHermesRuntimeAdapterFromEnv(runtimeDomain);
 	} catch (error) {
-		yield {
-			type: "done",
-			result: {
-				response: "",
-				success: false,
-				error: error instanceof Error ? error.message : String(error),
-				costUsd: 0,
-				numTurns: 0,
-				durationMs: 0,
-			},
-		};
+		yield turnNotStarted(error instanceof Error ? error.message : String(error));
 		return;
 	}
 
 	if (!runtime) {
-		const spec = HERMES_RUNTIME_ENV[runtimeDomain];
-		yield {
-			type: "done",
-			result: {
-				response: "",
-				success: false,
-				error: spec.notConfiguredError,
-				costUsd: 0,
-				numTurns: 0,
-				durationMs: 0,
-			},
-		};
+		yield turnNotStarted(HERMES_RUNTIME_ENV[runtimeDomain].notConfiguredError);
 		return;
+	}
+
+	// The relay finds the authority of a tool call by the one turn that is active in the
+	// container, so turns that carry authority may not overlap there.
+	let leaveQueue: (() => void) | undefined;
+	if (options.mcpAuthority !== false) {
+		try {
+			leaveQueue = await hermesTurnQueue.enter(`runtime:${runtimeDomain}`, {
+				waitLimitMs: TURN_WAIT_LIMIT_MS,
+				signal: options.signal,
+			});
+		} catch (error) {
+			yield turnNotStarted(error instanceof Error ? error.message : String(error));
+			return;
+		}
 	}
 
 	const controller = new AbortController();
@@ -152,6 +147,7 @@ export async function* executeHermesQuery(
 		options.signal?.addEventListener("abort", abortFromCaller, { once: true });
 	}
 	const timeout = setTimeout(() => controller.abort(), options.timeoutMs);
+	let done: StreamChunk | undefined;
 	try {
 		const request: HermesPrivateRuntimeRequest = {
 			prompt,
@@ -175,16 +171,32 @@ export async function* executeHermesQuery(
 			timeoutMs: options.timeoutMs,
 			signal: controller.signal,
 		};
-		yield* executeHermesPrivateRuntime({
+		for await (const chunk of executeHermesPrivateRuntime({
 			runtime,
 			sessions: hermesSessionMap,
 			request,
 			...(privateRuntimeMcpAuthorityActivation
 				? { mcpAuthorityActivation: privateRuntimeMcpAuthorityActivation }
 				: {}),
-		});
+		})) {
+			if (chunk.type === "done") {
+				done = chunk;
+				break;
+			}
+			yield chunk;
+		}
 	} finally {
 		clearTimeout(timeout);
 		options.signal?.removeEventListener("abort", abortFromCaller);
+		leaveQueue?.();
 	}
+	// After the queue is free: the caller delivers the answer before it asks for more.
+	if (done) yield done;
+}
+
+function turnNotStarted(error: string): StreamChunk {
+	return {
+		type: "done",
+		result: { response: "", success: false, error, costUsd: 0, numTurns: 0, durationMs: 0 },
+	};
 }
