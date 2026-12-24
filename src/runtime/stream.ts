@@ -2,6 +2,8 @@ export type QueryResult = {
 	response: string;
 	success: boolean;
 	error?: string;
+	/** Proof that the runtime never received the prompt, so a new attempt cannot repeat it. */
+	neverStarted?: true;
 	costUsd: number;
 	numTurns: number;
 	durationMs: number;

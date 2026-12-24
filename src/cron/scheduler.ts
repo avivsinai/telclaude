@@ -3,7 +3,9 @@ import {
 	claimCronJobById,
 	claimDueCronJobs,
 	completeClaimedCronJob,
+	listDueCronAlerts,
 	resetRunningCronJobs,
+	settleCronAlert,
 } from "./store.js";
 import type { CronActionResult, CronJob } from "./types.js";
 
@@ -26,6 +28,8 @@ export type CronExecutor = (job: CronJob, signal: AbortSignal) => Promise<CronAc
  */
 /** Grace period after abort signal before we forcefully reject (10s). */
 const ABORT_GRACE_MS = 10_000;
+const ALERT_RETRY_MS = 10 * 60_000;
+const ALERT_MAX_AGE_MS = 24 * 60 * 60_000;
 
 async function runWithTimeout(
 	executor: CronExecutor,
@@ -128,6 +132,8 @@ export function startCronScheduler(options: {
 	pollIntervalMs: number;
 	executor: CronExecutor;
 	timeoutMs: number;
+	/** Tells the owner about a failed or interrupted job. Must throw when nobody was told. */
+	notifyFailure: (job: CronJob) => Promise<void>;
 	maxJobsPerTick?: number;
 }): CronScheduler {
 	const pollIntervalMs = Math.max(5_000, options.pollIntervalMs);
@@ -140,12 +146,40 @@ export function startCronScheduler(options: {
 		}
 		running = true;
 		try {
-			const dueJobs = claimDueCronJobs(Date.now(), maxJobsPerTick);
-			for (const job of dueJobs) {
+			// Claim one job at a time: after a restart, `running` must mean "was started".
+			for (let count = 0; count < maxJobsPerTick; count += 1) {
+				const [job] = claimDueCronJobs(Date.now(), 1);
+				if (!job) break;
 				await executeClaimedJob(job, options.executor, options.timeoutMs);
 			}
 		} finally {
 			running = false;
+		}
+	};
+
+	let alerting = false;
+	const sendAlerts = async () => {
+		if (alerting) {
+			return;
+		}
+		alerting = true;
+		try {
+			for (const job of listDueCronAlerts(Date.now())) {
+				try {
+					await options.notifyFailure(job);
+					settleCronAlert(job, null);
+				} catch (err) {
+					const nowMs = Date.now();
+					const giveUp = nowMs - (job.lastRunAtMs ?? job.updatedAtMs) >= ALERT_MAX_AGE_MS;
+					logger.error(
+						{ jobId: job.id, error: String(err), giveUp },
+						"cron failure alert was not delivered",
+					);
+					settleCronAlert(job, giveUp ? null : nowMs + ALERT_RETRY_MS);
+				}
+			}
+		} finally {
+			alerting = false;
 		}
 	};
 
@@ -156,10 +190,12 @@ export function startCronScheduler(options: {
 
 	const timer = setInterval(() => {
 		void tick();
+		void sendAlerts();
 	}, pollIntervalMs);
 	timer.unref();
 
 	void tick();
+	void sendAlerts();
 
 	return {
 		stop: () => {

@@ -727,12 +727,64 @@ export function getCronCoverage(): CronCoverage {
 	};
 }
 
-export function resetRunningCronJobs(): number {
+/** Actions that run an agent turn: a second run can repeat its side effects. */
+const UNREPEATABLE_ACTION_KINDS: ReadonlySet<CronAction["kind"]> = new Set([
+	"agent-prompt",
+	"private-heartbeat",
+	"social-heartbeat",
+]);
+
+/**
+ * Release the jobs that a stopped relay left running. The result of an
+ * interrupted agent turn is unknown, so it is recorded and reported, not run
+ * again. The other actions are idempotent and stay due.
+ */
+export function resetRunningCronJobs(nowMs = Date.now()): number {
 	const db = getDb();
-	const result = db
-		.prepare("UPDATE cron_jobs SET running = 0, updated_at = ? WHERE running = 1")
-		.run(Date.now());
-	return result.changes;
+	return db.transaction(() => {
+		const rows = db.prepare("SELECT * FROM cron_jobs WHERE running = 1").all() as CronJobRow[];
+		for (const row of rows) {
+			const job = rowToJob(row);
+			if (!UNREPEATABLE_ACTION_KINDS.has(job.action.kind)) {
+				db.prepare("UPDATE cron_jobs SET running = 0, updated_at = ? WHERE id = ?").run(
+					nowMs,
+					job.id,
+				);
+				continue;
+			}
+			completeClaimedCronJob({
+				job,
+				startedAtMs: job.updatedAtMs,
+				finishedAtMs: nowMs,
+				status: "error",
+				message:
+					"the relay restarted during the run, so the result is unknown and the run was not repeated",
+			});
+			flagCronAlert(job.id, nowMs);
+		}
+		return rows.length;
+	})();
+}
+
+/** Ask the scheduler to tell the owner about the last error of this job. */
+export function flagCronAlert(id: string, nowMs: number): void {
+	getDb().prepare("UPDATE cron_jobs SET alert_due_at = ? WHERE id = ?").run(nowMs, id);
+}
+
+export function listDueCronAlerts(nowMs: number): CronJob[] {
+	const rows = getDb()
+		.prepare(
+			"SELECT * FROM cron_jobs WHERE alert_due_at <= ? AND running = 0 ORDER BY alert_due_at",
+		)
+		.all(nowMs) as CronJobRow[];
+	return rows.map(rowToJob);
+}
+
+/** Close or postpone an alert, unless a newer run of the job replaced it. */
+export function settleCronAlert(job: CronJob, nextAttemptAtMs: number | null): void {
+	getDb()
+		.prepare("UPDATE cron_jobs SET alert_due_at = ? WHERE id = ? AND last_run_at IS ?")
+		.run(nextAttemptAtMs, job.id, job.lastRunAtMs);
 }
 
 export function claimDueCronJobs(nowMs = Date.now(), limit = 20): CronJob[] {
@@ -806,9 +858,11 @@ export function completeClaimedCronJob(params: {
 		// mid-run (setCronJobEnabled) must not be resurrected from the claim-time
 		// snapshot in params.job.
 		const current = db
-			.prepare("SELECT enabled, action_kind, action_reminder_revision FROM cron_jobs WHERE id = ?")
+			.prepare(
+				"SELECT enabled, next_run_at, action_kind, action_reminder_revision FROM cron_jobs WHERE id = ?",
+			)
 			.get(params.job.id) as
-			| { enabled: number; action_kind: string; action_reminder_revision: number | null }
+			| Pick<CronJobRow, "enabled" | "next_run_at" | "action_kind" | "action_reminder_revision">
 			| undefined;
 		const wakeupWasReplaced =
 			params.job.action.kind === "household-reminder" &&
@@ -840,17 +894,19 @@ export function completeClaimedCronJob(params: {
 			nextScheduleAtMs = nextRunAtMs;
 		} else if (params.job.schedule.kind === "at") {
 			const retryAtMs = params.retryAtMs;
-			if (
+			if (enabled && Date.parse(params.job.schedule.at) > params.startedAtMs) {
+				// An early manual run does not replace the scheduled one.
+				nextRunAtMs = current?.next_run_at ?? null;
+			} else if (
 				enabled &&
-				params.job.action.kind === "household-reminder" &&
 				params.status === "error" &&
 				Number.isSafeInteger(retryAtMs) &&
 				(retryAtMs as number) > finishedAtMs
 			) {
 				nextRunAtMs = retryAtMs as number;
 			} else {
+				if (enabled && params.status === "error") flagCronAlert(params.job.id, finishedAtMs);
 				enabled = false;
-				nextRunAtMs = null;
 			}
 		} else if (enabled) {
 			nextRunAtMs = computeNextRunAtMs(params.job.schedule, finishedAtMs);

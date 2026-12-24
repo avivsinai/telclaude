@@ -11,10 +11,14 @@ import {
 import type { StreamChunk } from "../runtime/stream.js";
 import { sendTelegramMessage } from "../telegram/outbound.js";
 import { runCronPreprocess } from "./preprocess.js";
+import { listCronRuns } from "./store.js";
 import { detectCronSuppression } from "./suppression.js";
 import type { CronActionResult, CronJob } from "./types.js";
 
 const logger = getChildLogger({ module: "cron-agent-action" });
+
+/** Waits before the second and the third start of a one-shot prompt. */
+const START_RETRY_DELAYS_MS = [60_000, 5 * 60_000] as const;
 
 export type CronTelegramDestination = {
 	chatId: number;
@@ -68,7 +72,7 @@ export function resolveCronDeliveryDestination(job: CronJob): CronTelegramDestin
 
 async function collectQueryResponse(
 	queryStream: AsyncGenerator<StreamChunk, void, unknown>,
-): Promise<{ success: boolean; response: string; error?: string }> {
+): Promise<{ success: boolean; response: string; error?: string; neverStarted?: true }> {
 	let responseText = "";
 
 	for await (const chunk of queryStream) {
@@ -82,6 +86,7 @@ async function collectQueryResponse(
 					success: false,
 					response: responseText,
 					error: chunk.result.error ?? "scheduled prompt failed",
+					...(chunk.result.neverStarted ? { neverStarted: true } : {}),
 				};
 			}
 			return {
@@ -95,6 +100,21 @@ async function collectQueryResponse(
 		success: true,
 		response: responseText,
 	};
+}
+
+/** When to start a one-shot prompt again. A preprocess command already ran, so it blocks a retry. */
+function nextStartRetryAtMs(job: CronJob): number | undefined {
+	if (
+		job.schedule.kind !== "at" ||
+		job.action.kind !== "agent-prompt" ||
+		job.action.preprocess !== undefined
+	) {
+		return undefined;
+	}
+	const scheduledAtMs = Date.parse(job.schedule.at);
+	const attempts = listCronRuns(job.id).filter((run) => run.startedAtMs >= scheduledAtMs).length;
+	const delayMs = START_RETRY_DELAYS_MS[attempts];
+	return delayMs === undefined ? undefined : Date.now() + delayMs;
 }
 
 export async function executeScheduledAgentPromptAction(
@@ -242,6 +262,7 @@ export async function executeScheduledAgentPromptAction(
 		return {
 			ok: false,
 			message: queryResult.error ?? "scheduled prompt failed",
+			...(queryResult.neverStarted ? { retryAtMs: nextStartRetryAtMs(job) } : {}),
 		};
 	}
 
