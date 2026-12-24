@@ -177,7 +177,7 @@ import { getServiceRevision, getServiceVersion } from "../system-metadata.js";
 import { sendAdminAlert } from "../telegram/admin-alert.js";
 import { type MonitorOptions, monitorTelegramProvider } from "../telegram/auto-reply.js";
 import { handlePrivateHeartbeat } from "../telegram/heartbeat.js";
-import { sendConfiguredHouseholdProviderApprovalNotificationCard } from "../telegram/side-effect-approval-notification.js";
+import { sendConfiguredSideEffectApprovalNotificationCard } from "../telegram/side-effect-approval-notification.js";
 import { CONFIG_DIR } from "../utils.js";
 import { isVaultAvailable, VaultClient } from "../vault-daemon/index.js";
 import { startWebhookServer } from "../webhooks/server.js";
@@ -989,14 +989,7 @@ export function registerRelayCommand(program: Command): void {
 										requestTelclaudeLiveMcpSideEffectApproval(
 											liveMcpSideEffectApprovals.controller,
 											record,
-											async (approval) => {
-												await sendConfiguredHouseholdProviderApprovalNotificationCard({
-													chatId: approval.chatId,
-													nonce: approval.nonce,
-													service: approval.record.service,
-													action: approval.record.action,
-												});
-											},
+											sendConfiguredSideEffectApprovalNotificationCard,
 										)
 								: undefined,
 							...(mediaActionConfirmationStore &&

@@ -107,6 +107,7 @@ const ProviderBindingSchema = z
 		ref: NonEmptyString,
 		kind: z.literal("provider"),
 		actorId: NonEmptyString,
+		providerActorId: NonEmptyString.optional(),
 		approverActorId: NonEmptyString,
 		profileId: NonEmptyString,
 		domain: DomainSchema,
