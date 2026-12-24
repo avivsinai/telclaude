@@ -1316,14 +1316,14 @@ function ensureApprovalsColumns(database: Database.Database): void {
 }
 
 /**
- * Clean up expired entries from all tables.
+ * Clean up expired entries from all tables except rate_limits: RateLimiter.cleanup()
+ * owns that table because day counters must outlive hour counters.
  * Call periodically to prevent database bloat.
  */
 export function cleanupExpired(): {
 	approvals: number;
 	planApprovals: number;
 	linkCodes: number;
-	rateLimits: number;
 	totpSessions: number;
 	adminClaims: number;
 	pendingTotpMessages: number;
@@ -1342,7 +1342,6 @@ export function cleanupExpired(): {
 } {
 	const database = getDb();
 	const now = Date.now();
-	const oneHourAgo = now - 3600 * 1000;
 	const oneDayAgo = now - 24 * 3600 * 1000;
 	const thirtyDaysAgo = now - 30 * 24 * 3600 * 1000;
 	const oneYearAgo = now - 365 * 24 * 3600 * 1000;
@@ -1355,9 +1354,6 @@ export function cleanupExpired(): {
 		const linkCodesResult = database
 			.prepare("DELETE FROM pending_link_codes WHERE expires_at < ?")
 			.run(now);
-		const rateLimitsResult = database
-			.prepare("DELETE FROM rate_limits WHERE window_start < ?")
-			.run(oneHourAgo);
 		const totpSessionsResult = database
 			.prepare("DELETE FROM totp_sessions WHERE expires_at < ?")
 			.run(now);
@@ -1451,7 +1447,6 @@ export function cleanupExpired(): {
 			approvals: approvalsResult.changes,
 			planApprovals: planApprovalsResult.changes,
 			linkCodes: linkCodesResult.changes,
-			rateLimits: rateLimitsResult.changes,
 			totpSessions: totpSessionsResult.changes,
 			adminClaims: adminClaimsResult.changes,
 			pendingTotpMessages: pendingTotpResult.changes,
