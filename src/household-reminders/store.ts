@@ -1153,7 +1153,7 @@ export function failHouseholdReminderFire(input: {
 			setReminderStatus(row.reminder_id, row.revision, "scheduled", "failed_terminal", nowMs)
 		) {
 			pauseHouseholdReminderCronWakeup(row.reminder_id, nowMs);
-			flagCronAlert(`household-reminder:${row.reminder_id}`, nowMs);
+			flagCronAlert(`household-reminder:${row.reminder_id}`, input.failureClass, nowMs);
 		}
 		return getHouseholdReminderFire(row.fire_id);
 	})();

@@ -1031,6 +1031,18 @@ function initializeSchema(database: Database.Database): void {
 	);
 	ensureColumn(
 		database,
+		"cron_jobs",
+		"alert_raised_at",
+		"ALTER TABLE cron_jobs ADD COLUMN alert_raised_at INTEGER",
+	);
+	ensureColumn(
+		database,
+		"cron_jobs",
+		"alert_reason",
+		"ALTER TABLE cron_jobs ADD COLUMN alert_reason TEXT",
+	);
+	ensureColumn(
+		database,
 		"hermes_relay_conversations",
 		"human_pairing_provenance",
 		"ALTER TABLE hermes_relay_conversations ADD COLUMN human_pairing_provenance INTEGER NOT NULL DEFAULT 0 CHECK(human_pairing_provenance IN (0,1))",
@@ -1111,8 +1123,10 @@ function releasePausedHouseholdReminders(database: Database.Database): void {
 				     next_run_at = CASE WHEN schedule_at > @nowMs THEN schedule_at END,
 				     last_status = CASE WHEN schedule_at > @nowMs THEN last_status ELSE 'error' END,
 				     last_error = CASE WHEN schedule_at > @nowMs THEN last_error
-				      ELSE 'reminder time passed while it was paused by an unanswered question' END,
+				      ELSE @missedReason END,
 				     alert_due_at = CASE WHEN schedule_at > @nowMs THEN alert_due_at ELSE @nowMs END,
+				     alert_raised_at = CASE WHEN schedule_at > @nowMs THEN alert_raised_at ELSE @nowMs END,
+				     alert_reason = CASE WHEN schedule_at > @nowMs THEN alert_reason ELSE @missedReason END,
 				     updated_at = @nowMs
 				 WHERE action_kind = 'household-reminder' AND EXISTS (
 				  SELECT 1 FROM household_reminders reminder
@@ -1120,7 +1134,10 @@ function releasePausedHouseholdReminders(database: Database.Database): void {
 				     AND reminder.revision = cron_jobs.action_reminder_revision
 				     AND reminder.status = 'paused_confirmation')`,
 			)
-			.run({ nowMs });
+			.run({
+				nowMs,
+				missedReason: "reminder time passed while it was paused by an unanswered question",
+			});
 		database
 			.prepare(
 				`UPDATE household_reminders

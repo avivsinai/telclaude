@@ -1096,7 +1096,7 @@ export function registerRelayCommand(program: Command): void {
 								executeHouseholdReminder: householdReminderFireExecutor,
 								executeHouseholdMetricsDigest: householdMetricsDigestExecutor,
 							}),
-						notifyFailure: (job) => sendCronFailureAlert(job, cfg),
+						notifyFailure: (job, reason) => sendCronFailureAlert(job, reason, cfg),
 					});
 					schedulerHandles.push(scheduler);
 

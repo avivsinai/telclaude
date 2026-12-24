@@ -752,39 +752,51 @@ export function resetRunningCronJobs(nowMs = Date.now()): number {
 				);
 				continue;
 			}
+			const message =
+				"the relay restarted during the run, so the result is unknown and the run was not repeated";
 			completeClaimedCronJob({
 				job,
 				startedAtMs: job.updatedAtMs,
 				finishedAtMs: nowMs,
 				status: "error",
-				message:
-					"the relay restarted during the run, so the result is unknown and the run was not repeated",
+				message,
 			});
-			flagCronAlert(job.id, nowMs);
+			flagCronAlert(job.id, message, nowMs);
 		}
 		return rows.length;
 	})();
 }
 
-/** Ask the scheduler to tell the owner about the last error of this job. */
-export function flagCronAlert(id: string, nowMs: number): void {
-	getDb().prepare("UPDATE cron_jobs SET alert_due_at = ? WHERE id = ?").run(nowMs, id);
-}
+export type CronAlert = { job: CronJob; reason: string; raisedAtMs: number };
 
-export function listDueCronAlerts(nowMs: number): CronJob[] {
-	const rows = getDb()
-		.prepare(
-			"SELECT * FROM cron_jobs WHERE alert_due_at <= ? AND running = 0 ORDER BY alert_due_at",
-		)
-		.all(nowMs) as CronJobRow[];
-	return rows.map(rowToJob);
-}
-
-/** Close or postpone an alert, unless a newer run of the job replaced it. */
-export function settleCronAlert(job: CronJob, nextAttemptAtMs: number | null): void {
+/**
+ * Ask the scheduler to tell the owner about a failed run. The alert keeps its
+ * own reason and time, because a later run overwrites last_error and last_run_at.
+ */
+export function flagCronAlert(id: string, reason: string, nowMs: number): void {
 	getDb()
-		.prepare("UPDATE cron_jobs SET alert_due_at = ? WHERE id = ? AND last_run_at IS ?")
-		.run(nextAttemptAtMs, job.id, job.lastRunAtMs);
+		.prepare(
+			"UPDATE cron_jobs SET alert_due_at = ?, alert_raised_at = ?, alert_reason = ? WHERE id = ?",
+		)
+		.run(nowMs, nowMs, reason, id);
+}
+
+export function listDueCronAlerts(nowMs: number): CronAlert[] {
+	const rows = getDb()
+		.prepare("SELECT * FROM cron_jobs WHERE alert_due_at <= ? ORDER BY alert_due_at")
+		.all(nowMs) as Array<CronJobRow & { alert_reason: string; alert_raised_at: number }>;
+	return rows.map((row) => ({
+		job: rowToJob(row),
+		reason: row.alert_reason,
+		raisedAtMs: row.alert_raised_at,
+	}));
+}
+
+/** Close or postpone an alert, unless a newer failure of the job replaced it. */
+export function settleCronAlert(alert: CronAlert, nextAttemptAtMs: number | null): void {
+	getDb()
+		.prepare("UPDATE cron_jobs SET alert_due_at = ? WHERE id = ? AND alert_raised_at = ?")
+		.run(nextAttemptAtMs, alert.job.id, alert.raisedAtMs);
 }
 
 export function claimDueCronJobs(nowMs = Date.now(), limit = 20): CronJob[] {
@@ -905,7 +917,9 @@ export function completeClaimedCronJob(params: {
 			) {
 				nextRunAtMs = retryAtMs as number;
 			} else {
-				if (enabled && params.status === "error") flagCronAlert(params.job.id, finishedAtMs);
+				if (enabled && params.status === "error") {
+					flagCronAlert(params.job.id, params.message, finishedAtMs);
+				}
 				enabled = false;
 			}
 		} else if (enabled) {

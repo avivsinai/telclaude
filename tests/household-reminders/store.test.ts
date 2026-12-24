@@ -891,7 +891,10 @@ describe("household reminder store", () => {
 			nowMs: fireAtMs + 6,
 		});
 		expect(listDueCronAlerts(fireAtMs + 6)).toMatchObject([
-			{ id: `household-reminder:${initial.id}`, enabled: false },
+			{
+				job: { id: `household-reminder:${initial.id}`, enabled: false },
+				reason: "reminder_prepare_failed",
+			},
 		]);
 	});
 
@@ -927,7 +930,7 @@ describe("household reminder store", () => {
 
 	it("restores reminders that an earlier version left paused by an unanswered question", async () => {
 		const store = await import("../../src/household-reminders/store.js");
-		const { getCronJob } = await import("../../src/cron/store.js");
+		const { getCronJob, listDueCronAlerts } = await import("../../src/cron/store.js");
 		const { closeDb, getDb } = await import("../../src/storage/db.js");
 		const pause = (reminderId: string) => {
 			getDb()
@@ -964,6 +967,14 @@ describe("household reminder store", () => {
 			lastStatus: "error",
 			lastError: expect.stringContaining("paused by an unanswered question"),
 		});
+		const migratedAtMs = missed.schedule.resolvedAtMs + 60_000;
+		expect(listDueCronAlerts(migratedAtMs)).toMatchObject([
+			{
+				job: { id: `household-reminder:${missed.id}` },
+				reason: expect.stringContaining("paused by an unanswered question"),
+				raisedAtMs: migratedAtMs,
+			},
+		]);
 	});
 
 	it("atomically resolves one inbound choice with a content-minimal pending ACK receipt", async () => {

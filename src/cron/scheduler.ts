@@ -133,7 +133,7 @@ export function startCronScheduler(options: {
 	executor: CronExecutor;
 	timeoutMs: number;
 	/** Tells the owner about a failed or interrupted job. Must throw when nobody was told. */
-	notifyFailure: (job: CronJob) => Promise<void>;
+	notifyFailure: (job: CronJob, reason: string) => Promise<void>;
 	maxJobsPerTick?: number;
 }): CronScheduler {
 	const pollIntervalMs = Math.max(5_000, options.pollIntervalMs);
@@ -164,18 +164,18 @@ export function startCronScheduler(options: {
 		}
 		alerting = true;
 		try {
-			for (const job of listDueCronAlerts(Date.now())) {
+			for (const alert of listDueCronAlerts(Date.now())) {
 				try {
-					await options.notifyFailure(job);
-					settleCronAlert(job, null);
+					await options.notifyFailure(alert.job, alert.reason);
+					settleCronAlert(alert, null);
 				} catch (err) {
 					const nowMs = Date.now();
-					const giveUp = nowMs - (job.lastRunAtMs ?? job.updatedAtMs) >= ALERT_MAX_AGE_MS;
+					const giveUp = nowMs - alert.raisedAtMs >= ALERT_MAX_AGE_MS;
 					logger.error(
-						{ jobId: job.id, error: String(err), giveUp },
+						{ jobId: alert.job.id, error: String(err), giveUp },
 						"cron failure alert was not delivered",
 					);
-					settleCronAlert(job, giveUp ? null : nowMs + ALERT_RETRY_MS);
+					settleCronAlert(alert, giveUp ? null : nowMs + ALERT_RETRY_MS);
 				}
 			}
 		} finally {

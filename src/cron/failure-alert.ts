@@ -12,16 +12,17 @@ const MAX_REASON_CHARS = 300;
  * reports to its own chat. Every other job, and a prompt job whose chat cannot
  * be reached, reports to the admins. Throws when nobody could be told.
  */
-export async function sendCronFailureAlert(job: CronJob, cfg: TelclaudeConfig): Promise<void> {
-	const reason = redactSecrets(job.lastError ?? "no reason was recorded").slice(
-		0,
-		MAX_REASON_CHARS,
-	);
+export async function sendCronFailureAlert(
+	job: CronJob,
+	reason: string,
+	cfg: TelclaudeConfig,
+): Promise<void> {
+	const shownReason = redactSecrets(reason).slice(0, MAX_REASON_CHARS);
 	const next =
 		job.enabled && job.nextRunAtMs !== null
 			? `Next run: ${new Date(job.nextRunAtMs).toISOString()}.`
 			: "It will not run again. Create it again if you still need it.";
-	const message = `Scheduled task "${redactSecrets(job.name)}" (${job.id}) failed: ${reason}. ${next}`;
+	const message = `Scheduled task "${redactSecrets(job.name)}" (${job.id}) failed: ${shownReason}. ${next}`;
 
 	const destination =
 		job.action.kind === "agent-prompt" ? resolveCronDeliveryDestination(job) : null;

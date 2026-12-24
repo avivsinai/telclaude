@@ -21,8 +21,8 @@ const JOB: CronJob = {
 	action: { kind: "agent-prompt", prompt: "book the table" },
 	nextRunAtMs: null,
 	lastRunAtMs: 1,
-	lastStatus: "error",
-	lastError: "the result is unknown",
+	lastStatus: "success",
+	lastError: null,
 	createdAtMs: 0,
 	updatedAtMs: 1,
 };
@@ -32,7 +32,7 @@ describe("cron failure alert", () => {
 
 	it("tells the chat of the job, and the admins when that chat cannot be reached", async () => {
 		sendTelegramMessage.mockResolvedValueOnce({ success: true });
-		await sendCronFailureAlert(JOB, CONFIG);
+		await sendCronFailureAlert(JOB, "the result is unknown", CONFIG);
 		expect(sendTelegramMessage).toHaveBeenCalledWith(
 			expect.objectContaining({
 				chatId: 123,
@@ -43,7 +43,7 @@ describe("cron failure alert", () => {
 		expect(sendAdminAlert).not.toHaveBeenCalled();
 
 		sendTelegramMessage.mockResolvedValueOnce({ success: false, error: "chat not found" });
-		await sendCronFailureAlert(JOB, CONFIG);
+		await sendCronFailureAlert(JOB, "the result is unknown", CONFIG);
 		expect(sendAdminAlert).toHaveBeenCalledWith(
 			expect.objectContaining({ message: expect.stringContaining("book the table") }),
 		);

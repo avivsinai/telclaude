@@ -43,11 +43,12 @@ describe("cron scheduler", () => {
 
 	async function start(
 		executor: (job: CronJob) => Promise<{ ok: boolean; message: string }>,
-		notifyFailure: (job: CronJob) => Promise<void> = async () => {},
+		notifyFailure: (job: CronJob, reason: string) => Promise<void> = async () => {},
+		pollIntervalMs = POLL_MS,
 	) {
 		const { startCronScheduler } = await import("../../src/cron/scheduler.js");
 		stop = startCronScheduler({
-			pollIntervalMs: POLL_MS,
+			pollIntervalMs,
 			timeoutMs: 0,
 			executor,
 			notifyFailure,
@@ -180,7 +181,7 @@ describe("cron scheduler", () => {
 		addCronJob(oneShot("failing"), NOW_MS);
 		vi.setSystemTime(DUE_MS);
 		const notifyFailure = vi
-			.fn<(job: CronJob) => Promise<void>>()
+			.fn<(job: CronJob, reason: string) => Promise<void>>()
 			.mockRejectedValueOnce(new Error("Telegram is down"))
 			.mockResolvedValue(undefined);
 
@@ -190,6 +191,30 @@ describe("cron scheduler", () => {
 		expect(notifyFailure).toHaveBeenCalledTimes(2);
 		expect(notifyFailure).toHaveBeenLastCalledWith(
 			expect.objectContaining({ id: "failing", lastError: "model refused", nextRunAtMs: null }),
+			"model refused",
 		);
+	});
+
+	it("keeps the alert of an interrupted run through later runs, for 24 hours", async () => {
+		const { addCronJob, claimDueCronJobs, getCronJob } = await import("../../src/cron/store.js");
+		addCronJob({ ...oneShot("job"), schedule: { kind: "every", everyMs: 3 * 60_000 } }, NOW_MS);
+		expect(claimDueCronJobs(NOW_MS + 3 * 60_000)).toHaveLength(1);
+		vi.setSystemTime(NOW_MS + 3 * 60_000);
+		const notifyFailure = vi.fn(async () => {
+			throw new Error("Telegram is down");
+		});
+
+		await start(async () => ({ ok: true, message: "sent" }), notifyFailure, 2 * 60_000);
+		await vi.advanceTimersByTimeAsync(10 * 60_000);
+		expect(getCronJob("job")).toMatchObject({ lastStatus: "success", lastError: null });
+		expect(notifyFailure).toHaveBeenNthCalledWith(
+			2,
+			expect.objectContaining({ id: "job" }),
+			expect.stringContaining("result is unknown"),
+		);
+
+		await vi.advanceTimersByTimeAsync(48 * 60 * 60_000);
+		// The first attempt, then one every 10 minutes up to hour 24.
+		expect(notifyFailure).toHaveBeenCalledTimes(1 + 24 * 6);
 	});
 });
