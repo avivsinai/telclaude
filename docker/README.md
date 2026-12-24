@@ -275,7 +275,7 @@ Telclaude uses a two-file config split to keep secrets out of runtime-capable su
 
 `telclaude providers add|edit|remove|setup` and `telclaude dev network add|remove` store `providers` and `security.network.privateEndpoints` in `telclaude.runtime.json`, next to `telclaude.json`. A list in that file replaces the same list in `telclaude.json`; every other key in it is ignored. The container firewall reads only `telclaude.json`, so a private endpoint that needs a firewall rule must be in that file too.
 
-The relay deep-merges private on top of policy and the runtime file (`TELCLAUDE_PRIVATE_CONFIG` env var). A missing private file is accepted. A private or runtime file that cannot be read or parsed stops startup with its path and position; a running relay keeps the last good version. Hermes receives scoped runtime authority from the relay, not raw policy files.
+The relay deep-merges private on top of policy and the runtime file (`TELCLAUDE_PRIVATE_CONFIG` env var). A missing private file is accepted, and so is the directory that Docker creates in its place. A private or runtime file that cannot be read or parsed stops startup with its path and position; a running relay keeps the last good version. Hermes receives scoped runtime authority from the relay, not raw policy files.
 
 ### Relay-Compiled Claude Memory
 

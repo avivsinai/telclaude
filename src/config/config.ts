@@ -1134,7 +1134,9 @@ export function loadConfig(): TelclaudeConfig {
 		const runtimeOverlay = rStat ? readOverlay(runtimeConfigPath) : null;
 		parsed = deepMerge(parsed, pickRuntimeState(runtimeOverlay ?? {}));
 
-		const privateOverlay = privateConfigPath ? readOverlay(privateConfigPath) : null;
+		// Docker mounts a directory here when the host has no private file, so a directory is "missing".
+		const privateOverlay =
+			privateConfigPath && !pStat?.isDirectory() ? readOverlay(privateConfigPath) : null;
 		parsed = deepMerge(parsed, privateOverlay ?? {});
 
 		const validated = TelclaudeConfigSchema.parse(parsed);

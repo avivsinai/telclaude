@@ -810,6 +810,20 @@ describe("config split (TELCLAUDE_PRIVATE_CONFIG)", () => {
 		expect(cfg.security.profile).toBe("simple"); // default
 	});
 
+	it("accepts the directory that Docker mounts when the host has no private config", () => {
+		setConfigPath(configPath());
+		fs.writeFileSync(configPath(), JSON.stringify({ telegram: { allowedChats: [111] } }));
+		fs.mkdirSync(privateConfigPath());
+		process.env.TELCLAUDE_PRIVATE_CONFIG = privateConfigPath();
+
+		try {
+			expect(() => loadConfig()).not.toThrow();
+			expect(loadConfig().telegram.allowedChats).toEqual([111]);
+		} finally {
+			fs.rmdirSync(privateConfigPath());
+		}
+	});
+
 	it("rejects a private config with a syntax error, with its path and position", () => {
 		setConfigPath(configPath());
 		const brokenPath = path.join(getTempDir()!, "broken-private.json");
