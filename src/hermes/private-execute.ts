@@ -127,7 +127,7 @@ export async function* executeHermesQuery(
 	// The relay finds the authority of a tool call by the one turn that is active in the
 	// container, so turns that carry authority may not overlap there.
 	let leaveQueue: (() => void) | undefined;
-	if (options.mcpAuthority !== false) {
+	if (privateRuntimeMcpAuthorityActivation && options.mcpAuthority !== false) {
 		try {
 			leaveQueue = await hermesTurnQueue.enter(`runtime:${runtimeDomain}`, {
 				waitLimitMs: TURN_WAIT_LIMIT_MS,

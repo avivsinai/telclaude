@@ -4,7 +4,6 @@ import {
 	setHermesPrivateRuntimeAdapterForTest,
 	setHermesPrivateRuntimeMcpAuthorityActivation,
 } from "../../src/hermes/private-execute.js";
-import { TurnQueue } from "../../src/hermes/turn-queue.js";
 import type { StreamChunk } from "../../src/runtime/stream.js";
 
 describe("turns that share the private runtime", () => {
@@ -96,6 +95,7 @@ describe("turns that share the private runtime", () => {
 	});
 
 	it("stop waiting when the relay shuts down", async () => {
+		const { TurnQueue } = await import("../../src/hermes/turn-queue.js");
 		const queue = new TurnQueue();
 		await queue.enter("private", { waitLimitMs: 60_000 });
 		const waiting = queue.enter("private", { waitLimitMs: 60_000 });
