@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Daily usage caps hold for the whole UTC day: the 60-second cleanup no longer deletes the day counters.
 - Gmail drafts have the blank line between headers and body, so a body line can no longer be read as a header.
 - `telclaude maintenance cron run` exits 1 when the job fails, in text and `--json` mode.
+- Send the approval code to the approver's Telegram chat for every Hermes provider write, browser write and outbound send that is not auto-granted. Before, only household provider writes sent a code. If the card cannot be sent, or redaction would hide the code on it, the prepared action is revoked and must be prepared again. A provider service or action name must be a plain identifier (letters, digits, `_`, `.`, `-`; at most 64 characters).
+- `/approve` accepts provider writes prepared by a linked operator (`providerActorId` was missing from the approval token schema).
 
 ## [0.11.0] - 2026-12-21
 ### Changed
