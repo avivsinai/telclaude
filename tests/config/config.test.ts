@@ -809,4 +809,46 @@ describe("config split (TELCLAUDE_PRIVATE_CONFIG)", () => {
 		const cfg = loadConfig();
 		expect(cfg.security.profile).toBe("simple"); // default
 	});
+
+	it("rejects a private config with a syntax error, with its path and position", () => {
+		setConfigPath(configPath());
+		const brokenPath = path.join(getTempDir()!, "broken-private.json");
+		fs.writeFileSync(brokenPath, '{\n  "telegram": {"allowedChats": [1]}\n  "cron": {}\n}');
+		process.env.TELCLAUDE_PRIVATE_CONFIG = brokenPath;
+
+		let message = "no error";
+		try {
+			loadConfig();
+		} catch (err) {
+			message = String(err);
+		}
+		expect(message).toContain(`${brokenPath}: JSON5:`);
+		expect(message).toContain("at 3:3");
+	});
+
+	it("keeps the last good private config on a hot reload and still applies policy edits", () => {
+		setConfigPath(configPath());
+		fs.writeFileSync(configPath(), JSON.stringify({ householdEmergency: { enabled: true } }));
+		fs.writeFileSync(privateConfigPath(), '{"telegram": {"allowedChats": [1]}}');
+		process.env.TELCLAUDE_PRIVATE_CONFIG = privateConfigPath();
+		expect(loadConfig().telegram.allowedChats).toEqual([1]);
+
+		const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
+		try {
+			fs.writeFileSync(privateConfigPath(), '{"telegram": {"allowedChats": [1]}');
+			expect(loadConfig().telegram.allowedChats).toEqual([1]);
+			loadConfig();
+			expect(errorLog).toHaveBeenCalledTimes(1);
+			expect(errorLog.mock.calls[0][0]).toContain(privateConfigPath());
+
+			fs.writeFileSync(configPath(), JSON.stringify({ householdEmergency: { enabled: false } }));
+			expect(loadConfig().householdEmergency.enabled).toBe(false);
+			expect(loadConfig().telegram.allowedChats).toEqual([1]);
+
+			fs.writeFileSync(privateConfigPath(), '{"telegram": {"allowedChats": [2]}}');
+			expect(loadConfig().telegram.allowedChats).toEqual([2]);
+		} finally {
+			errorLog.mockRestore();
+		}
+	});
 });

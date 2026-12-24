@@ -298,6 +298,8 @@ telclaude dev network add ha --host 192.168.1.100 --ports 8123
 telclaude dev network test http://192.168.1.100:8123/api
 ```
 
+The CLI stores the list in `telclaude.runtime.json`, next to `telclaude.json`. When that file has the list, it replaces the one in `telclaude.json`.
+
 Metadata endpoints (169.254.169.254) and link-local addresses remain blocked regardless of allowlist.
 
 ## External providers (sidecars)

@@ -1002,15 +1002,19 @@ export type WebConfig = z.infer<typeof WebConfigSchema>;
 
 let cachedConfig: TelclaudeConfig | null = null;
 let configMtime: number | null = null;
-let runtimeMtime: number | null = null;
-let privateMtime: number | null = null;
+// ctime, not mtime: a chmod or chown that makes an overlay readable again must reload it.
+let runtimeCtime: number | null = null;
+let privateCtime: number | null = null;
 let cachedConfigPath: string | null = null;
+// Overlays of the last config that loaded, by path. resetConfigCache() keeps them, because
+// overlay writes in a running relay call it.
+let lastGoodOverlays = new Map<string, Record<string, unknown> | null>();
 
 /**
  * Deep-merge two plain objects. Source values override target values.
  * Arrays are replaced (not concatenated) — source is authoritative.
  */
-function deepMerge(
+export function deepMerge(
 	target: Record<string, unknown>,
 	source: Record<string, unknown>,
 ): Record<string, unknown> {
@@ -1027,8 +1031,49 @@ function deepMerge(
 	return result;
 }
 
-function isPlainObject(val: unknown): val is Record<string, unknown> {
+export function isPlainObject(val: unknown): val is Record<string, unknown> {
 	return typeof val === "object" && val !== null && !Array.isArray(val);
+}
+
+/** Parse a config file. A missing file is null; any other failure is an error that names the file. */
+export function readConfigObject(filePath: string): Record<string, unknown> | null {
+	let parsed: unknown;
+	try {
+		parsed = JSON5.parse(fs.readFileSync(filePath, "utf-8"));
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+		throw new Error(`${filePath}: ${err instanceof Error ? err.message : String(err)}`);
+	}
+	if (!isPlainObject(parsed)) {
+		throw new Error(`${filePath}: config must be a JSON object`);
+	}
+	return parsed;
+}
+
+/** The only keys that the runtime overlay owns. Every other key belongs to the policy file. */
+export function pickRuntimeState(config: Record<string, unknown>): Record<string, unknown> {
+	const state: Record<string, unknown> = {};
+	if (config.providers !== undefined) {
+		state.providers = config.providers;
+	}
+	const network = isPlainObject(config.security) ? config.security.network : undefined;
+	if (isPlainObject(network) && network.privateEndpoints !== undefined) {
+		state.security = { network: { privateEndpoints: network.privateEndpoints } };
+	}
+	return state;
+}
+
+/** Read an overlay. In a running process a broken file is reported and its last good content used. */
+function readOverlay(filePath: string): Record<string, unknown> | null {
+	try {
+		return readConfigObject(filePath);
+	} catch (err) {
+		const lastGood = lastGoodOverlays.get(filePath);
+		if (lastGood === undefined) throw err;
+		// NOTE: getLogger() would cause a circular dependency with logging.ts
+		console.error(`[config] ${(err as Error).message}; keeping the last good version of this file`);
+		return lastGood;
+	}
 }
 
 function safeStat(filePath: string): fs.Stats | null {
@@ -1047,8 +1092,13 @@ function safeStat(filePath: string): fs.Stats | null {
  *   - TELCLAUDE_CONFIG → policy config (safe for all containers: providers, network, etc.)
  *   - TELCLAUDE_PRIVATE_CONFIG → relay-only overrides (allowedChats, permissions, secrets)
  *
- * The private config is deep-merged on top of the policy config. Arrays are replaced,
- * not concatenated. If TELCLAUDE_PRIVATE_CONFIG is not set, single-file behavior is preserved.
+ * The runtime overlay (<name>.runtime.json) supplies providers and private endpoints that were
+ * changed at run time; its other keys are ignored. The private config is deep-merged last. Arrays
+ * are replaced, not concatenated. If TELCLAUDE_PRIVATE_CONFIG is not set, single-file behavior is
+ * preserved.
+ *
+ * An overlay that exists but cannot be read or parsed is an error at startup. In a running
+ * process the last good version of that file stays in use.
  */
 export function loadConfig(): TelclaudeConfig {
 	const configPath = resolveConfigPath();
@@ -1065,8 +1115,8 @@ export function loadConfig(): TelclaudeConfig {
 			cachedConfig &&
 			cachedConfigPath === configPath &&
 			configMtime === (stat?.mtimeMs ?? null) &&
-			runtimeMtime === (rStat?.mtimeMs ?? null) &&
-			privateMtime === (pStat?.mtimeMs ?? null)
+			runtimeCtime === (rStat?.ctimeMs ?? null) &&
+			privateCtime === (pStat?.ctimeMs ?? null)
 		) {
 			return cachedConfig;
 		}
@@ -1077,40 +1127,22 @@ export function loadConfig(): TelclaudeConfig {
 			parsed = JSON5.parse(raw) as Record<string, unknown>;
 		}
 
-		if (rStat) {
-			try {
-				const runtimeRaw = fs.readFileSync(runtimeConfigPath, "utf-8");
-				const runtimeParsed = JSON5.parse(runtimeRaw) as Record<string, unknown>;
-				parsed = deepMerge(parsed, runtimeParsed);
-			} catch {
-				if (process.env.TELCLAUDE_LOG_LEVEL === "debug") {
-					console.debug(`[config] failed to read runtime config: ${runtimeConfigPath}`);
-				}
-			}
-		}
+		const runtimeOverlay = rStat ? readOverlay(runtimeConfigPath) : null;
+		parsed = deepMerge(parsed, pickRuntimeState(runtimeOverlay ?? {}));
 
-		// Deep-merge private config if available (relay-only overlay)
-		if (privateConfigPath && pStat) {
-			try {
-				const privateRaw = fs.readFileSync(privateConfigPath, "utf-8");
-				const privateParsed = JSON5.parse(privateRaw) as Record<string, unknown>;
-				parsed = deepMerge(parsed, privateParsed);
-			} catch {
-				// Private config is optional — log at debug level
-				if (process.env.TELCLAUDE_LOG_LEVEL === "debug") {
-					console.debug(`[config] failed to read private config: ${privateConfigPath}`);
-				}
-			}
-		}
+		const privateOverlay = privateConfigPath ? readOverlay(privateConfigPath) : null;
+		parsed = deepMerge(parsed, privateOverlay ?? {});
 
 		const validated = TelclaudeConfigSchema.parse(parsed);
 		validateProfileSoulPaths(validated.profiles);
 
 		cachedConfig = validated;
 		configMtime = stat?.mtimeMs ?? null;
-		runtimeMtime = rStat?.mtimeMs ?? null;
-		privateMtime = pStat?.mtimeMs ?? null;
+		runtimeCtime = rStat?.ctimeMs ?? null;
+		privateCtime = pStat?.ctimeMs ?? null;
 		cachedConfigPath = configPath;
+		lastGoodOverlays = new Map([[runtimeConfigPath, runtimeOverlay]]);
+		if (privateConfigPath) lastGoodOverlays.set(privateConfigPath, privateOverlay);
 
 		return validated;
 	} catch (err) {
@@ -1142,8 +1174,8 @@ export function getConfigPath(): string {
 export function resetConfigCache() {
 	cachedConfig = null;
 	configMtime = null;
-	runtimeMtime = null;
-	privateMtime = null;
+	runtimeCtime = null;
+	privateCtime = null;
 	cachedConfigPath = null;
 }
 

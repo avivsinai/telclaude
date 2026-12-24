@@ -8,6 +8,7 @@ import {
 	resolveHouseholdMediaActivation,
 	resolveWhatsAppHouseholdBindingById,
 } from "../config/profiles.js";
+import { stripRuntimeOverlay } from "../config/runtime-overlay.js";
 import { executeCronAction } from "../cron/actions.js";
 import { startCronScheduler } from "../cron/scheduler.js";
 import {
@@ -280,6 +281,7 @@ export function registerRelayCommand(program: Command): void {
 			}
 
 			try {
+				stripRuntimeOverlay();
 				const cfg = loadConfig();
 				configureHouseholdMetrics({ enabled: cfg.householdMetrics.enabled });
 				const householdEmergencyActivation = resolveHouseholdEmergencyActivation(cfg);

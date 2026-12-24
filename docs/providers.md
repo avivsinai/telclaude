@@ -187,7 +187,7 @@ telclaude dev network add your-provider \
   --ports 3003
 ```
 
-(or edit `security.network.privateEndpoints` directly). Without this step, provider validation fails at startup with `No private endpoints configured. Configure a provider via \`telclaude providers add <id>\`.` even when the sidecar itself is healthy.
+(or edit `security.network.privateEndpoints` directly, if `telclaude.runtime.json` does not hold that list: the CLI stores its changes there, and a list there replaces the one in `telclaude.json`). Without this step, provider validation fails at startup with `No private endpoints configured. Configure a provider via \`telclaude providers add <id>\`.` even when the sidecar itself is healthy.
 
 Then add the provider entry itself:
 
