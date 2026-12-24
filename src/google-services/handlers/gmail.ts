@@ -163,13 +163,11 @@ async function handleCreateDraft(
 		const headers = [
 			`To: ${to}`,
 			`Subject: ${subject}`,
-			cc ? `Cc: ${cc}` : null,
+			...(cc ? [`Cc: ${cc}`] : []),
 			"Content-Type: text/plain; charset=utf-8",
 			"",
 			body,
-		]
-			.filter(Boolean)
-			.join("\r\n");
+		].join("\r\n");
 		const raw = Buffer.from(headers).toString("base64url");
 		const res = await gmail.users.drafts.create({
 			userId: "me",
