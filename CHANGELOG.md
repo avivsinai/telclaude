@@ -18,6 +18,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Security: redact the whole secret, not only its first part. Private keys (PEM, `ENCRYPTED` PEM, PGP and GCP service-account JSON) are removed with their body; when the END line is missing, everything after the BEGIN line is removed. A key that is split over stream chunks no longer leaves its tail in the answer. Live text is held back while a secret can still be open, and the answer appears when the turn ends.
 - Security: a live Telegram update is skipped while its text contains a detected secret.
 - A page that repeats a JWT, connection-string or GCP key prefix no longer blocks the relay for seconds.
+- WhatsApp: a photo followed quickly by a text is no longer dropped as replayed. A repeated message id is still refused, now also for login codes and confirmation replies.
+- WhatsApp: the sender gets one notice when a turn fails, ends without an answer, or writes a household reply that the safety check refuses. The notice says that part of the request may already be done.
+- WhatsApp: media above 22 MiB, media that cannot be downloaded, and locations or contacts are answered with a notice instead of an endless upload or an empty turn.
+- WhatsApp: message intake has its own request limit, so long model streams no longer block it. The bridge retries a busy or restarting relay for up to 4.5 minutes, then stops.
+- WhatsApp: a message that first fails to decrypt is answered when the readable copy arrives, and a reaction no longer starts a turn.
+- The relay answers 413 to a request body over the limit instead of cutting the connection.
 
 ## [0.11.0] - 2026-12-21
 ### Changed

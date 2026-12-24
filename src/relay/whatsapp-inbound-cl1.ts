@@ -52,6 +52,7 @@ export const WhatsAppInboundBridgeEventSchema = z
 			.array(WhatsAppInboundAttachmentSchema)
 			.max(WHATSAPP_INBOUND_MAX_ATTACHMENTS)
 			.default([]),
+		contentUndelivered: z.literal(true).optional(),
 		receivedAtMs: z.number().int().positive(),
 	})
 	.strict();
@@ -116,7 +117,7 @@ export type WhatsAppInboundCl1Result =
 	| {
 			readonly ok: true;
 			readonly duplicate: true;
-			readonly duplicateHandling: "duplicate" | "replayed";
+			readonly duplicateHandling: "duplicate";
 			readonly reason: string;
 			readonly conversation?: RelayConversation;
 	  }
@@ -262,6 +263,8 @@ export function createWhatsAppInboundCl1Pipeline(
 			const existing = options.conversationStore
 				.list({ channel: "whatsapp" })
 				.find((conversation) => conversation.conversationId === conversationId);
+			// The message id, not the cursor, refuses a replay: a photo is forwarded after its
+			// download, so a new message can arrive with a lower cursor than the text after it.
 			if (existing?.threadMessageIds.includes(event.messageId)) {
 				return {
 					ok: true,
@@ -272,25 +275,6 @@ export function createWhatsAppInboundCl1Pipeline(
 				};
 			}
 			const cursor = cursorFor(event.cursorSequence);
-			if (existing?.inboundCursor) {
-				const previous = parseCursorSequence(existing.inboundCursor);
-				if (previous === null) {
-					return failure(
-						"whatsapp_inbound_cursor_untrusted",
-						"Existing WhatsApp inbound cursor is not CL-1 comparable",
-						false,
-					);
-				}
-				if (event.cursorSequence <= previous) {
-					return {
-						ok: true,
-						duplicate: true,
-						duplicateHandling: "replayed",
-						reason: "WhatsApp inbound cursor was replayed or moved backwards",
-						conversation: existing,
-					};
-				}
-			}
 			const resumeConversation = (persistInbound: boolean) =>
 				options.conversationStore.resumeOrMint({
 					channel: "whatsapp",
@@ -354,6 +338,10 @@ export function createWhatsAppInboundCl1Pipeline(
 						conversation: existing ?? null,
 					});
 			if (intercepted?.handled) {
+				options.conversationStore.recordThreadMessageId(
+					ensureConversation().token,
+					event.messageId,
+				);
 				return {
 					ok: true,
 					duplicate: false,
@@ -531,12 +519,6 @@ function conversationIdFor(
 
 function cursorFor(sequence: number): string {
 	return `whatsapp-cursor:${sequence.toString().padStart(12, "0")}`;
-}
-
-function parseCursorSequence(cursor: string): number | null {
-	const match = /^whatsapp-cursor:(\d{12,})$/.exec(cursor);
-	if (!match) return null;
-	return Number.parseInt(match[1], 10);
 }
 
 function auditIdFor(event: WhatsAppInboundBridgeEvent): string {

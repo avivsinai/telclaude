@@ -13,6 +13,7 @@ import {
 	createAttachmentQuarantineStore,
 } from "./attachment-quarantine-store.js";
 import type { InboundMediaProcessingInput } from "./inbound-media-processor.js";
+import { providerChallengeTurnControl } from "./provider-challenge-turn-control.js";
 import {
 	combineWhatsAppIdentityResolvers,
 	createWhatsAppHouseholdIdentityResolver,
@@ -35,6 +36,7 @@ import {
 import {
 	logWhatsAppInboundReplyOutcome,
 	WhatsAppInboundReplyError,
+	type WhatsAppInboundReplyOutcome,
 	type WhatsAppInboundReplySender,
 } from "./whatsapp-inbound-reply.js";
 import type { WhatsAppMediaActionConfirmationInterceptor } from "./whatsapp-media-action-confirmation-interceptor.js";
@@ -52,6 +54,19 @@ export const TELCLAUDE_WHATSAPP_INBOUND_PROFILE_ID_ENV = "TELCLAUDE_WHATSAPP_INB
 export const TELCLAUDE_WHATSAPP_INBOUND_ACTOR_ID_ENV = "TELCLAUDE_WHATSAPP_INBOUND_ACTOR_ID";
 export const TELCLAUDE_WHATSAPP_INBOUND_DISPLAY_NAME_ENV =
 	"TELCLAUDE_WHATSAPP_INBOUND_DISPLAY_NAME";
+
+const TURN_FAILED_NOTICE = {
+	private:
+		"Something went wrong and I could not finish handling your message. Part of the request may already be done, so please check before you send it again.",
+	household:
+		"הייתה תקלה ולא הצלחתי לסיים את הטיפול בהודעה. ייתכן שחלק מהבקשה כבר בוצע. כדאי לבדוק לפני ששולחים אותה שוב.",
+} as const;
+const CONTENT_UNDELIVERED_NOTICE = {
+	private:
+		"I could not read what you sent, so this message was not handled. Files must be smaller than 22 MB. Please send it again, or write it as text.",
+	household:
+		"לא הצלחתי לקרוא את מה שנשלח, ולכן ההודעה לא טופלה. קבצים צריכים להיות קטנים מ-22 מגה. אפשר לשלוח שוב או לכתוב את זה כטקסט.",
+} as const;
 
 const BodySchema = z
 	.object({
@@ -281,6 +296,7 @@ export async function handleWhatsAppInboundBridgePost(input: {
 		identity: cl1.identity,
 		replyAddressRef:
 			cl1.identity.domain === "household" ? cl1.identity.replyAddressRef : cl1.identity.principalId,
+		...(parsed.data.event.contentUndelivered ? { contentUndelivered: true } : {}),
 		...(resolved.replySender ? { replySender: resolved.replySender } : {}),
 		...(resolved.processInboundMedia ? { processInboundMedia: resolved.processInboundMedia } : {}),
 		...(resolved.cwd ? { cwd: resolved.cwd } : {}),
@@ -307,10 +323,15 @@ function scheduleWhatsAppInboundDispatch(
 		readonly processInboundMedia?: (input: InboundMediaProcessingInput) => Promise<InboundEvent>;
 		readonly replyAddressRef: string;
 		readonly replySender?: WhatsAppInboundReplySender;
+		readonly contentUndelivered?: boolean;
 	},
 ): void {
 	void Promise.resolve()
 		.then(async () => {
+			if (input.contentUndelivered) {
+				await sendNotice(input, CONTENT_UNDELIVERED_NOTICE);
+				return;
+			}
 			let dispatchEvent = input.event;
 			if (input.processInboundMedia) {
 				try {
@@ -327,6 +348,7 @@ function scheduleWhatsAppInboundDispatch(
 						kind: "failed",
 						code: "whatsapp_inbound_media_processing_failed",
 					});
+					await sendTurnFailedNotice(input);
 					return;
 				}
 			}
@@ -342,6 +364,7 @@ function scheduleWhatsAppInboundDispatch(
 			});
 			if (!dispatch.ok) {
 				logWhatsAppInboundRelayOutcome(logger, { kind: "failed", code: dispatch.code });
+				await sendTurnFailedNotice(input);
 				return;
 			}
 			logWhatsAppInboundRelayOutcome(logger, {
@@ -353,53 +376,88 @@ function scheduleWhatsAppInboundDispatch(
 				toolResults: dispatch.toolResults,
 				outboundToolUses: dispatch.outboundToolUses,
 			});
-			const response = dispatch.response.trim();
-			if (!response) {
-				logWhatsAppInboundReplyOutcome(logger, { kind: "reply_skipped_empty" });
-				return;
-			}
 			if (dispatch.outboundExecuteSucceeded) {
 				logWhatsAppInboundReplyOutcome(logger, { kind: "reply_skipped_execute" });
 				return;
 			}
-			if (!input.replySender) {
-				logWhatsAppInboundReplyOutcome(logger, {
-					kind: "reply_failed",
-					code: "whatsapp_inbound_reply_sender_missing",
-				});
+			const response = dispatch.response.trim();
+			if (!response) {
+				logWhatsAppInboundReplyOutcome(logger, { kind: "reply_skipped_empty" });
+				await sendTurnFailedNotice(input);
 				return;
 			}
-			try {
-				const receipt = await input.replySender({
-					conversation: input.conversation,
-					recipientAddressRef: input.replyAddressRef,
-					body: response,
-					turnRef: input.turn.ref,
-				});
-				if (receipt.deliveryStatus === "failed" || receipt.deliveryStatus === "dead_lettered") {
-					logWhatsAppInboundReplyOutcome(logger, {
-						kind: "reply_failed",
-						code: "whatsapp_inbound_reply_delivery_failed",
-					});
-					return;
-				}
-				logWhatsAppInboundReplyOutcome(logger, { kind: "reply_sent" });
-			} catch (error) {
-				logWhatsAppInboundReplyOutcome(logger, {
-					kind: "reply_failed",
-					code:
-						error instanceof WhatsAppInboundReplyError
-							? error.code
-							: "whatsapp_inbound_reply_exception",
-				});
+			const outcome = await sendReply(input, response, input.turn.ref);
+			logWhatsAppInboundReplyOutcome(logger, outcome);
+			if (
+				outcome.kind === "reply_failed" &&
+				outcome.code === "whatsapp_inbound_reply_not_auto_grant_safe"
+			) {
+				await sendTurnFailedNotice(input);
 			}
 		})
-		.catch(() => {
+		.catch(async () => {
 			logWhatsAppInboundRelayOutcome(logger, {
 				kind: "failed",
 				code: "whatsapp_inbound_dispatch_exception",
 			});
+			await sendTurnFailedNotice(input);
 		});
+}
+
+type ReplyTarget = Pick<WhatsAppInboundDispatchInput, "conversation" | "turn" | "identity"> & {
+	readonly replyAddressRef: string;
+	readonly replySender?: WhatsAppInboundReplySender;
+};
+
+async function sendReply(
+	target: ReplyTarget,
+	body: string,
+	turnRef: string,
+): Promise<WhatsAppInboundReplyOutcome> {
+	if (!target.replySender) {
+		return { kind: "reply_failed", code: "whatsapp_inbound_reply_sender_missing" };
+	}
+	try {
+		const receipt = await target.replySender({
+			conversation: target.conversation,
+			recipientAddressRef: target.replyAddressRef,
+			body,
+			turnRef,
+		});
+		return receipt.deliveryStatus === "failed" || receipt.deliveryStatus === "dead_lettered"
+			? { kind: "reply_failed", code: "whatsapp_inbound_reply_delivery_failed" }
+			: { kind: "reply_sent" };
+	} catch (error) {
+		return {
+			kind: "reply_failed",
+			code:
+				error instanceof WhatsAppInboundReplyError
+					? error.code
+					: "whatsapp_inbound_reply_exception",
+		};
+	}
+}
+
+async function sendTurnFailedNotice(target: ReplyTarget): Promise<void> {
+	// The login flow stops the turn itself and has already told the sender what to do.
+	if (providerChallengeTurnControl.isBlocked(target.turn.ref)) return;
+	await sendNotice(target, TURN_FAILED_NOTICE);
+}
+
+async function sendNotice(
+	target: ReplyTarget,
+	copy: Record<WhatsAppIdentityResolution["domain"], string>,
+): Promise<void> {
+	// The turn ref is single-use for delivery, so the notice needs its own.
+	const outcome = await sendReply(
+		target,
+		copy[target.identity.domain],
+		`${target.turn.ref}:notice`,
+	);
+	logWhatsAppInboundReplyOutcome(
+		logger,
+		outcome.kind === "reply_sent" ? { kind: "notice_sent" } : outcome,
+	);
 }
 
 function resolveOptions(options: WhatsAppInboundBridgeHttpOptions | undefined):
@@ -535,9 +593,7 @@ function cl1Failure(result: Extract<WhatsAppInboundCl1Result, { ok: false }>) {
 			: result.code === "whatsapp_inbound_sender_unlinked" ||
 					result.code === "whatsapp_inbound_group_unsupported"
 				? 403
-				: result.code === "whatsapp_inbound_cursor_untrusted"
-					? 409
-					: 400;
+				: 400;
 	return failure(status, result.code, result.reason, result.retryable);
 }
 

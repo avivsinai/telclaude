@@ -55,6 +55,10 @@ const INBOUND_SECRET = process.env.TELCLAUDE_WHATSAPP_INBOUND_SECRET?.trim();
 const BRIDGE_SECRET = process.env.TELCLAUDE_WHATSAPP_BRIDGE_SECRET?.trim();
 const MAX_BODY_BYTES = 30 * 1024 * 1024;
 export const WHATSAPP_INBOUND_FORWARD_TIMEOUT_MS = 30_000;
+// The relay refuses a signed event that is older than 5 minutes, and the last attempt needs its time.
+const WHATSAPP_INBOUND_RETRY_WINDOW_MS = 5 * 60 * 1000 - WHATSAPP_INBOUND_FORWARD_TIMEOUT_MS;
+// Base64 in a JSON body: 22 MiB of media fits the relay's 30 MiB body limit.
+const MAX_INBOUND_MEDIA_BYTES = 22 * 1024 * 1024;
 
 export type WhatsAppBridgeBaileysSender = {
 	sendMessage(
@@ -111,7 +115,7 @@ type BridgeStatus = {
 	inboundForwardingConfigured: boolean;
 };
 
-class WhatsAppBridgeRuntime {
+export class WhatsAppBridgeRuntime {
 	private socket: BaileysSocket | null = null;
 	private starting: Promise<void> | null = null;
 	private shutdownPromise: Promise<void> | null = null;
@@ -456,6 +460,15 @@ class WhatsAppBridgeRuntime {
 			return;
 		}
 
+		const content = {
+			...extractText(message.message),
+			...(await extractAttachments(api, message)),
+		};
+		if (!content.text && content.attachments.length === 0 && !content.contentUndelivered) {
+			logWhatsAppInboundForwardOutcome(logger, { kind: "skipped", reason: "no_content" });
+			return;
+		}
+
 		const receivedAtMs = Date.now();
 		const relayConversationId = identity.conversationKey;
 		const eventPayload: WhatsAppInboundBridgeEvent = {
@@ -466,8 +479,7 @@ class WhatsAppBridgeRuntime {
 			chatKind,
 			senderAddressRef: identity.senderAddressRef,
 			conversationKey: relayConversationId,
-			...extractText(message.message),
-			attachments: await extractAttachments(api, message),
+			...content,
 			receivedAtMs,
 		};
 
@@ -490,6 +502,7 @@ class WhatsAppBridgeRuntime {
 				{
 					timeoutMs: WHATSAPP_INBOUND_FORWARD_TIMEOUT_MS,
 					signal: this.inboundForwardAbortController.signal,
+					deadlineMs: receivedAtMs + WHATSAPP_INBOUND_RETRY_WINDOW_MS,
 					onRetry: ({ attempt, delayMs, status }) =>
 						logWhatsAppInboundForwardOutcome(logger, {
 							kind: "retrying",
@@ -778,12 +791,23 @@ function extractTextValue(message: unknown): string | undefined {
 	return undefined;
 }
 
-async function extractAttachments(
-	api: BaileysApi,
-	message: unknown,
-): Promise<WhatsAppInboundBridgeEvent["attachments"]> {
-	const mediaType = mediaTypeForMessage(isRecord(message) ? message.message : undefined);
-	if (!mediaType || !api.downloadMediaMessage) return [];
+type InboundAttachments = Pick<WhatsAppInboundBridgeEvent, "attachments" | "contentUndelivered">;
+
+const UNDELIVERED: InboundAttachments = { attachments: [], contentUndelivered: true };
+
+async function extractAttachments(api: BaileysApi, message: unknown): Promise<InboundAttachments> {
+	const content = unwrapMessage(isRecord(message) ? message.message : undefined);
+	if (!isRecord(content)) return { attachments: [] };
+	if (UNREADABLE_CONTENT_KEYS.some((key) => isRecord(content[key]))) return UNDELIVERED;
+	const media = MEDIA_CONTENT_KEYS.map((key) => content[key]).find(isRecord);
+	if (!media) return { attachments: [] };
+	if (
+		typeof media.mimetype !== "string" ||
+		!api.downloadMediaMessage ||
+		Number(media.fileLength ?? 0) > MAX_INBOUND_MEDIA_BYTES
+	) {
+		return UNDELIVERED;
+	}
 	try {
 		const downloaded = await api.downloadMediaMessage(
 			message,
@@ -792,29 +816,33 @@ async function extractAttachments(
 			{ logger: pino({ level: "silent" }) },
 		);
 		const bytes = Buffer.from(downloaded);
-		if (bytes.byteLength === 0) return [];
-		return [{ mediaType, bytesBase64: bytes.toString("base64"), scanState: "pending" }];
+		if (bytes.byteLength === 0 || bytes.byteLength > MAX_INBOUND_MEDIA_BYTES) return UNDELIVERED;
+		return {
+			attachments: [
+				{ mediaType: media.mimetype, bytesBase64: bytes.toString("base64"), scanState: "pending" },
+			],
+		};
 	} catch (err) {
-		logger.warn({ err: errorMessage(err) }, "media download failed; forwarding text only");
-		return [];
+		logger.warn({ err: errorMessage(err) }, "media download failed");
+		return UNDELIVERED;
 	}
 }
 
-function mediaTypeForMessage(message: unknown): string | null {
-	const unwrapped = unwrapMessage(message);
-	if (!isRecord(unwrapped)) return null;
-	for (const key of [
-		"imageMessage",
-		"videoMessage",
-		"audioMessage",
-		"documentMessage",
-		"stickerMessage",
-	]) {
-		const entry = unwrapped[key];
-		if (isRecord(entry) && typeof entry.mimetype === "string") return entry.mimetype;
-	}
-	return null;
-}
+const MEDIA_CONTENT_KEYS = [
+	"imageMessage",
+	"videoMessage",
+	"audioMessage",
+	"documentMessage",
+	"stickerMessage",
+];
+
+const UNREADABLE_CONTENT_KEYS = [
+	"locationMessage",
+	"liveLocationMessage",
+	"contactMessage",
+	"contactsArrayMessage",
+	"ptvMessage",
+];
 
 function unwrapMessage(message: unknown): unknown {
 	if (!isRecord(message)) return message;
