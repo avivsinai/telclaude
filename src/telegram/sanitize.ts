@@ -73,6 +73,8 @@ export function cutMessage(
 	let open: { indent: string; fence: string; language: string } | null = null;
 	for (const [, indent, fence, info] of head.matchAll(/^([ \t]*)(`{3,}|~{3,})(.*)$/gm)) {
 		if (!open) {
+			// A line like ```npm install``` is inline code, not an opening fence.
+			if (fence[0] === "`" && info.includes("`")) continue;
 			open = { indent, fence, language: info.trim().split(/\s/)[0] };
 		} else if (fence.startsWith(open.fence) && !info.trim()) {
 			open = null;
@@ -81,7 +83,7 @@ export function cutMessage(
 	if (!open) return { head, cut, reopen: "" };
 
 	// Only the closing fence is left of the block: keep it in this message.
-	const closing = /^\s*(`{3,}|~{3,})[ \t]*(?:\n|$)/.exec(text.slice(cut));
+	const closing = /^\s{0,8}(`{3,}|~{3,})[ \t]*(?:\n|$)/.exec(text.slice(cut));
 	if (closing?.[1].startsWith(open.fence)) {
 		const end = cut + closing[0].length;
 		return { head: text.slice(0, end), cut: end, reopen: "" };
