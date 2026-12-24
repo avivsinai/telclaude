@@ -57,7 +57,12 @@ const editedPolicy = {
 	},
 };
 
-const writeJson = (file: string, value: unknown) => fs.writeFileSync(file, JSON.stringify(value));
+// Explicit mtimes: two writes can fall in one tick of a coarse filesystem clock.
+let mtime = 1_700_000_000;
+const writeJson = (file: string, value: unknown) => {
+	fs.writeFileSync(file, JSON.stringify(value));
+	fs.utimesSync(file, ++mtime, mtime);
+};
 const readJson = (file: string) => JSON.parse(fs.readFileSync(file, "utf8"));
 
 async function network(...args: string[]): Promise<void> {

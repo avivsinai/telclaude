@@ -1002,9 +1002,8 @@ export type WebConfig = z.infer<typeof WebConfigSchema>;
 
 let cachedConfig: TelclaudeConfig | null = null;
 let configMtime: number | null = null;
-// ctime, not mtime: a chmod or chown that makes an overlay readable again must reload it.
-let runtimeCtime: number | null = null;
-let privateCtime: number | null = null;
+let runtimeStamp: string | null = null;
+let privateStamp: string | null = null;
 let cachedConfigPath: string | null = null;
 // Overlays of the last config that loaded, by path. resetConfigCache() keeps them, because
 // overlay writes in a running relay call it.
@@ -1084,6 +1083,11 @@ function safeStat(filePath: string): fs.Stats | null {
 	}
 }
 
+/** Includes ctime, so that a chmod or chown that makes an overlay readable again reloads it. */
+function overlayStamp(stat: fs.Stats | null): string | null {
+	return stat && `${stat.mtimeMs}:${stat.ctimeMs}`;
+}
+
 /**
  * Load and parse the configuration file.
  * Uses resolveConfigPath() to determine the config file location.
@@ -1115,8 +1119,8 @@ export function loadConfig(): TelclaudeConfig {
 			cachedConfig &&
 			cachedConfigPath === configPath &&
 			configMtime === (stat?.mtimeMs ?? null) &&
-			runtimeCtime === (rStat?.ctimeMs ?? null) &&
-			privateCtime === (pStat?.ctimeMs ?? null)
+			runtimeStamp === overlayStamp(rStat) &&
+			privateStamp === overlayStamp(pStat)
 		) {
 			return cachedConfig;
 		}
@@ -1138,8 +1142,8 @@ export function loadConfig(): TelclaudeConfig {
 
 		cachedConfig = validated;
 		configMtime = stat?.mtimeMs ?? null;
-		runtimeCtime = rStat?.ctimeMs ?? null;
-		privateCtime = pStat?.ctimeMs ?? null;
+		runtimeStamp = overlayStamp(rStat);
+		privateStamp = overlayStamp(pStat);
 		cachedConfigPath = configPath;
 		lastGoodOverlays = new Map([[runtimeConfigPath, runtimeOverlay]]);
 		if (privateConfigPath) lastGoodOverlays.set(privateConfigPath, privateOverlay);
@@ -1174,8 +1178,8 @@ export function getConfigPath(): string {
 export function resetConfigCache() {
 	cachedConfig = null;
 	configMtime = null;
-	runtimeCtime = null;
-	privateCtime = null;
+	runtimeStamp = null;
+	privateStamp = null;
 	cachedConfigPath = null;
 }
 

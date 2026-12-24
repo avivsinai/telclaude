@@ -827,25 +827,31 @@ describe("config split (TELCLAUDE_PRIVATE_CONFIG)", () => {
 	});
 
 	it("keeps the last good private config on a hot reload and still applies policy edits", () => {
+		// Explicit mtimes: two writes can fall in one tick of a coarse filesystem clock.
+		let mtime = 1_700_000_000;
+		const write = (file: string, content: string) => {
+			fs.writeFileSync(file, content);
+			fs.utimesSync(file, ++mtime, mtime);
+		};
 		setConfigPath(configPath());
-		fs.writeFileSync(configPath(), JSON.stringify({ householdEmergency: { enabled: true } }));
-		fs.writeFileSync(privateConfigPath(), '{"telegram": {"allowedChats": [1]}}');
+		write(configPath(), JSON.stringify({ householdEmergency: { enabled: true } }));
+		write(privateConfigPath(), '{"telegram": {"allowedChats": [1]}}');
 		process.env.TELCLAUDE_PRIVATE_CONFIG = privateConfigPath();
 		expect(loadConfig().telegram.allowedChats).toEqual([1]);
 
 		const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
 		try {
-			fs.writeFileSync(privateConfigPath(), '{"telegram": {"allowedChats": [1]}');
+			write(privateConfigPath(), '{"telegram": {"allowedChats": [1]}');
 			expect(loadConfig().telegram.allowedChats).toEqual([1]);
 			loadConfig();
 			expect(errorLog).toHaveBeenCalledTimes(1);
 			expect(errorLog.mock.calls[0][0]).toContain(privateConfigPath());
 
-			fs.writeFileSync(configPath(), JSON.stringify({ householdEmergency: { enabled: false } }));
+			write(configPath(), JSON.stringify({ householdEmergency: { enabled: false } }));
 			expect(loadConfig().householdEmergency.enabled).toBe(false);
 			expect(loadConfig().telegram.allowedChats).toEqual([1]);
 
-			fs.writeFileSync(privateConfigPath(), '{"telegram": {"allowedChats": [2]}}');
+			write(privateConfigPath(), '{"telegram": {"allowedChats": [2]}}');
 			expect(loadConfig().telegram.allowedChats).toEqual([2]);
 		} finally {
 			errorLog.mockRestore();
