@@ -609,6 +609,36 @@ describe("Hermes private runtime seam", () => {
 		expect(sessions.get("tg:123", "ops")).toBeNull();
 	});
 
+	it("sends the caller's session id after a failed first turn", async () => {
+		const sessions = new HermesSessionMap();
+		const sent: string[] = [];
+		const runtime: HermesRuntimeAdapter = {
+			run: async function* (request) {
+				const hermesSessionId = request.resumeHermesSessionId ?? request.telclaudeSessionId;
+				sent.push(hermesSessionId);
+				yield { type: "session", hermesSessionId };
+				yield { type: "done", response: "", success: sent.length > 1 };
+			},
+		};
+
+		// A failed first turn is not saved, so the next turn is new again, with its own id.
+		for (const [telclaudeSessionId, isNewSession] of [
+			["session-a", true],
+			["session-b", true],
+			["session-b", false],
+		] as const) {
+			await collect(
+				executeHermesPrivateRuntime({
+					runtime,
+					sessions,
+					request: baseRequest({ telclaudeSessionId, isNewSession }),
+				}),
+			);
+		}
+
+		expect(sent).toEqual(["session-a", "session-b", "session-b"]);
+	});
+
 	it("reports runtime failures as a failed done chunk", async () => {
 		const runtime: HermesRuntimeAdapter = {
 			run: async function* () {
