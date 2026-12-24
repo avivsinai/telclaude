@@ -2317,7 +2317,7 @@ export async function monitorTelegramProvider(
 			});
 
 			// Periodic cleanup of expired entries in SQLite
-			// cleanupExpired() handles approvals, linkCodes, rateLimits, totpSessions, adminClaims
+			// cleanupExpired() handles approvals, linkCodes, totpSessions, adminClaims
 			const cleanupInterval = setInterval(() => {
 				cleanupExpired();
 				runManagedSkillHousekeeping("periodic");
