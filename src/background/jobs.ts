@@ -237,6 +237,25 @@ export function listJobs(filter: ListJobsFilter = {}): BackgroundJob[] {
 }
 
 /**
+ * One cron job never runs twice at the same time. A cron run whose target is
+ * busy stays queued, because a claim now would only end in "already running".
+ */
+const CRON_TARGET_IS_FREE = `NOT (
+	json_extract(background_jobs.payload_json, '$.kind') = 'cron-run' AND (
+		EXISTS (
+			SELECT 1 FROM cron_jobs
+			WHERE id = json_extract(background_jobs.payload_json, '$.jobId') AND running = 1
+		) OR EXISTS (
+			SELECT 1 FROM background_jobs other
+			WHERE other.status = 'running'
+			  AND json_extract(other.payload_json, '$.kind') = 'cron-run'
+			  AND json_extract(other.payload_json, '$.jobId') =
+			      json_extract(background_jobs.payload_json, '$.jobId')
+		)
+	)
+)`;
+
+/**
  * Claim up to `limit` queued jobs by transitioning them to `running` atomically.
  * Sets `started_at` so the runner can enforce timeouts.
  */
@@ -247,7 +266,7 @@ export function claimQueuedJobs(nowMs = Date.now(), limit = 5): BackgroundJob[] 
 		const rows = db
 			.prepare(
 				`SELECT * FROM background_jobs
-				 WHERE status = 'queued'
+				 WHERE status = 'queued' AND ${CRON_TARGET_IS_FREE}
 				 ORDER BY created_at ASC
 				 LIMIT ?`,
 			)
@@ -258,7 +277,7 @@ export function claimQueuedJobs(nowMs = Date.now(), limit = 5): BackgroundJob[] 
 		const claimStmt = db.prepare(
 			`UPDATE background_jobs
 			 SET status = 'running', started_at = ?
-			 WHERE id = ? AND status = 'queued'`,
+			 WHERE id = ? AND status = 'queued' AND ${CRON_TARGET_IS_FREE}`,
 		);
 		const claimed: BackgroundJob[] = [];
 		for (const row of rows) {

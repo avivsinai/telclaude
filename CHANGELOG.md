@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A page that repeats a JWT, connection-string or GCP key prefix no longer blocks the relay for seconds.
 - Household reminders: a reminder stays active while a change or cancel question is open. An unanswered question expires after 10 minutes and no longer blocks new questions or the answer to a media confirmation. At the first start, reminders that were paused this way become active again; one whose time has passed is marked as failed and reported.
 - Scheduled tasks: an early `cron run` no longer cancels the scheduled run of a one-shot job. A one-shot prompt is started up to three times when the agent runtime cannot be reached. A prompt or heartbeat run that a relay restart interrupted is recorded as "result unknown" and is not run again on its own. A failed one-shot job, a household reminder that could not be sent and an interrupted run now send an alert.
+- Webhooks: a trigger that arrives while its cron job runs waits in the queue and runs next. Before, it was accepted with 202 and then dropped.
 
 ## [0.11.0] - 2026-12-21
 ### Changed
