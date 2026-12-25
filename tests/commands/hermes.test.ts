@@ -44,7 +44,7 @@ import {
 	SERVED_MCP_REQUIRED_PROPERTY_NAMES,
 } from "../../src/hermes/served-mcp-containment.js";
 import { installSkillFromDir } from "../../src/hermes/skills-catalog.js";
-import { buildInternalResponseProof, generateKeyPair } from "../../src/internal-auth.js";
+import { generateKeyPair } from "../../src/internal-auth.js";
 import { verifyOpenAiCodexPeerBoundProxyToken } from "../../src/relay/openai-codex-proxy.js";
 import {
 	type OpenAiCodexRelayProof,
@@ -52,7 +52,6 @@ import {
 	openAiCodexRelayProofTokenSha256,
 	signOpenAiCodexRelayProof,
 } from "../../src/relay/openai-codex-relay-proof.js";
-import { shutdownTokenClient } from "../../src/relay/rpc-auth-client.js";
 
 const hermesPin = { version: "0.15.1" };
 const CLI_HEADLESS_TEST_RELAY_IP = "10.88.93.10";
@@ -279,14 +278,6 @@ async function runHermesCommand(
 	}
 }
 
-function privateRuntimeSubcommands(): string[] {
-	const program = new Command();
-	registerHermesCommand(program);
-	const hermes = program.commands.find((command) => command.name() === "hermes");
-	const privateRuntime = hermes?.commands.find((command) => command.name() === "private-runtime");
-	return privateRuntime?.commands.map((command) => command.name()).sort() ?? [];
-}
-
 async function runHermesCommandWithEnv(
 	args: string[],
 	env: Record<string, string>,
@@ -355,30 +346,6 @@ function networkProbeRunReport() {
 		},
 		evidence,
 	};
-}
-
-function hermesRuntimeState() {
-	return {
-		ok: true,
-		effectiveMode: "hermes",
-		effectiveValue: "1",
-		controlMode: "hermes",
-		controlSource: "hermes-only",
-	};
-}
-
-function signedRuntimeStatePayload(
-	requestPath: string,
-	requestBody: string,
-	state: ReturnType<typeof hermesRuntimeState>,
-): string {
-	const unsignedBody = JSON.stringify(state);
-	return JSON.stringify({
-		...state,
-		relayProof: buildInternalResponseProof("POST", requestPath, requestBody, unsignedBody, {
-			scope: "operator",
-		}),
-	});
 }
 
 async function startProbeServer(
@@ -2938,55 +2905,6 @@ describe("Hermes wrapper foundation", () => {
 			status: "pass",
 			posture: "contained-internal",
 		});
-	});
-
-	it("observes private-runtime status through relay operator RPC without a mode setter", async () => {
-		const originalUrl = process.env.TELCLAUDE_CAPABILITIES_URL;
-		const originalOperatorPrivate = process.env.OPERATOR_RPC_AGENT_PRIVATE_KEY;
-		const originalOperatorPublic = process.env.OPERATOR_RPC_AGENT_PUBLIC_KEY;
-		const originalOperatorRelayPrivate = process.env.OPERATOR_RPC_RELAY_PRIVATE_KEY;
-		const originalOperatorRelayPublic = process.env.OPERATOR_RPC_RELAY_PUBLIC_KEY;
-		const keys = generateKeyPair();
-		const relayKeys = generateKeyPair();
-		const requests: string[] = [];
-		shutdownTokenClient();
-		const relay = await startProbeServer((req, res) => {
-			const requestPath = req.url?.split("?")[0] ?? "";
-			requests.push(requestPath);
-			res.setHeader("Content-Type", "application/json");
-			if (requestPath === "/v1/hermes.private-runtime.status") {
-				res.end(signedRuntimeStatePayload(requestPath, "{}", hermesRuntimeState()));
-				return;
-			}
-			res.statusCode = 404;
-			res.end(JSON.stringify({ error: `not found: ${requestPath}` }));
-		});
-		process.env.OPERATOR_RPC_AGENT_PRIVATE_KEY = keys.privateKey;
-		process.env.OPERATOR_RPC_AGENT_PUBLIC_KEY = keys.publicKey;
-		process.env.OPERATOR_RPC_RELAY_PRIVATE_KEY = relayKeys.privateKey;
-		process.env.OPERATOR_RPC_RELAY_PUBLIC_KEY = relayKeys.publicKey;
-		process.env.TELCLAUDE_CAPABILITIES_URL = new URL(relay.url).origin;
-		try {
-			const statusResult = await runHermesCommand([
-				"hermes",
-				"private-runtime",
-				"status",
-				"--json",
-			]);
-
-			expect(statusResult.exitCode, statusResult.stdout).toBe(0);
-			expect(JSON.parse(statusResult.stdout)).toMatchObject({ effectiveValue: "1" });
-			expect(privateRuntimeSubcommands()).toEqual(["status"]);
-			expect(requests).toEqual(["/v1/hermes.private-runtime.status"]);
-		} finally {
-			await relay.close();
-			shutdownTokenClient();
-			restoreEnv("TELCLAUDE_CAPABILITIES_URL", originalUrl);
-			restoreEnv("OPERATOR_RPC_AGENT_PRIVATE_KEY", originalOperatorPrivate);
-			restoreEnv("OPERATOR_RPC_AGENT_PUBLIC_KEY", originalOperatorPublic);
-			restoreEnv("OPERATOR_RPC_RELAY_PRIVATE_KEY", originalOperatorRelayPrivate);
-			restoreEnv("OPERATOR_RPC_RELAY_PUBLIC_KEY", originalOperatorRelayPublic);
-		}
 	});
 
 	it("fails network-probes when a direct provider connection succeeds", async () => {

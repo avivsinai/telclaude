@@ -413,7 +413,6 @@ All commands live under the `telclaude hermes` group; most accept `--json`. Prob
 | `telclaude hermes network-probes [--allow-run] [--posture <posture>]` | Run gated network isolation probes and write signed evidence |
 | `telclaude hermes compat-lock --dry-run [--pin <pin>]` | Generate a Hermes compatibility lockfile draft |
 | `telclaude hermes verify-live` | Run the live canary across the contained runtime, live MCP, and providers |
-| `telclaude hermes private-runtime status` | Show the relay-observed private-runtime state |
 | `telclaude hermes live-mcp probe-tokens` | Issue served-MCP containment probe tokens through the relay admin socket |
 | `telclaude dev doctor` | Includes advisory Hermes connector readiness for Google, web fetch/search, and WhatsApp |
 
