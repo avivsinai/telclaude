@@ -339,6 +339,176 @@ describe("WhatsApp auth store open and migration", () => {
 });
 
 /**
+ * Round-3 review findings (claude): after the atomic rename to
+ * `auth.sqlite3` the database is the truth.
+ *
+ * - A failed archive is a warning: the boot continues on SQLite, and the
+ *   archive is retried on the next boot whenever database and legacy folder
+ *   coexist (this also covers a kill between the rename and the archive).
+ * - A failed reopen of the renamed database is a hard error: a multi-file
+ *   fall back would create an empty `auth/` and silently re-pair.
+ */
+describe("WhatsApp auth store post-rename durability (round 3)", () => {
+	let tempDir: string;
+
+	beforeEach(() => {
+		tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "tc-wa-r3-"));
+	});
+
+	afterEach(() => {
+		fs.rmSync(tempDir, { recursive: true, force: true });
+	});
+
+	it("continues on SQLite when the archive fails after the rename, and the next boot retries", async () => {
+		const api = await realBaileysApi();
+		const layout = whatsAppAuthLayout(tempDir);
+		const seed = await seedLegacyStore(api, layout.legacyDir);
+
+		// Block the archive: a non-empty `auth.migrated-*` directory at the
+		// target path makes the rename fail (ENOTEMPTY).
+		const blockedArchive = path.join(tempDir, "auth.migrated-2026-12-25T10-00-00-000Z");
+		fs.mkdirSync(blockedArchive);
+		fs.writeFileSync(path.join(blockedArchive, "keep-me.txt"), "blocker");
+
+		const boot1 = await openWhatsAppAuthState({
+			dataDir: tempDir,
+			api,
+			now: () => new Date("2026-12-25T10:00:00.000Z"),
+		});
+		try {
+			// The rename happened, so the boot continues on SQLite — not the
+			// stale multi-file store, and no error.
+			expect(boot1.kind).toBe("sqlite");
+			expect(fs.existsSync(layout.dbPath)).toBe(true);
+			// The legacy folder is still in place: the archive is pending.
+			expect(fs.existsSync(path.join(layout.legacyDir, "creds.json"))).toBe(true);
+			expect(readCredsMarker(tempDir)).toBe(seed.credsMarker);
+
+			// Writes land in the database (the truth), not the legacy store.
+			(boot1.state.creds as Record<string, unknown>).advSecretKey = "boot1-write";
+			await boot1.saveCreds();
+		} finally {
+			boot1.close();
+		}
+
+		// Boot 2: database and legacy folder coexist → the archive is retried
+		// best-effort. The retry stamps with the current time, so it succeeds
+		// (the blocked directory has a different stamp); the boot-1 write is
+		// read back from the database either way — the truth survived.
+		const boot2 = await openWhatsAppAuthState({ dataDir: tempDir, api });
+		try {
+			expect(boot2.kind).toBe("sqlite");
+			expect(readCredsMarker(tempDir)).toBe("boot1-write");
+		} finally {
+			boot2.close();
+		}
+		// The retry archived the legacy folder next to the blocked directory.
+		expect(fs.existsSync(path.join(layout.legacyDir, "creds.json"))).toBe(false);
+		const archives = fs
+			.readdirSync(tempDir)
+			.filter((entry) => entry.startsWith("auth.migrated-"));
+		expect(archives).toHaveLength(2);
+		// The pre-existing blocker directory was not touched or replaced.
+		expect(fs.readFileSync(path.join(blockedArchive, "keep-me.txt"), "utf8")).toBe("blocker");
+	});
+
+	it("refuses to start when the renamed database cannot be reopened", async () => {
+		const api = await realBaileysApi();
+		const layout = whatsAppAuthLayout(tempDir);
+		await seedLegacyStore(api, layout.legacyDir);
+
+		// The first SQLite open is the temporary migration database (succeeds);
+		// the second is the post-rename `auth.sqlite3` (fails, e.g. disk full).
+		let sqliteOpens = 0;
+		const failingApi: WhatsAppAuthStoreApi = {
+			...api,
+			useSqliteAuthState: async (options: { readonly dbPath: string }) => {
+				sqliteOpens += 1;
+				if (sqliteOpens >= 2) {
+					throw new Error("SQLITE_FULL: cannot open auth.sqlite3");
+				}
+				return api.useSqliteAuthState(options);
+			},
+		};
+
+		// A hard error, never a multi-file store that would silently re-pair.
+		const err = await openWhatsAppAuthState({ dataDir: tempDir, api: failingApi }).catch(
+			(captured: unknown) => captured,
+		);
+		expect(err).toBeInstanceOf(WhatsAppAuthStoreUnusableError);
+		expect((err as WhatsAppAuthStoreUnusableError).message).toContain("auth.sqlite3");
+
+		// The renamed database is intact and holds the migrated login; no
+		// empty `auth/` was created over the legacy store.
+		expect(fs.existsSync(layout.dbPath)).toBe(true);
+		expect(readCredsMarker(tempDir)).toBeTruthy();
+		expect(fs.existsSync(path.join(layout.legacyDir, "creds.json"))).toBe(false);
+		// The legacy folder was archived before the failed reopen.
+		const archives = fs
+			.readdirSync(tempDir)
+			.filter((entry) => entry.startsWith("auth.migrated-"));
+		expect(archives).toHaveLength(1);
+	});
+
+	it("reports archive-pending and leaves the legacy folder in place when the archive is blocked", async () => {
+		const api = await realBaileysApi();
+		const layout = whatsAppAuthLayout(tempDir);
+		const seed = await seedLegacyStore(api, layout.legacyDir);
+
+		const blockedArchive = path.join(tempDir, "auth.migrated-2026-12-25T10-00-00-000Z");
+		fs.mkdirSync(blockedArchive);
+		fs.writeFileSync(path.join(blockedArchive, "keep-me.txt"), "blocker");
+
+		const outcome = await migrateLegacyAuthStateToSqlite({
+			layout,
+			api,
+			now: () => new Date("2026-12-25T10:00:00.000Z"),
+		});
+		expect(outcome.kind).toBe("archive-pending");
+		expect(outcome.result.verified).toBe(true);
+		// The database is the truth: renamed into place with the migrated
+		// login, and the legacy folder stays for the next boot's retry.
+		expect(fs.existsSync(layout.dbPath)).toBe(true);
+		expect(fs.existsSync(layout.migratingPath)).toBe(false);
+		expect(readCredsMarker(tempDir)).toBe(seed.credsMarker);
+		expect(fs.existsSync(path.join(layout.legacyDir, "creds.json"))).toBe(true);
+		expect(fs.readFileSync(path.join(blockedArchive, "keep-me.txt"), "utf8")).toBe("blocker");
+	});
+
+	it("keeps booting on SQLite when the next boot's archive retry is still blocked", async () => {
+		const api = await realBaileysApi();
+		const layout = whatsAppAuthLayout(tempDir);
+		await seedLegacyStore(api, layout.legacyDir);
+
+		// Both boots stamp the same blocked archive path, so the migration's
+		// archive and the coexistence retry both fail: the boots must continue
+		// on SQLite (a naive implementation throws and kills the boot).
+		const blockedArchive = path.join(tempDir, "auth.migrated-2026-12-25T10-00-00-000Z");
+		fs.mkdirSync(blockedArchive);
+		// A file inside makes the rename fail (ENOTEMPTY); an empty directory
+		// would be replaced by the rename.
+		fs.writeFileSync(path.join(blockedArchive, "keep-me.txt"), "blocker");
+		const now = () => new Date("2026-12-25T10:00:00.000Z");
+
+		const boot1 = await openWhatsAppAuthState({ dataDir: tempDir, api, now });
+		boot1.close();
+		expect(fs.existsSync(layout.dbPath)).toBe(true);
+		expect(fs.existsSync(path.join(layout.legacyDir, "creds.json"))).toBe(true);
+
+		const boot2 = await openWhatsAppAuthState({ dataDir: tempDir, api, now });
+		try {
+			expect(boot2.kind).toBe("sqlite");
+			expect(readCredsMarker(tempDir)).toBeTruthy();
+		} finally {
+			boot2.close();
+		}
+		// The legacy folder is still pending archive, untouched by the retry.
+		expect(fs.existsSync(path.join(layout.legacyDir, "creds.json"))).toBe(true);
+		expect(fs.readFileSync(path.join(blockedArchive, "keep-me.txt"), "utf8")).toBe("blocker");
+	});
+});
+
+/**
  * Crash safety for the migration: a SIGKILL at any point must not destroy the
  * login. The child process runs the real migration against a large legacy
  * store; the parent kills it while the temporary `auth.sqlite3.migrating`

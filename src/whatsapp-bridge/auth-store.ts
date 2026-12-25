@@ -21,11 +21,15 @@ import path from "node:path";
  * 3. archives the multi-file folder to `<dataDir>/auth.migrated-<UTC stamp>`
  *    after the rename instead of deleting it — the live WhatsApp login is
  *    never destroyed by automation, and growth stays bounded because
- *    migration runs once per folder;
+ *    migration runs once per folder. After the rename the database is the
+ *    truth: a failed archive is a warning (the boot continues on SQLite and
+ *    the next boot retries the archive whenever database and legacy folder
+ *    coexist, which also covers a kill between rename and archive);
  * 4. falls back to the multi-file store for the current run when the SQLite
  *    store cannot be opened or the migration cannot be verified, but only
- *    while a legacy `creds.json` exists to fall back to; with the legacy
- *    folder already archived it fails closed
+ *    while a legacy `creds.json` exists to fall back to and no rename has
+ *    happened yet; with the legacy folder already archived — or the database
+ *    renamed into place — it fails closed
  *    ({@link WhatsAppAuthStoreUnusableError}) instead of silently re-pairing.
  */
 
@@ -234,11 +238,15 @@ function removeMigratingFiles(layout: WhatsAppAuthLayout): void {
  */
 function hardenSqliteFilePermissions(layout: WhatsAppAuthLayout): void {
 	for (const file of [layout.dbPath, layout.walPath, layout.shmPath]) {
-		try {
-			fs.chmodSync(file, 0o600);
-		} catch {
-			// WAL/SHM may not exist yet; best-effort
-		}
+		hardenFilePermissions(file);
+	}
+}
+
+function hardenFilePermissions(file: string): void {
+	try {
+		fs.chmodSync(file, 0o600);
+	} catch {
+		// WAL/SHM may not exist yet; best-effort
 	}
 }
 
@@ -290,6 +298,17 @@ export type WhatsAppAuthMigrationOutcome =
 			readonly result: WhatsAppMigrateAuthStateResult;
 	  }
 	| {
+			/**
+			 * The verified database was renamed into place but archiving the
+			 * legacy folder failed (e.g. the target archive directory already
+			 * exists). The database is the truth: the boot continues on
+			 * SQLite and the next boot retries the archive whenever database
+			 * and legacy folder coexist.
+			 */
+			readonly kind: "archive-pending";
+			readonly result: WhatsAppMigrateAuthStateResult;
+	  }
+	| {
 			readonly kind: "not-verified";
 			readonly result: WhatsAppMigrateAuthStateResult;
 	  };
@@ -321,8 +340,13 @@ export async function migrateLegacyAuthStateToSqlite(options: {
 
 	const legacy = await api.useMultiFileAuthState(layout.legacyDir);
 	const sqlite = await api.useSqliteAuthState({ dbPath: layout.migratingPath });
+	// The temp database holds live login material from the moment it is
+	// created: restrict it to the owner immediately instead of waiting for
+	// the rename to harden the final path.
+	hardenFilePermissions(layout.migratingPath);
+	let result: WhatsAppMigrateAuthStateResult;
 	try {
-		const result = await api.migrateAuthState({ from: legacy.state, to: sqlite.state, logger });
+		result = await api.migrateAuthState({ from: legacy.state, to: sqlite.state, logger });
 		if (!result.verified) {
 			logger?.warn(
 				{ warnings: result.warnings },
@@ -354,12 +378,6 @@ export async function migrateLegacyAuthStateToSqlite(options: {
 		// `auth.sqlite3`; a crash after it leaves a complete one.
 		fs.renameSync(layout.migratingPath, layout.dbPath);
 		hardenSqliteFilePermissions(layout);
-		const archiveDir = archiveLegacyDir(layout.legacyDir, now());
-		logger?.info(
-			{ archiveDir, counts: result.counts },
-			"WhatsApp auth migrated to SQLite; legacy folder archived",
-		);
-		return { kind: "migrated", archiveDir, result };
 	} catch (err) {
 		// A partial destination must not shadow the legacy store on the next
 		// boot: remove the temp database so migration retries from a clean
@@ -372,6 +390,38 @@ export async function migrateLegacyAuthStateToSqlite(options: {
 		removeMigratingFiles(layout);
 		throw err;
 	}
+	// After the rename the database is the truth: a failed archive is a
+	// warning, not a boot failure. The legacy folder stays in place and the
+	// next boot retries the archive whenever database and legacy folder
+	// coexist, which also covers a kill between the rename and the archive.
+	try {
+		const archiveDir = archiveLegacyDir(layout.legacyDir, now());
+		logger?.info(
+			{ archiveDir, counts: result.counts },
+			"WhatsApp auth migrated to SQLite; legacy folder archived",
+		);
+		return { kind: "migrated", archiveDir, result };
+	} catch (err) {
+		logger?.warn(
+			{
+				err: err instanceof Error ? err.message : String(err),
+				counts: result.counts,
+			},
+			"WhatsApp auth migrated to SQLite but archiving the legacy folder failed; continuing on SQLite, retrying the archive on the next boot",
+		);
+		return { kind: "archive-pending", result };
+	}
+}
+
+/**
+ * Restore hint for a lost login: name the newest `auth.migrated-*` archive
+ * when one exists, so an operator knows where the previous login lives.
+ */
+function describeNewestArchive(dataDir: string): string {
+	const archiveDir = newestMigratedArchive(dataDir);
+	return archiveDir
+		? `Restore the previous login from ${archiveDir} (multi-file store) or re-pair explicitly.`
+		: "No auth.migrated-* archive was found; re-pair explicitly.";
 }
 
 /**
@@ -383,11 +433,8 @@ export async function migrateLegacyAuthStateToSqlite(options: {
  */
 function failClosedWhatsAppAuthStore(layout: WhatsAppAuthLayout): WhatsAppAuthStoreUnusableError {
 	const archiveDir = newestMigratedArchive(layout.dataDir);
-	const restoreHint = archiveDir
-		? `Restore the previous login from ${archiveDir} (multi-file store) or re-pair explicitly.`
-		: "No auth.migrated-* archive was found; re-pair explicitly.";
 	return new WhatsAppAuthStoreUnusableError(
-		`WhatsApp auth database at ${layout.dbPath} is unusable and no legacy auth/creds.json exists to fall back to; refusing to start a fresh store that would silently re-pair. ${restoreHint}`,
+		`WhatsApp auth database at ${layout.dbPath} is unusable and no legacy auth/creds.json exists to fall back to; refusing to start a fresh store that would silently re-pair. ${describeNewestArchive(layout.dataDir)}`,
 		archiveDir,
 	);
 }
@@ -399,9 +446,14 @@ function failClosedWhatsAppAuthStore(layout: WhatsAppAuthLayout): WhatsAppAuthSt
  * - First boot after this change: a legacy `<dataDir>/auth` folder with a
  *   parsable creds.json is migrated once (see
  *   {@link migrateLegacyAuthStateToSqlite}) and archived.
+ * - After the rename the database is the truth: a failed archive is a warning
+ *   (the boot continues on SQLite; the archive is retried on the next boot),
+ *   and a failed reopen of the renamed database is a hard error — never a
+ *   fall back to multi-file, which would create an empty `auth/` and silently
+ *   re-pair.
  * - Fallback: when the SQLite store cannot be opened or the migration cannot
- *   be verified, the multi-file store is used for this run and the failure is
- *   logged loudly; the next boot retries the migration.
+ *   be verified *before* any rename, the multi-file store is used for this run
+ *   and the failure is logged loudly; the next boot retries the migration.
  * - Fail closed: when the database exists but is unusable and no legacy
  *   creds.json exists (the legacy folder was already archived), a
  *   {@link WhatsAppAuthStoreUnusableError} naming the newest
@@ -434,6 +486,7 @@ export async function openWhatsAppAuthState(options: {
 	});
 
 	if (decision.kind === "migrate") {
+		let renamed = false;
 		try {
 			const outcome = await migrateLegacyAuthStateToSqlite({
 				layout,
@@ -441,15 +494,28 @@ export async function openWhatsAppAuthState(options: {
 				logger,
 				...(options.now ? { now: options.now } : {}),
 			});
-			if (outcome.kind === "migrated") {
-				const sqlite = await api.useSqliteAuthState({ dbPath: layout.dbPath });
-				hardenSqliteFilePermissions(layout);
-				return {
-					kind: "sqlite",
-					state: sqlite.state,
-					saveCreds: sqlite.saveCreds,
-					close: sqlite.close,
-				};
+			// The rename is the point of no return: from here the database is
+			// the truth, so a failed reopen is a hard error (a multi-file
+			// fall back would open an empty store and silently re-pair).
+			renamed = outcome.kind !== "not-verified";
+			if (renamed) {
+				try {
+					const sqlite = await api.useSqliteAuthState({ dbPath: layout.dbPath });
+					hardenSqliteFilePermissions(layout);
+					return {
+						kind: "sqlite",
+						state: sqlite.state,
+						saveCreds: sqlite.saveCreds,
+						close: sqlite.close,
+					};
+				} catch (err) {
+					throw new WhatsAppAuthStoreUnusableError(
+						`WhatsApp auth database was migrated to ${layout.dbPath} but cannot be opened (${
+							err instanceof Error ? err.message : String(err)
+						}); the legacy folder was already migrated, so refusing to start a fresh store that would silently re-pair. ${describeNewestArchive(layout.dataDir)}`,
+						newestMigratedArchive(layout.dataDir),
+					);
+				}
 			}
 			// Unverified: drop the partial database so the multi-file store
 			// stays authoritative and the next boot retries.
@@ -458,9 +524,33 @@ export async function openWhatsAppAuthState(options: {
 				"WhatsApp auth migration unverified; running on the multi-file auth store for this boot",
 			);
 		} catch (err) {
+			if (err instanceof WhatsAppAuthStoreUnusableError) throw err;
+			if (renamed) throw err;
 			logger?.warn(
 				{ err: err instanceof Error ? err.message : String(err) },
 				"WhatsApp auth migration failed; running on the multi-file auth store for this boot",
+			);
+		}
+	}
+
+	// Database and legacy folder coexist: the rename completed but the
+	// archive did not (a failed archive, or a kill between the rename and
+	// the archive). The database is the truth — retry the archive best-effort
+	// and continue on SQLite either way.
+	if (dbPresent && legacy.dirExists) {
+		try {
+			const archiveDir = archiveLegacyDir(
+				layout.legacyDir,
+				options.now ? options.now() : new Date(),
+			);
+			logger?.info(
+				{ archiveDir },
+				"WhatsApp auth legacy folder from an interrupted migration archived; continuing on SQLite",
+			);
+		} catch (err) {
+			logger?.warn(
+				{ err: err instanceof Error ? err.message : String(err) },
+				"WhatsApp auth database is present next to an un-archived legacy folder; continuing on SQLite, archive will be retried on the next boot",
 			);
 		}
 	}
