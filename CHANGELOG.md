@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Social: each notification is answered or ignored once. Before, every heartbeat asked the model again about the same mentions and could reply again.
+- Social: a post, quote or reply is sent once. After a timeout or a connection reset the outcome is unknown, so it is not sent again; for a post or quote the operator gets an alert. An idea stays queued when the connection was never made.
 - `hermes verify-live` fails the memory and provider checks when the tool call returned an error or no result. Before, a call was enough, so an expired provider login looked healthy.
 - Security: do not quote malformed vault JSON in client errors, request logs or decrypted-entry errors.
 - Daily usage caps hold for the whole UTC day: the 60-second cleanup no longer deletes the day counters.

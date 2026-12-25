@@ -881,6 +881,14 @@ function initializeSchema(database: Database.Database): void {
 		CREATE INDEX IF NOT EXISTS idx_curator_items_kind ON curator_items(kind, status);
 		CREATE INDEX IF NOT EXISTS idx_curator_items_source ON curator_items(source, status);
 
+		-- Social notifications that were answered or ignored (ids only)
+		CREATE TABLE IF NOT EXISTS social_handled_notifications (
+			service_id TEXT NOT NULL,
+			notification_id TEXT NOT NULL,
+			last_seen_at INTEGER NOT NULL,
+			PRIMARY KEY (service_id, notification_id)
+		);
+
 		-- Skill invocation telemetry (metadata only; no args, outputs, or skill bodies)
 		CREATE TABLE IF NOT EXISTS skill_invocations (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,

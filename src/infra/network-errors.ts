@@ -134,6 +134,18 @@ export function isTransientNetworkError(err: unknown): boolean {
 }
 
 /**
+ * True only when the connection was never made, so the server cannot have acted
+ * on the request. A reset or a timeout can also come after the server accepted it.
+ */
+export function isRequestNeverSent(err: unknown): boolean {
+	return collectErrorCandidates(err).some((candidate) => {
+		if (typeof candidate !== "object" || candidate === null) return false;
+		const { code, syscall } = candidate as { code?: unknown; syscall?: unknown };
+		return code === "UND_ERR_CONNECT_TIMEOUT" || syscall === "connect" || syscall === "getaddrinfo";
+	});
+}
+
+/**
  * Check if an error is an AbortError (expected during shutdown / cancellation).
  */
 export function isAbortError(err: unknown): boolean {
