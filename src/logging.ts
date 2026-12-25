@@ -1,8 +1,13 @@
 import fs from "node:fs";
 import path from "node:path";
 
-import pino, { type Bindings, type LevelWithSilent, type Logger } from "pino";
-import { loadConfig, type TelclaudeConfig } from "./config/config.js";
+import pino, {
+	type Bindings,
+	type DestinationStream,
+	type LevelWithSilent,
+	type Logger,
+} from "pino";
+import { loadConfig } from "./config/config.js";
 import { isVerbose } from "./globals.js";
 import { CONFIG_DIR } from "./utils.js";
 
@@ -19,21 +24,16 @@ const ALLOWED_LEVELS: readonly LevelWithSilent[] = [
 	"trace",
 ];
 
-export type LoggerSettings = {
-	level?: LevelWithSilent;
-	file?: string;
-};
-
-type ResolvedSettings = {
+export type LoggerResolvedSettings = {
 	level: LevelWithSilent;
 	file: string;
 };
-export type LoggerResolvedSettings = ResolvedSettings;
 
-let cachedLogger: Logger | null = null;
-let cachedSettings: ResolvedSettings | null = null;
-let cachedDestination: unknown | null = null;
-let overrideSettings: LoggerSettings | null = null;
+type LogFile = ReturnType<typeof pino.destination>;
+
+let activeSettings: LoggerResolvedSettings | null = null;
+let logFile: LogFile | null = null;
+let destination: DestinationStream & { lastLevel?: number };
 
 function normalizeLevel(level?: string): LevelWithSilent {
 	if (isVerbose()) return "debug";
@@ -43,50 +43,31 @@ function normalizeLevel(level?: string): LevelWithSilent {
 		: "info";
 }
 
-function resolveSettings(): ResolvedSettings {
-	const cfg: TelclaudeConfig["logging"] | undefined = overrideSettings ?? loadConfig().logging;
-	const level = normalizeLevel(cfg?.level);
-	const file = cfg?.file ?? DEFAULT_LOG_FILE;
-	return { level, file };
+function resolveSettings(): LoggerResolvedSettings {
+	const cfg = loadConfig().logging;
+	return { level: normalizeLevel(cfg.level), file: cfg.file ?? DEFAULT_LOG_FILE };
 }
 
-function filePathChanged(a: ResolvedSettings | null, b: ResolvedSettings) {
-	if (!a) return true;
-	return a.file !== b.file;
-}
-
-function levelChanged(a: ResolvedSettings | null, b: ResolvedSettings) {
-	if (!a) return false;
-	return a.level !== b.level;
-}
-
-function closeDestination(dest: unknown): void {
-	// pino.destination() returns a SonicBoom stream at runtime, but types only include `write()`.
-	// We defensively close/flush any known methods to ensure CLI commands can exit cleanly.
-	const d = dest as {
-		flushSync?: () => void;
-		end?: () => void;
-		destroy?: () => void;
-	};
+function closeFile(file: LogFile | null): void {
 	try {
-		d.flushSync?.();
+		file?.flushSync();
 	} catch {
 		// best-effort
 	}
-	try {
-		d.end?.();
-	} catch {
-		// best-effort
-	}
-	try {
-		d.destroy?.();
-	} catch {
-		// best-effort
-	}
+	file?.destroy();
 }
 
-function buildLogger(settings: ResolvedSettings): { logger: Logger; destination: unknown } {
-	const logDir = path.dirname(settings.file);
+function applySettings(settings: LoggerResolvedSettings): void {
+	if (activeSettings?.file !== settings.file) {
+		const previous = logFile;
+		openLogFile(settings.file);
+		closeFile(previous);
+	}
+	activeSettings = settings;
+}
+
+function openLogFile(file: string): void {
+	const logDir = path.dirname(file);
 	fs.mkdirSync(logDir, { recursive: true, mode: 0o700 });
 	try {
 		fs.chmodSync(logDir, 0o700);
@@ -99,7 +80,7 @@ function buildLogger(settings: ResolvedSettings): { logger: Logger; destination:
 	try {
 		// Try to create with O_CREAT | O_EXCL (atomic create-if-not-exists)
 		const fd = fs.openSync(
-			settings.file,
+			file,
 			fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL,
 			0o600,
 		);
@@ -108,7 +89,7 @@ function buildLogger(settings: ResolvedSettings): { logger: Logger; destination:
 		// File already exists (EEXIST) - that's fine, try to fix permissions
 		if ((err as NodeJS.ErrnoException).code === "EEXIST") {
 			try {
-				fs.chmodSync(settings.file, 0o600);
+				fs.chmodSync(file, 0o600);
 			} catch {
 				// Ignore chmod errors; destination below will still open the file
 			}
@@ -116,8 +97,8 @@ function buildLogger(settings: ResolvedSettings): { logger: Logger; destination:
 		// Other errors: let pino.destination handle it
 	}
 
-	const fileDestination = pino.destination({
-		dest: settings.file,
+	logFile = pino.destination({
+		dest: file,
 		mkdir: true,
 		sync: true, // deterministic for tests; log volume is modest.
 	});
@@ -126,66 +107,69 @@ function buildLogger(settings: ResolvedSettings): { logger: Logger; destination:
 	// 12-factor app: apps emit logs to stdout, orchestration handles persistence.
 	// Inline check avoids circular dep with sandbox/mode.ts (which imports logging).
 	const inDocker = process.env.TELCLAUDE_DOCKER === "1" || fs.existsSync("/.dockerenv");
-	const destination = inDocker
-		? pino.multistream([{ stream: fileDestination }, { stream: process.stdout }])
-		: fileDestination;
+	destination = inDocker
+		? pino.multistream([{ stream: logFile }, { stream: process.stdout }])
+		: logFile;
+}
 
-	const logger = pino(
-		{
-			level: settings.level,
-			base: undefined,
-			timestamp: pino.stdTimeFunctions.isoTime,
+// Modules create their child loggers at import, before --config and --verbose are known, and a
+// pino child keeps the level and stream it was created with. So one root serves the whole process:
+// it passes every level, and level and file are applied when a line is written.
+const sink = {
+	// With this symbol pino sets lastLevel, which multistream needs to select its streams.
+	[Symbol.for("pino.metadata")]: true,
+	lastLevel: 0,
+	write(line: string): void {
+		destination.lastLevel = sink.lastLevel;
+		destination.write(line);
+	},
+};
+
+const rootLogger = pino(
+	{
+		level: "trace",
+		base: undefined,
+		timestamp: pino.stdTimeFunctions.isoTime,
+		hooks: {
+			logMethod(args, method, level) {
+				const minimum = pino.levels.values[settingsForWrite().level] ?? Number.POSITIVE_INFINITY;
+				if (level >= minimum) method.apply(this, args);
+			},
 		},
-		destination,
-	);
-	return { logger, destination };
-}
+	},
+	sink,
+);
 
-export function getLogger(): Logger {
-	const settings = resolveSettings();
-
-	// Need to rebuild logger if no cache or file path changed
-	if (!cachedLogger || filePathChanged(cachedSettings, settings)) {
-		if (cachedDestination) {
-			closeDestination(cachedDestination);
-			cachedDestination = null;
-		}
-		const built = buildLogger(settings);
-		cachedLogger = built.logger;
-		cachedDestination = built.destination;
-		cachedSettings = settings;
-	} else if (levelChanged(cachedSettings, settings)) {
-		// Only level changed - update in place without destroying destination.
-		// This prevents "SonicBoom destroyed" errors for child loggers that
-		// still reference the same destination.
-		cachedLogger.level = settings.level;
-		cachedSettings = settings;
+function settingsForWrite(): LoggerResolvedSettings {
+	if (activeSettings) return activeSettings;
+	let settings: LoggerResolvedSettings;
+	try {
+		settings = resolveSettings();
+	} catch {
+		// Writing a log line is not the place to refuse a broken config; getLogger() does that.
+		settings = { level: normalizeLevel(), file: DEFAULT_LOG_FILE };
 	}
-
-	return cachedLogger;
+	applySettings(settings);
+	return settings;
 }
 
-export function getChildLogger(bindings?: Bindings, opts?: { level?: LevelWithSilent }): Logger {
-	return getLogger().child(bindings ?? {}, opts);
+/** Apply the level and file of the current config. Throws when the config is broken. */
+export function getLogger(): Logger {
+	applySettings(resolveSettings());
+	return rootLogger;
+}
+
+/** Does not read the config, so modules can call it at import. */
+export function getChildLogger(bindings: Bindings = {}): Logger {
+	return rootLogger.child(bindings);
 }
 
 export function getResolvedLoggerSettings(): LoggerResolvedSettings {
-	return resolveSettings();
-}
-
-// Test helpers
-export function setLoggerOverride(settings: LoggerSettings | null) {
-	overrideSettings = settings;
-	cachedLogger = null;
-	cachedSettings = null;
+	return activeSettings ?? resolveSettings();
 }
 
 export function closeLogger(): void {
-	if (cachedDestination) {
-		closeDestination(cachedDestination);
-		cachedDestination = null;
-	}
-	cachedLogger = null;
-	cachedSettings = null;
-	overrideSettings = null;
+	closeFile(logFile);
+	logFile = null;
+	activeSettings = null;
 }

@@ -8,7 +8,7 @@ beforeEach(() => {
 describe("Drive folderId sanitization", () => {
 	it("rejects folderId values that can alter query semantics", async () => {
 		const listFiles = vi.fn();
-		vi.doMock("googleapis", () => ({
+		vi.doMock("../../src/google-services/google-apis.js", () => ({
 			google: {
 				auth: {
 					OAuth2: vi.fn().mockImplementation(function () {
@@ -40,7 +40,7 @@ describe("Drive folderId sanitization", () => {
 
 	it("accepts valid Drive IDs and uses a bounded query", async () => {
 		const listFiles = vi.fn().mockResolvedValue({ data: { files: [] } });
-		vi.doMock("googleapis", () => ({
+		vi.doMock("../../src/google-services/google-apis.js", () => ({
 			google: {
 				auth: {
 					OAuth2: vi.fn().mockImplementation(function () {
@@ -77,7 +77,7 @@ describe("Drive folderId sanitization", () => {
 describe("Gmail draft header sanitization", () => {
 	it("strips CRLF from header fields before RFC822 assembly", async () => {
 		const createDraft = vi.fn().mockResolvedValue({ data: { id: "draft-1" } });
-		vi.doMock("googleapis", () => ({
+		vi.doMock("../../src/google-services/google-apis.js", () => ({
 			google: {
 				auth: {
 					OAuth2: vi.fn().mockImplementation(function () {
@@ -125,7 +125,7 @@ describe("Gmail draft header sanitization", () => {
 
 	it("separates the body from the headers so a body line cannot become a header", async () => {
 		const createDraft = vi.fn().mockResolvedValue({ data: { id: "draft-1" } });
-		vi.doMock("googleapis", () => ({
+		vi.doMock("../../src/google-services/google-apis.js", () => ({
 			google: {
 				auth: {
 					OAuth2: vi.fn().mockImplementation(function () {
@@ -166,7 +166,7 @@ describe("Gmail draft header sanitization", () => {
 
 	it("rejects empty required headers after sanitization", async () => {
 		const createDraft = vi.fn().mockResolvedValue({ data: { id: "draft-1" } });
-		vi.doMock("googleapis", () => ({
+		vi.doMock("../../src/google-services/google-apis.js", () => ({
 			google: {
 				auth: {
 					OAuth2: vi.fn().mockImplementation(function () {
