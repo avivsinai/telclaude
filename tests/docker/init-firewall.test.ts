@@ -7,26 +7,35 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 const repoRoot = path.resolve(import.meta.dirname, "../..");
 
 // Runs the real docker/init-firewall.sh and docker/firewall-refresh.sh. Only the
-// commands that touch the kernel, DNS or the clock are stubs. The scripts are
-// copied, so that /run and /tmp paths point into the test directory.
+// commands that touch the kernel, DNS or the clock are stubs. They are shell functions,
+// because a new process for each call makes the tests slow. The scripts are copied, so
+// that /run and /tmp paths point into the test directory.
 const STUBS = {
 	iptables: `
 case "$1 $2" in
 	"-F TELCLAUDE_ALLOW"|"-N TELCLAUDE_ALLOW") : > "$STATE/allow" ;;
 	"-F OUTPUT") : > "$STATE/output" ;;
-	"-C TELCLAUDE_ALLOW") shift 2; grep -qxF -- "$*" "$STATE/allow" ;;
 	"-A TELCLAUDE_ALLOW") shift 2; echo "$*" >> "$STATE/allow" ;;
 	"-A OUTPUT") shift 2; echo "$*" >> "$STATE/output" ;;
 esac`,
 	// One bad line rejects the whole input, like the real command.
 	"iptables-restore": `
 [ "$1" = "--noflush" ] || exit 1
-input=$(cat)
-[ "$(printf '%s\\n' "$input" | head -n 2)" = "*filter
-:TELCLAUDE_ALLOW - [0:0]" ] && [ "$(printf '%s\\n' "$input" | tail -n 1)" = "COMMIT" ] || exit 1
-rules=$(printf '%s\\n' "$input" | sed '1,2d;$d')
-if printf '%s\\n' "$rules" | grep -vqE '^(-A TELCLAUDE_ALLOW -d [0-9./]+( -p tcp --dport [0-9]+)? -j ACCEPT)?$'; then exit 2; fi
-printf '%s\\n' "$rules" | sed '/^$/d; s/^-A TELCLAUDE_ALLOW //' > "$STATE/allow"`,
+read -r table && [ "$table" = "*filter" ] || exit 1
+read -r chain && [ "$chain" = ":TELCLAUDE_ALLOW - [0:0]" ] || exit 1
+valid='^-A TELCLAUDE_ALLOW (-d [0-9./]+( -p tcp --dport [0-9]+)? -j ACCEPT)$'
+rules=()
+while IFS= read -r line; do
+	if [ "$line" = "COMMIT" ]; then
+		if IFS= read -r line; then exit 2; fi
+		: > "$STATE/allow"
+		for rule in "\${rules[@]}"; do echo "$rule" >> "$STATE/allow"; done
+		exit 0
+	fi
+	[[ "$line" =~ $valid ]] || exit 2
+	rules+=("\${BASH_REMATCH[1]}")
+done
+exit 1`,
 	// Records how many allow rules and which last fixed rule are active at each lookup.
 	getent: `
 rules=0; while read -r _; do rules=$((rules + 1)); done < "$STATE/allow"
@@ -36,10 +45,10 @@ while read -r name ip; do [ "$name" = "$2" ] && echo "$ip STREAM $2"; done < "$S
 	// No waiting. DNS comes back on the third sleep; the fourth one stops the daemon.
 	sleep: `
 echo "$1" >> "$STATE/sleeps"
-count=$(grep -c . "$STATE/sleeps")
-if [ "$count" -eq 3 ]; then cp "$STATE/dns-later" "$STATE/dns"; fi
+local count=0; while read -r _; do count=$((count + 1)); done < "$STATE/sleeps"
+if [ "$count" -eq 3 ]; then echo "$(<"$STATE/dns-later")" > "$STATE/dns"; fi
 [ "$count" -lt 4 ]`,
-	ip: "exit 0",
+	ip: "return 0",
 };
 
 describe("docker firewall scripts", { timeout: 20_000 }, () => {
@@ -61,7 +70,8 @@ describe("docker firewall scripts", { timeout: 20_000 }, () => {
 			encoding: "utf8",
 			timeout: 15_000,
 			env: {
-				PATH: `${file("bin")}:${process.env.PATH}`,
+				PATH: process.env.PATH,
+				BASH_ENV: file("stubs.sh"),
 				STATE: dir,
 				TELCLAUDE_FIREWALL: "1",
 				TELCLAUDE_FIREWALL_RETRY_COUNT: "1",
@@ -76,10 +86,12 @@ describe("docker firewall scripts", { timeout: 20_000 }, () => {
 	beforeEach(() => {
 		// Not "telclaude-firewall-": on Linux the path would match the /tmp replacement below.
 		dir = fs.mkdtempSync(path.join(os.tmpdir(), "tc-fw-test-"));
-		fs.mkdirSync(file("bin"));
-		for (const [name, body] of Object.entries(STUBS)) {
-			fs.writeFileSync(path.join(file("bin"), name), `#!/bin/bash\n${body}\n`, { mode: 0o755 });
-		}
+		fs.writeFileSync(
+			file("stubs.sh"),
+			Object.entries(STUBS)
+				.map(([name, body]) => `${name}() {\n${body}\n}\n`)
+				.join(""),
+		);
 		for (const script of ["init-firewall.sh", "firewall-refresh.sh"]) {
 			const source = fs
 				.readFileSync(path.join(repoRoot, "docker", script), "utf8")
