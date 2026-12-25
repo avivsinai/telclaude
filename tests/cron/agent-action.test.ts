@@ -611,9 +611,9 @@ describe("scheduled agent cron action", () => {
 		{
 			chatTurnMinutes: 20,
 			ok: false,
-			sent: 'The scheduled task "once" did not run. Telclaude was busy with another task for too long. Please schedule it again.',
+			sent: 'The scheduled task "daily" did not run. Telclaude was busy with another task for too long.',
 		},
-	])("one-shot job behind a $chatTurnMinutes min chat turn: ok=$ok", async (expected) => {
+	])("recurring job behind a $chatTurnMinutes min chat turn: ok=$ok", async (expected) => {
 		const {
 			executeHermesQuery,
 			setHermesPrivateRuntimeAdapterForTest,
@@ -637,8 +637,8 @@ describe("scheduled agent cron action", () => {
 			},
 		});
 		const job = addCronJob({
-			name: "once",
-			schedule: { kind: "at", at: new Date(Date.now() + 60_000).toISOString() },
+			name: "daily",
+			schedule: { kind: "every", everyMs: 24 * 60 * 60_000 },
 			deliveryTarget: { kind: "chat", chatId: 123 },
 			action: { kind: "agent-prompt", prompt: "scheduled" },
 		});

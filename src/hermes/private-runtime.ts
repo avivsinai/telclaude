@@ -141,6 +141,8 @@ export type HermesRuntimeEvent =
 			response?: string;
 			success?: boolean;
 			error?: string;
+			/** Proof that the runtime never received the run. */
+			neverStarted?: true;
 			costUsd?: number;
 			numTurns?: number;
 			durationMs?: number;
@@ -432,6 +434,7 @@ export async function* executeHermesPrivateRuntime(input: {
 							response: redactHermesRuntimeText(event.response ?? response),
 							success: event.success ?? true,
 							...(event.error ? { error: redactHermesRuntimeText(event.error) } : {}),
+							...(event.neverStarted ? { neverStarted: true } : {}),
 							costUsd: event.costUsd ?? 0,
 							numTurns: event.numTurns ?? 1,
 							durationMs: event.durationMs ?? Math.max(0, now() - startedAt),

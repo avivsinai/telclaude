@@ -86,6 +86,13 @@ Cron actions cover `--private`, `--social [serviceId]`, `--curator-scan`, and `-
 
 Cron jobs and the interval heartbeat are mutually exclusive per target — pick one or the other.
 
+What happens when a run goes wrong:
+
+- `cron run <id>` before the time of an `--at` job is an extra run; the scheduled run stays.
+- A one-shot `--prompt` job starts again (after 1 and 5 minutes) only when the agent runtime could not be reached at all. Any other failure ends the job, because the prompt may already have acted. A job with a preprocess command is not started again.
+- When the relay restarts during a prompt or heartbeat run, the result is unknown. The run is recorded as an error and is not repeated; a recurring job continues at its next time.
+- A failed one-shot job and an interrupted run send an alert to the chat of the job, or to the admin chats when the job has no chat or that chat cannot be reached. An alert that cannot be sent is tried again every 10 minutes for 24 hours. Alerts need the scheduler (`cron.enabled`).
+
 ### Level 4 — Cron, signed webhooks, and a Codex peer
 
 External systems trigger cron jobs over a localhost-only signed webhook receiver (`src/webhooks/server.ts`). Operators register a webhook against a preconfigured cron job, with HMAC, CIDR allowlist, and per-webhook rate limit:
@@ -101,7 +108,7 @@ echo -n "$WEBHOOK_SECRET" | pnpm dev maintenance webhooks add \
 pnpm dev maintenance webhooks list
 ```
 
-The receiver requires a loopback `Host`, valid signature in the `X-Webhook-Signature` header, and the target cron job to be enabled; otherwise it fails closed (`src/webhooks/auth.ts`, `src/webhooks/policy.ts`, `src/webhooks/server.ts`).
+The receiver requires a loopback `Host`, valid signature in the `X-Webhook-Signature` header, and the target cron job to be enabled; otherwise it fails closed (`src/webhooks/auth.ts`, `src/webhooks/policy.ts`, `src/webhooks/server.ts`). A trigger that arrives while the target job runs stays queued and runs after it.
 
 Codex is the delegated work-unit peer (`src/agent-runtime/codex-work-unit.ts`, `.claude/skills/codex-work-unit/SKILL.md`). From Telegram:
 

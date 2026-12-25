@@ -1,3 +1,4 @@
+import { isConnectionNeverOpenedError } from "../infra/network-errors.js";
 import { isUuidV4, redactStructuredSecrets } from "../security/structured-redaction.js";
 import {
 	TELCLAUDE_MCP_AUTHORITY_ENDPOINT_HEADER,
@@ -80,7 +81,10 @@ export class HermesApiRuntimeAdapter implements HermesRuntimeAdapter {
 		try {
 			runId = await this.startRun(request, hermesSessionId);
 		} catch (error) {
-			yield failedDone(errorMessage(error));
+			yield {
+				...failedDone(errorMessage(error)),
+				...(isConnectionNeverOpenedError(error) ? { neverStarted: true } : {}),
+			};
 			return;
 		}
 

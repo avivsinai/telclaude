@@ -13,7 +13,7 @@ import type {
 	CronStatusSummary,
 } from "./types.js";
 
-/** Actions that run Hermes turns. */
+/** Actions that run Hermes turns: a second run can repeat its side effects. */
 export const HERMES_TURN_ACTIONS: readonly CronAction["kind"][] = [
 	"agent-prompt",
 	"private-heartbeat",
@@ -734,12 +734,71 @@ export function getCronCoverage(): CronCoverage {
 	};
 }
 
-export function resetRunningCronJobs(): number {
+/** Give back a claim whose run never started. The job stays due. */
+export function releaseCronClaim(id: string, nowMs = Date.now()): void {
+	getDb().prepare("UPDATE cron_jobs SET running = 0, updated_at = ? WHERE id = ?").run(nowMs, id);
+}
+
+/**
+ * Release the jobs that a stopped relay left running. The result of an
+ * interrupted agent turn is unknown, so it is recorded and reported, not run
+ * again. The other actions are idempotent and stay due.
+ */
+export function resetRunningCronJobs(nowMs = Date.now()): number {
 	const db = getDb();
-	const result = db
-		.prepare("UPDATE cron_jobs SET running = 0, updated_at = ? WHERE running = 1")
-		.run(Date.now());
-	return result.changes;
+	return db.transaction(() => {
+		const rows = db.prepare("SELECT * FROM cron_jobs WHERE running = 1").all() as CronJobRow[];
+		for (const row of rows) {
+			const job = rowToJob(row);
+			if (!HERMES_TURN_ACTIONS.includes(job.action.kind)) {
+				releaseCronClaim(job.id, nowMs);
+				continue;
+			}
+			const message =
+				"the relay restarted during the run, so the result is unknown and the run was not repeated";
+			completeClaimedCronJob({
+				job,
+				startedAtMs: job.updatedAtMs,
+				finishedAtMs: nowMs,
+				status: "error",
+				message,
+			});
+			flagCronAlert(job.id, message, nowMs);
+		}
+		return rows.length;
+	})();
+}
+
+export type CronAlert = { job: CronJob; reason: string; raisedAtMs: number };
+
+/**
+ * Ask the scheduler to tell the owner about a failed run. The alert keeps its
+ * own reason and time, because a later run overwrites last_error and last_run_at.
+ */
+export function flagCronAlert(id: string, reason: string, nowMs: number): void {
+	getDb()
+		.prepare(
+			"UPDATE cron_jobs SET alert_due_at = ?, alert_raised_at = ?, alert_reason = ? WHERE id = ?",
+		)
+		.run(nowMs, nowMs, reason, id);
+}
+
+export function listDueCronAlerts(nowMs: number): CronAlert[] {
+	const rows = getDb()
+		.prepare("SELECT * FROM cron_jobs WHERE alert_due_at <= ? ORDER BY alert_due_at")
+		.all(nowMs) as Array<CronJobRow & { alert_reason: string; alert_raised_at: number }>;
+	return rows.map((row) => ({
+		job: rowToJob(row),
+		reason: row.alert_reason,
+		raisedAtMs: row.alert_raised_at,
+	}));
+}
+
+/** Close or postpone an alert, unless a newer failure of the job replaced it. */
+export function settleCronAlert(alert: CronAlert, nextAttemptAtMs: number | null): void {
+	getDb()
+		.prepare("UPDATE cron_jobs SET alert_due_at = ? WHERE id = ? AND alert_raised_at = ?")
+		.run(nextAttemptAtMs, alert.job.id, alert.raisedAtMs);
 }
 
 /** `hermesTurns` claims only the jobs that run Hermes turns (true) or only the others (false). */
@@ -823,9 +882,11 @@ export function completeClaimedCronJob(params: {
 		// mid-run (setCronJobEnabled) must not be resurrected from the claim-time
 		// snapshot in params.job.
 		const current = db
-			.prepare("SELECT enabled, action_kind, action_reminder_revision FROM cron_jobs WHERE id = ?")
+			.prepare(
+				"SELECT enabled, next_run_at, action_kind, action_reminder_revision FROM cron_jobs WHERE id = ?",
+			)
 			.get(params.job.id) as
-			| { enabled: number; action_kind: string; action_reminder_revision: number | null }
+			| Pick<CronJobRow, "enabled" | "next_run_at" | "action_kind" | "action_reminder_revision">
 			| undefined;
 		const wakeupWasReplaced =
 			params.job.action.kind === "household-reminder" &&
@@ -857,17 +918,21 @@ export function completeClaimedCronJob(params: {
 			nextScheduleAtMs = nextRunAtMs;
 		} else if (params.job.schedule.kind === "at") {
 			const retryAtMs = params.retryAtMs;
-			if (
+			if (enabled && Date.parse(params.job.schedule.at) > params.startedAtMs) {
+				// An early manual run does not replace the scheduled one.
+				nextRunAtMs = current?.next_run_at ?? null;
+			} else if (
 				enabled &&
-				params.job.action.kind === "household-reminder" &&
 				params.status === "error" &&
 				Number.isSafeInteger(retryAtMs) &&
 				(retryAtMs as number) > finishedAtMs
 			) {
 				nextRunAtMs = retryAtMs as number;
 			} else {
+				if (enabled && params.status === "error") {
+					flagCronAlert(params.job.id, params.message, finishedAtMs);
+				}
 				enabled = false;
-				nextRunAtMs = null;
 			}
 		} else if (enabled) {
 			nextRunAtMs = computeNextRunAtMs(params.job.schedule, finishedAtMs);

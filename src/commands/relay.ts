@@ -9,10 +9,12 @@ import {
 	resolveWhatsAppHouseholdBindingById,
 } from "../config/profiles.js";
 import { executeCronAction } from "../cron/actions.js";
+import { sendCronFailureAlert } from "../cron/failure-alert.js";
 import { startCronScheduler } from "../cron/scheduler.js";
 import {
 	getCronCoverage,
 	getCronStatusSummary,
+	resetRunningCronJobs,
 	syncHouseholdMetricsDigestCron,
 } from "../cron/store.js";
 import { readEnv } from "../env.js";
@@ -1095,6 +1097,7 @@ export function registerRelayCommand(program: Command): void {
 								executeHouseholdReminder: householdReminderFireExecutor,
 								executeHouseholdMetricsDigest: householdMetricsDigestExecutor,
 							}),
+						notifyFailure: (job, reason) => sendCronFailureAlert(job, reason, cfg),
 					});
 					schedulerHandles.push(scheduler);
 
@@ -1104,6 +1107,7 @@ export function registerRelayCommand(program: Command): void {
 						`  Cron scheduler: enabled (${summary.enabledJobs}/${summary.totalJobs} jobs, poll ${cfg.cron.pollIntervalSeconds}s)`,
 					);
 				} else {
+					resetRunningCronJobs();
 					console.log("  Cron scheduler: disabled in config");
 				}
 

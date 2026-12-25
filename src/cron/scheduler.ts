@@ -5,7 +5,10 @@ import {
 	claimDueCronJobs,
 	completeClaimedCronJob,
 	HERMES_TURN_ACTIONS,
+	listDueCronAlerts,
+	releaseCronClaim,
 	resetRunningCronJobs,
+	settleCronAlert,
 } from "./store.js";
 import type { CronActionResult, CronJob } from "./types.js";
 
@@ -28,6 +31,8 @@ export type CronExecutor = (job: CronJob, signal: AbortSignal) => Promise<CronAc
  */
 /** Grace period after abort signal before we forcefully reject (10s). */
 const ABORT_GRACE_MS = 10_000;
+const ALERT_RETRY_MS = 10 * 60_000;
+const ALERT_MAX_AGE_MS = 24 * 60 * 60_000;
 
 async function runWithTimeout(
 	executor: CronExecutor,
@@ -86,7 +91,8 @@ async function executeClaimedJob(
 	try {
 		const result = await runWithTimeout(executor, job, timeoutMs);
 		if (result.runAtNextStart) {
-			// The job stays claimed: the next start resets the claim and the job is due again.
+			// Without this, the next start would take the claim for a run that was interrupted.
+			releaseCronClaim(job.id);
 			logger.info({ jobId: job.id }, "cron job left for the next relay start");
 			return result;
 		}
@@ -139,6 +145,8 @@ export function startCronScheduler(options: {
 	pollIntervalMs: number;
 	executor: CronExecutor;
 	timeoutMs: number;
+	/** Tells the owner about a failed or interrupted job. Must throw when nobody was told. */
+	notifyFailure: (job: CronJob, reason: string) => Promise<void>;
 	maxJobsPerTick?: number;
 }): CronScheduler {
 	const pollIntervalMs = Math.max(5_000, options.pollIntervalMs);
@@ -151,9 +159,12 @@ export function startCronScheduler(options: {
 			}
 			running = true;
 			try {
-				const dueJobs = claimDueCronJobs(Date.now(), maxJobsPerTick, { hermesTurns });
-				for (const job of dueJobs) {
-					await executeClaimedJob(job, options.executor, options.timeoutMs);
+				// Claim one job at a time: after a restart, `running` must mean "was started".
+				for (let count = 0; count < maxJobsPerTick; count += 1) {
+					const [job] = claimDueCronJobs(Date.now(), 1, { hermesTurns });
+					if (!job) break;
+					const result = await executeClaimedJob(job, options.executor, options.timeoutMs);
+					if (result.runAtNextStart) break;
 				}
 			} finally {
 				running = false;
@@ -167,15 +178,45 @@ export function startCronScheduler(options: {
 		for (const runLane of lanes) void runLane();
 	};
 
+	let alerting = false;
+	const sendAlerts = async () => {
+		if (alerting) {
+			return;
+		}
+		alerting = true;
+		try {
+			for (const alert of listDueCronAlerts(Date.now())) {
+				try {
+					await options.notifyFailure(alert.job, alert.reason);
+					settleCronAlert(alert, null);
+				} catch (err) {
+					const nowMs = Date.now();
+					const giveUp = nowMs - alert.raisedAtMs >= ALERT_MAX_AGE_MS;
+					logger.error(
+						{ jobId: alert.job.id, error: String(err), giveUp },
+						"cron failure alert was not delivered",
+					);
+					settleCronAlert(alert, giveUp ? null : nowMs + ALERT_RETRY_MS);
+				}
+			}
+		} finally {
+			alerting = false;
+		}
+	};
+
 	const resetCount = resetRunningCronJobs();
 	if (resetCount > 0) {
 		logger.warn({ resetCount }, "reset stale running cron jobs on scheduler start");
 	}
 
-	const timer = setInterval(tick, pollIntervalMs);
+	const timer = setInterval(() => {
+		tick();
+		void sendAlerts();
+	}, pollIntervalMs);
 	timer.unref();
 
 	tick();
+	void sendAlerts();
 
 	return {
 		stop: () => {
