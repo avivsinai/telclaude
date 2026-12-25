@@ -150,7 +150,10 @@ import {
 import {
 	buildMemoryCaptureText,
 	buildMultimodalPrompt,
+	isTranscribable,
+	type MultimodalContext,
 	processMultimodalContext,
+	unusableMediaNotice,
 } from "./multimodal.js";
 import {
 	format2FASetupInstructions,
@@ -1509,6 +1512,86 @@ async function executeAndReply(ctx: ExecutionContext): Promise<void> {
 	});
 }
 
+type TurnInputSource = Pick<
+	ExecutionContext,
+	| "msg"
+	| "mediaPath"
+	| "mediaType"
+	| "username"
+	| "tier"
+	| "observerClassification"
+	| "observerConfidence"
+	| "requestId"
+	| "auditLogger"
+>;
+
+/**
+ * Turn the text and the media of a message into the prompt of a turn. Null when the message cannot
+ * start a turn; the user has then got the reason.
+ */
+async function prepareTurnInput(
+	source: TurnInputSource,
+	userId: string,
+): Promise<{ context: MultimodalContext; prompt: string } | null> {
+	const { msg, requestId, auditLogger } = source;
+	const audit = {
+		requestId,
+		telegramUserId: userId,
+		telegramUsername: source.username,
+		chatId: msg.chatId,
+		permissionTier: source.tier,
+		observerClassification: source.observerClassification,
+		observerConfidence: source.observerConfidence,
+	};
+
+	const context = await processMultimodalContext(
+		{
+			body: msg.body,
+			mediaPath: source.mediaPath,
+			mediaType: source.mediaType,
+			mimeType: msg.mimeType,
+		},
+		{ userId },
+	);
+	const notice = unusableMediaNotice(context);
+	if (notice) {
+		await msg.reply(notice);
+		await auditLogger.log({
+			...audit,
+			timestamp: new Date(),
+			messagePreview: msg.body.slice(0, 100),
+			outcome: "error",
+			errorType: "unusable_media",
+		});
+		return null;
+	}
+
+	const prompt = buildMultimodalPrompt(context);
+
+	// SECURITY: Run infrastructure secret checks on the final prompt (post-templating)
+	const infraPromptCheck = checkInfrastructureSecrets(prompt);
+	if (infraPromptCheck.blocked) {
+		logger.error(
+			{ userId, patterns: infraPromptCheck.patterns },
+			"BLOCKED: Infrastructure secrets detected in final prompt",
+		);
+		await msg.reply(
+			"Message blocked: Contains infrastructure secrets (bot tokens, API keys, or private keys).\n\n" +
+				"This is a security measure that CANNOT be overridden. These secrets must never be sent to the AI agent.\n\n" +
+				"If you need to work with credentials, store them in environment variables or config files instead of pasting them directly.",
+		);
+		await auditLogger.log({
+			...audit,
+			timestamp: new Date(),
+			messagePreview: "[REDACTED - infrastructure secrets]",
+			outcome: "blocked",
+			errorType: `infrastructure_secrets:${infraPromptCheck.patterns.join(",")}`,
+		});
+		return null;
+	}
+	return { context, prompt };
+}
+
 /** Audit result of a successful Hermes turn, by what the user got to see. */
 const DELIVERY_AUDIT = {
 	delivered: { outcome: "success" },
@@ -1599,47 +1682,9 @@ async function executeWithSession(
 	};
 
 	try {
-		// Process multimodal context (transcribes audio if available)
-		const processedContext = await processMultimodalContext(
-			{
-				body: msg.body,
-				mediaPath: ctx.mediaPath,
-				mediaType: ctx.mediaType,
-				mimeType: msg.mimeType,
-			},
-			{ userId },
-		);
-
-		// Build prompt with multimodal context (handles empty body + media + transcripts)
-		const queryPrompt = buildMultimodalPrompt(processedContext);
-
-		// SECURITY: Run infrastructure secret checks on the final prompt (post-templating)
-		const infraPromptCheck = checkInfrastructureSecrets(queryPrompt);
-		if (infraPromptCheck.blocked) {
-			logger.error(
-				{ userId, patterns: infraPromptCheck.patterns },
-				"BLOCKED: Infrastructure secrets detected in final prompt",
-			);
-			await msg.reply(
-				"Message blocked: Contains infrastructure secrets (bot tokens, API keys, or private keys).\n\n" +
-					"This is a security measure that CANNOT be overridden. These secrets must never be sent to the AI agent.\n\n" +
-					"If you need to work with credentials, store them in environment variables or config files instead of pasting them directly.",
-			);
-			await auditLogger.log({
-				timestamp: new Date(),
-				requestId,
-				telegramUserId: userId,
-				telegramUsername: ctx.username,
-				chatId: msg.chatId,
-				messagePreview: "[REDACTED - infrastructure secrets]",
-				permissionTier: tier,
-				observerClassification,
-				observerConfidence,
-				outcome: "blocked",
-				errorType: `infrastructure_secrets:${infraPromptCheck.patterns.join(",")}`,
-			});
-			return;
-		}
+		const turnInput = await prepareTurnInput(ctx, userId);
+		if (!turnInput) return;
+		const { context: processedContext, prompt: queryPrompt } = turnInput;
 		let responseText = "";
 
 		// Create streaming redactor for output secret filtering
@@ -2717,6 +2762,26 @@ async function handleInboundMessage(
 		}
 	}
 
+	// A file that nobody can read needs no observer, approval or turn. The rest is known only after
+	// the transcription (prepareTurnInput).
+	const mediaNotice =
+		msg.mediaPath && isTranscribable(msg.mediaType) ? null : unusableMediaNotice(msg);
+	if (mediaNotice) {
+		await msg.reply(mediaNotice);
+		await auditLogger.log({
+			timestamp: new Date(),
+			requestId,
+			telegramUserId: userId,
+			telegramUsername: msg.username,
+			chatId: msg.chatId,
+			messagePreview: msg.body.slice(0, 100),
+			permissionTier: tier,
+			outcome: "error",
+			errorType: "unusable_media",
+		});
+		return;
+	}
+
 	const observerResult = await observer.analyze(processingBody, {
 		permissionTier: tier,
 	});
@@ -3248,6 +3313,12 @@ async function executePlanPhase(
 
 	await msg.sendComposing();
 
+	const turnInput = await prepareTurnInput(
+		{ ...approval, msg: { ...msg, body: approval.body }, auditLogger },
+		userId,
+	);
+	if (!turnInput) return;
+
 	// Execute planning query at READ_ONLY tier within session lock
 	let planText = "";
 	let planTurnConversationRef = approval.turnConversationRef;
@@ -3275,12 +3346,12 @@ async function executePlanPhase(
 				isNewSession = false;
 			}
 
-			const queryPrompt = `${approval.body}\n\n(Planning mode: describe what you would do, do not execute.)`;
+			const queryPrompt = `${turnInput.prompt}\n\n(Planning mode: describe what you would do, do not execute.)`;
 			const activeProfile = resolveChatProfile(msg.chatId, cfg);
 			const memoryBundle = buildTelegramMemoryBundle({
 				chatId: String(msg.chatId),
 				profileId: activeProfile.profile.id,
-				query: approval.body,
+				query: turnInput.prompt,
 				includeRecentHistory: isNewSession,
 			});
 			const soulAppend = buildSoulPromptAppend(activeProfile.profile, {

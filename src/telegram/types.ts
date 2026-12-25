@@ -44,9 +44,10 @@ export type TelegramInboundMessage = {
 	replyToMessageId?: number;
 	messageThreadId?: number; // Forum topic thread ID
 
-	// Media info (if present)
+	// Media info (if present). A mediaType without a mediaPath is a failed download.
 	mediaPath?: string;
 	mediaType?: TelegramMediaType;
+	mediaTooLarge?: boolean; // The download failed because of the 20 MB limit
 	mediaFilePath?: string;
 	mediaFileId?: string;
 	mimeType?: string;

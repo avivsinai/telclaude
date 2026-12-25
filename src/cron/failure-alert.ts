@@ -22,7 +22,7 @@ export async function sendCronFailureAlert(
 		job.enabled && job.nextRunAtMs !== null
 			? `Next run: ${new Date(job.nextRunAtMs).toISOString()}.`
 			: "It will not run again. Create it again if you still need it.";
-	const message = `Scheduled task "${redactSecrets(job.name)}" (${job.id}) failed: ${shownReason}. ${next}`;
+	let message = `Scheduled task "${redactSecrets(job.name)}" (${job.id}) failed: ${shownReason}. ${next}`;
 
 	const destination =
 		job.action.kind === "agent-prompt" ? resolveCronDeliveryDestination(job) : null;
@@ -36,6 +36,10 @@ export async function sendCronFailureAlert(
 			secretFilterConfig: cfg.security?.secretFilter,
 		});
 		if (sent.success) return;
+		// SECURITY: The admin alert has no secret filter of its own.
+		if (sent.blocked) {
+			message = `Scheduled task ${job.id} failed. The secret filter blocked the details. ${next}`;
+		}
 	}
 	await sendAdminAlert({ level: "error", title: "Scheduled task failed", message });
 }
