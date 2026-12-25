@@ -117,7 +117,6 @@ async function receive(
 				{ analyze: async () => ({ classification: "BLOCK", confidence: 1 }) } as never,
 				{ checkLimit: async () => ({ allowed: true }) } as never,
 				AUDIT as never,
-				new Set(),
 				profile,
 			),
 	});
