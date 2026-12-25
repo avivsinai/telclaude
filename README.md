@@ -213,6 +213,7 @@ pnpm dev memory context --chat-id <telegram-chat-id> --markdown
 
 ## Configuration
 - Default path: `~/.telclaude/telclaude.json` (override with `TELCLAUDE_CONFIG` or `--config`).
+- Commands refuse to run with a config that is not valid. `telclaude doctor` still runs and shows the file and the error.
 - Security profiles:
   - `simple` (default): sandbox + secret filter + rate limits + audit.
   - `strict`: adds Haiku observer, approval workflow, and tiered tool gates.
