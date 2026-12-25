@@ -264,7 +264,12 @@ function mediaCheck(
 	}
 	const summary = `Household media inactive: ${activation.reason}`;
 	return required
-		? fail("household.media", "media", summary, undefined, "close the reported media gate")
+		? fail(
+				"household.media",
+				"media",
+				summary,
+				"Media processing is not connected in this release.",
+			)
 		: skip("household.media", "media", summary, "Media is not required at the current rung.");
 }
 

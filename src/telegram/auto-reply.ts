@@ -78,6 +78,7 @@ import { isChatBanned } from "../security/banned-chats.js";
 import { checkInfrastructureSecrets } from "../security/fast-path.js";
 import { consumeLinkCode, getIdentityLink, isAdmin } from "../security/linking.js";
 import { createObserver, type SecurityObserver } from "../security/observer.js";
+import { filterOutputWithConfig } from "../security/output-filter.js";
 import { getUserPermissionTier } from "../security/permissions.js";
 import { createRateLimiter, type RateLimiter } from "../security/rate-limit.js";
 import { createStreamingRedactor } from "../security/streaming-redactor.js";
@@ -166,7 +167,6 @@ import {
 	handleStartOnboarding,
 	sendPostAuthStatusCard,
 } from "./onboarding.js";
-import { filterWithOptionalConfig } from "./outbound.js";
 import { computeBackoff, resolveReconnectPolicy, sleepWithAbort } from "./reconnect.js";
 import type { StreamDelivery, StreamingResponse } from "./streaming.js";
 import { buildSystemInfoContext } from "./system-context.js";
@@ -1961,7 +1961,7 @@ async function executeWithSession(
 							// Non-streaming fallback
 							await msg.reply(finalResponse);
 							// reply() sends a notice in place of an answer that holds a secret.
-							const { blocked } = filterWithOptionalConfig(
+							const { blocked } = filterOutputWithConfig(
 								finalResponse,
 								ctx.config.security?.secretFilter,
 							);

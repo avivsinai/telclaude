@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -468,7 +469,9 @@ describe("auto-reply executeAndReply", () => {
 	});
 
 	it("does not record a secret-blocked answer as delivered when streaming is off", async () => {
-		executeHermesQueryImpl.mockReturnValueOnce(successfulTurn(`ghp_${"a1B2".repeat(9)}`));
+		// Only reply() finds this one: without a filter config the redactor does not check entropy.
+		const blob = createHash("sha256").update("blob").digest("base64");
+		executeHermesQueryImpl.mockReturnValueOnce(successfulTurn(`value=${blob}`));
 
 		const ctx = baseCtx();
 		await autoReplyTest.executeAndReply(ctx as never);
