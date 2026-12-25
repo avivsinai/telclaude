@@ -2,7 +2,7 @@
  * Calendar handler — dispatches FetchRequest actions to the Google Calendar API.
  */
 
-import { google } from "googleapis";
+import { google } from "../google-apis.js";
 import { createGoogleAuth, formatError } from "../handler-utils.js";
 import type { FetchRequest, FetchResponse } from "../types.js";
 

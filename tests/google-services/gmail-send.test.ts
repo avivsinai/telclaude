@@ -18,7 +18,7 @@ function mockGoogleapis(
 	sendImpl: () => Promise<unknown> = async () => ({ data: { id: "sent-1", threadId: "t-1" } }),
 ): void {
 	sendSpy = vi.fn(sendImpl);
-	vi.doMock("googleapis", () => ({
+	vi.doMock("../../src/google-services/google-apis.js", () => ({
 		google: {
 			auth: {
 				OAuth2: vi.fn().mockImplementation(function () {
@@ -39,7 +39,7 @@ beforeEach(() => {
 	vi.resetModules();
 });
 afterEach(() => {
-	vi.doUnmock("googleapis");
+	vi.doUnmock("../../src/google-services/google-apis.js");
 });
 
 describe("gmail.send action registration", () => {

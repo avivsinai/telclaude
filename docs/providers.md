@@ -159,7 +159,7 @@ Network isolation:
 - Create an **internal** bridge network for relay-to-provider communication.
 - Create a separate **egress** network for outbound API calls.
 - Add the relay to the internal network.
-- Add the provider container name to `TELCLAUDE_INTERNAL_HOSTS`.
+- Add the provider host name to `TELCLAUDE_INTERNAL_HOSTS` in `docker/.env` and recreate the relay container. Keep the hosts that are already in the list: the variable replaces the default. The relay firewall reads this list and the mounted `telclaude.json`; it does not read `telclaude.runtime.json`, where `telclaude providers ...` and the Telegram provider wizard store a provider.
 
 ### 5. Relay configuration
 
@@ -171,9 +171,10 @@ telclaude providers setup google --base-url http://google-services:3002
 
 That command:
 - stores OAuth credentials in the vault
-- registers the provider in `telclaude.json`
+- registers the provider in `telclaude.runtime.json`
 - adds the matching private-endpoint allowlist entry
 - runs `telclaude providers doctor google`
+- prints the host that the Docker firewall needs in `TELCLAUDE_INTERNAL_HOSTS`; it does not open the firewall itself
 
 If you are wiring a provider manually, treat the raw config and private-endpoint steps below as the escape hatch.
 
