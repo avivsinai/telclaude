@@ -20,7 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Short CLI commands answer about 0.5 s sooner: the exit timer no longer holds a finished command.
 - The CLI loads only the command that you name. `sessions` starts with about a fifth of the work, and the vault and TOTP daemons use about a quarter of the peak memory (measured on macOS).
 - `--help`, `--version` and `telclaude doctor` work when the config is broken, and `doctor` names the file, the position or the wrong value. Every other command still refuses the config, now with the same plain message.
-- `--config` with another `logging.file` no longer breaks the vault and TOTP daemons, and `--config` and `--verbose` now reach the log lines of every module. A changed `logging` section applies at the next start.
+- `--config` with another `logging.file` no longer breaks the vault and TOTP daemons, and `--config` and `--verbose` now reach the log lines of every module (in Docker, debug lines are still not written). A changed `logging` section applies at the next start.
 - Security: `telclaude dev network add` and `remove` stop when they cannot read or parse the policy file. Before, they could replace it with an almost empty one.
 - The Google services sidecar loads 4 Google API clients, not all 340, and uses less than half of the memory (measured on macOS).
 - A page that repeats a JWT, connection-string or GCP key prefix no longer blocks the relay for seconds.
