@@ -15,6 +15,8 @@ vi.mock("../../src/config/config.js", async (importOriginal) => ({
 	loadConfig: () => ({ videoProcessing: { enabled: true } }),
 }));
 
+import { processVideo } from "../../src/services/video-processor.js";
+
 let tempDir: string;
 
 beforeEach(() => {
@@ -52,7 +54,6 @@ afterEach(() => {
 });
 
 it("stops an ffmpeg that hangs, so the chat session is not blocked for ever", async () => {
-	const { processVideo } = await import("../../src/services/video-processor.js");
 	const video = path.join(tempDir, "clip.mp4");
 	fs.writeFileSync(video, "bytes");
 	let outcome = "still running";
