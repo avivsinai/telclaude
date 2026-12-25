@@ -95,6 +95,12 @@ import { initializeGitCredentials } from "../services/git-credentials.js";
 import { clearOpenAICache, initializeOpenAIKey } from "../services/openai-client.js";
 import { getEnabledSocialServices } from "../social/service-config.js";
 import { buildSoulPromptAppend } from "../soul.js";
+import {
+	endChatTurn,
+	setChatTurnPlaceholder,
+	startChatTurn,
+	takeInterruptedChatTurns,
+} from "../storage/chat-turns.js";
 import { cleanupExpired, getDb } from "../storage/db.js";
 import { formatReactionContext, getRecentReactions } from "../storage/reactions.js";
 import { sendSkillsMenuCard, sendSocialMenuCard, sendStatusCard } from "./cards/create-helpers.js";
@@ -251,15 +257,6 @@ function resolveExecutableModelForChat(
 	return route.effectiveModel;
 }
 
-/**
- * Generate a key for the recentlySent set.
- * Includes chatId to prevent cross-chat collisions where the same message
- * text in different chats could be incorrectly filtered.
- */
-function makeRecentSentKey(chatId: number, body: string): string {
-	return `${chatId}:${body}`;
-}
-
 const ATTACHMENT_REF_METADATA_KEYS = new Set([
 	"attachmentRef",
 	"sizeBytes",
@@ -405,11 +402,36 @@ async function withSessionLock(
 		await msg.reply(error.message);
 		return false;
 	}
+	startChatTurn(msg.chatId, msg.id);
 	try {
 		await fn(release);
 		return true;
 	} finally {
+		endChatTurn(msg.chatId, msg.id);
 		release();
+	}
+}
+
+const TURN_INTERRUPTED_NOTICE =
+	"I was restarted before I finished this request. Part of it may already be done, so please check, then send your message again.";
+
+/**
+ * Reports the turns that the previous relay process did not finish. They do not run again, because
+ * their side effects may have happened. The start does not wait for the notices.
+ */
+function reportInterruptedTurns(api: Api): void {
+	for (const { chatId, messageId, placeholderId } of takeInterruptedChatTurns()) {
+		const notice = placeholderId
+			? api.editMessageText(chatId, placeholderId, TURN_INTERRUPTED_NOTICE)
+			: api.sendMessage(chatId, TURN_INTERRUPTED_NOTICE, {
+					reply_parameters: {
+						message_id: Number(messageId),
+						allow_sending_without_reply: true,
+					},
+				});
+		notice.catch((err: unknown) =>
+			logger.warn({ chatId, messageId, error: String(err) }, "interrupted turn not reported"),
+		);
 	}
 }
 
@@ -491,7 +513,6 @@ type TelegramControlCommandContext = {
 	msg: TelegramInboundMessage;
 	cfg: TelclaudeConfig;
 	auditLogger: AuditLogger;
-	recentlySent: Set<string>;
 	requestId: string;
 	mcpConversationStore?: RelayConversationStore;
 };
@@ -788,7 +809,7 @@ async function dispatchTelegramControlCommand(
 	match: TelegramCommandMatch,
 	context: TelegramControlCommandContext,
 ): Promise<boolean> {
-	const { bot, msg, cfg, auditLogger, recentlySent, requestId, mcpConversationStore } = context;
+	const { bot, msg, cfg, auditLogger, requestId, mcpConversationStore } = context;
 
 	switch (match.command.id) {
 		// ── /help domain ───────────────────────────────────────────────
@@ -1266,7 +1287,6 @@ async function dispatchTelegramControlCommand(
 				match.args[0]?.trim(),
 				cfg,
 				auditLogger,
-				recentlySent,
 				mcpConversationStore,
 			);
 			return true;
@@ -1362,7 +1382,6 @@ type ExecutionContext = {
 	observerClassification: SecurityClassification;
 	observerConfidence: number;
 	requestId: string;
-	recentlySent: Set<string>;
 	auditLogger: AuditLogger;
 	mcpConversationStore?: RelayConversationStore;
 	turnConversationRef?: string;
@@ -1617,15 +1636,7 @@ async function executeWithSession(
 		releaseSession: () => void;
 	},
 ): Promise<void> {
-	const {
-		msg,
-		tier,
-		requestId,
-		observerClassification,
-		observerConfidence,
-		recentlySent,
-		auditLogger,
-	} = ctx;
+	const { msg, tier, requestId, observerClassification, observerConfidence, auditLogger } = ctx;
 	const {
 		userId,
 		providerActorId,
@@ -1809,6 +1820,8 @@ async function executeWithSession(
 		if (streamingEnabled && msg.startStreaming) {
 			try {
 				streamer = await msg.startStreaming(streamingConfig);
+				const placeholderId = streamer?.getMessageId();
+				if (placeholderId) setChatTurnPlaceholder(msg.chatId, msg.id, placeholderId);
 			} catch (err) {
 				logger.warn(
 					{ error: String(err) },
@@ -1936,11 +1949,6 @@ async function executeWithSession(
 						generatedMedia[0].type === "voice" &&
 						isGeneratedVoiceOnlyResponse(finalResponse, generatedMedia[0]);
 
-					// Add to recentlySent BEFORE sending to prevent echo race condition
-					const recentKey = makeRecentSentKey(msg.chatId, finalResponse);
-					recentlySent.add(recentKey);
-					setTimeout(() => recentlySent.delete(recentKey), 30000);
-
 					// Track if we need to fall back to text for voice-only responses
 					let voiceOnlySendFailed = false;
 
@@ -1952,6 +1960,8 @@ async function executeWithSession(
 							// Non-streaming fallback
 							await msg.reply(finalResponse);
 						}
+						// The user has the answer: a restart from here on must not replace it with a notice.
+						endChatTurn(msg.chatId, msg.id);
 					} else if (streamer) {
 						// Voice-only response but streaming was started - replace with voice indicator
 						// (the voice message will be sent below)
@@ -2233,7 +2243,6 @@ export async function monitorTelegramProvider(
 		}
 	}, MEDIA_CLEANUP_INTERVAL_MS);
 
-	const recentlySent = new Set<string>();
 	let startupNotificationSent = false;
 	let startupInterruptionsHandled = false;
 	const aborted = new Promise<void>((resolve) => {
@@ -2272,6 +2281,7 @@ export async function monitorTelegramProvider(
 			if (!startupInterruptionsHandled) {
 				await handleStartupInterruptions(bot.api);
 				startupInterruptionsHandled = true;
+				if (!dryRun) reportInterruptedTurns(bot.api);
 			}
 			const backgroundRunnerHandle = startHostedBackgroundRunner({
 				api: bot.api,
@@ -2319,7 +2329,6 @@ export async function monitorTelegramProvider(
 						observer,
 						rateLimiter,
 						auditLogger,
-						recentlySent,
 						securityProfile,
 						botInfo.username,
 						mcpConversationStore,
@@ -2441,7 +2450,6 @@ async function handleInboundMessage(
 	observer: SecurityObserver,
 	rateLimiter: RateLimiter,
 	auditLogger: AuditLogger,
-	recentlySent: Set<string>,
 	securityProfile: "simple" | "strict" | "test",
 	botUsername?: string,
 	mcpConversationStore?: RelayConversationStore,
@@ -2573,7 +2581,6 @@ async function handleInboundMessage(
 					observer,
 					rateLimiter,
 					auditLogger,
-					recentlySent,
 					securityProfile,
 					botUsername,
 					mcpConversationStore,
@@ -2605,7 +2612,6 @@ async function handleInboundMessage(
 			msg,
 			cfg,
 			auditLogger,
-			recentlySent,
 			requestId,
 			mcpConversationStore,
 		});
@@ -2738,13 +2744,6 @@ async function handleInboundMessage(
 			});
 			return;
 		}
-	}
-
-	const recentKey = makeRecentSentKey(msg.chatId, msg.body);
-	if (recentlySent.has(recentKey)) {
-		recentlySent.delete(recentKey);
-		logger.debug({ msgId: msg.id }, "echo detected, skipping");
-		return;
 	}
 
 	const tier = getUserPermissionTier(msg.chatId, cfg.security);
@@ -2899,7 +2898,6 @@ async function handleInboundMessage(
 		observerClassification: observerResult.classification,
 		observerConfidence: observerResult.confidence,
 		requestId,
-		recentlySent,
 		auditLogger,
 		mcpConversationStore,
 	});
@@ -2972,7 +2970,6 @@ async function handleApproveCommand(
 	nonce: string | undefined,
 	cfg: TelclaudeConfig,
 	auditLogger: AuditLogger,
-	recentlySent: Set<string>,
 	mcpConversationStore?: RelayConversationStore,
 ): Promise<void> {
 	if (!nonce) {
@@ -3050,14 +3047,7 @@ async function handleApproveCommand(
 	const planResult = consumePlanApproval(nonce, msg.chatId);
 	if (planResult.success) {
 		await msg.reply("Plan approved. Executing...");
-		await executeApprovedPlanPhase(
-			msg,
-			cfg,
-			planResult.data,
-			auditLogger,
-			recentlySent,
-			mcpConversationStore,
-		);
+		await executeApprovedPlanPhase(msg, cfg, planResult.data, auditLogger, mcpConversationStore);
 		return;
 	}
 
@@ -3119,14 +3109,7 @@ async function handleApproveCommand(
 		messageThreadId: approval.messageThreadId,
 	};
 
-	await executeApprovedRequest(
-		approvedMsg,
-		cfg,
-		approval,
-		auditLogger,
-		recentlySent,
-		mcpConversationStore,
-	);
+	await executeApprovedRequest(approvedMsg, cfg, approval, auditLogger, mcpConversationStore);
 }
 
 function sideEffectApprovalStepUpForChat(chatId: number): StepUpVerificationMetadata | undefined {
@@ -3556,7 +3539,6 @@ async function executeApprovedPlanPhase(
 	cfg: TelclaudeConfig,
 	planApproval: PlanApproval,
 	auditLogger: AuditLogger,
-	recentlySent: Set<string>,
 	mcpConversationStore?: RelayConversationStore,
 ): Promise<void> {
 	// Freshness check — use plan-specific TTL from config (expiresAt is the source of truth,
@@ -3622,7 +3604,6 @@ async function executeApprovedPlanPhase(
 		observerClassification: planApproval.observerClassification,
 		observerConfidence: planApproval.observerConfidence,
 		requestId: planApproval.requestId,
-		recentlySent,
 		auditLogger,
 		extraSystemPromptAppend: planAppend,
 		mcpConversationStore,
@@ -3635,7 +3616,6 @@ async function executeApprovedRequest(
 	cfg: TelclaudeConfig,
 	approval: PendingApproval,
 	auditLogger: AuditLogger,
-	recentlySent: Set<string>,
 	mcpConversationStore?: RelayConversationStore,
 ): Promise<void> {
 	// SECURITY: Freshness check at execution time
@@ -3703,7 +3683,6 @@ async function executeApprovedRequest(
 		observerClassification: approval.observerClassification,
 		observerConfidence: approval.observerConfidence,
 		requestId: approval.requestId,
-		recentlySent,
 		auditLogger,
 		mcpConversationStore,
 		turnConversationRef: approval.turnConversationRef,

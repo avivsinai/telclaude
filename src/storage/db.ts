@@ -264,6 +264,15 @@ function initializeSchema(database: Database.Database): void {
 		);
 		CREATE INDEX IF NOT EXISTS idx_bot_messages_chat ON bot_messages(chat_id, sent_at DESC);
 
+		-- Telegram turns that run now; rows left at start-up were interrupted (no message text)
+		CREATE TABLE IF NOT EXISTS chat_turns (
+			chat_id INTEGER NOT NULL,
+			message_id TEXT NOT NULL,
+			placeholder_id INTEGER,
+			started_at INTEGER NOT NULL,
+			PRIMARY KEY (chat_id, message_id)
+		);
+
 		-- Message reactions (emoji reactions on bot messages)
 		CREATE TABLE IF NOT EXISTS message_reactions (
 			chat_id INTEGER NOT NULL,

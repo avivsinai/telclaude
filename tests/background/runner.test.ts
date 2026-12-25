@@ -9,6 +9,14 @@ async function settle(ms = 30): Promise<void> {
 	await new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function isAlive(pid = 0): boolean {
+	try {
+		return process.kill(pid, 0);
+	} catch {
+		return false;
+	}
+}
+
 describe("background runner", () => {
 	let tempDir: string;
 
@@ -163,35 +171,34 @@ describe("background runner", () => {
 		expect(final?.result?.message).toBe("handled cron-run");
 	});
 
-	it("respects operator cancellation after a job is running", async () => {
+	it("aborts the work of a job that the operator cancels, also after a Telegram reconnect", async () => {
 		const { cancelJob, createJob, startBackgroundRunner, getJob } = await import(
 			"../../src/background/index.js"
 		);
-
 		const job = createJob({
 			title: "slow",
 			userId: "u",
 			tier: "WRITE_LOCAL",
-			payload: { kind: "noop", delayMs: 200, message: "slow ok" },
+			payload: { kind: "noop" },
 		});
+		let workSignal: AbortSignal | undefined;
+		const executors = {
+			noop: (_job: unknown, signal: AbortSignal) =>
+				new Promise<{ ok: boolean }>((resolve) => {
+					workSignal = signal;
+					signal.addEventListener("abort", () => resolve({ ok: true }));
+				}),
+		};
+		startBackgroundRunner({ executors }).stop(); // claims the job; a reconnect stops the runner
+		const handle = startBackgroundRunner({ executors });
 
-		const handle = startBackgroundRunner({
-			pollIntervalMs: 10,
-		});
-
-		// Let the runner claim it.
+		expect(cancelJob(job.id).transitioned).toBe(true);
 		await handle.tick();
-		await settle(10);
-
-		const { transitioned } = cancelJob(job.id);
-		expect(transitioned).toBe(true);
-
-		// Wait for executor to drain; cancellation should win.
-		await settle(400);
 		handle.stop();
 
-		const final = getJob(job.id);
-		expect(final?.status).toBe("cancelled");
+		expect(workSignal?.aborted, "the work got the cancel").toBe(true);
+		await settle(0);
+		expect(getJob(job.id)?.status).toBe("cancelled");
 	});
 
 	it("enforces tier gating: READ_ONLY cannot be queued via the spawn guard", async () => {
@@ -205,6 +212,60 @@ describe("background runner", () => {
 		expect(() => ensureCanSpawnCodexWorkUnit("SOCIAL")).toThrowError(/SOCIAL/);
 		expect(resolveCodexSandboxForTier("WRITE_LOCAL", "workspace-write")).toBe("read-only");
 		expect(resolveCodexSandboxForTier("FULL_ACCESS", "workspace-write")).toBe("workspace-write");
+	});
+});
+
+describe("processes of a background command", () => {
+	let tempDir: string;
+	let childPid: number | undefined;
+
+	beforeEach(() => {
+		tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "telclaude-bg-group-"));
+		childPid = undefined;
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+	});
+
+	afterEach(() => {
+		vi.useRealTimers();
+		if (childPid && isAlive(childPid)) process.kill(childPid, "SIGKILL");
+		fs.rmSync(tempDir, { recursive: true, force: true });
+	});
+
+	/** Runs a command that writes the pid of the program that it starts to the file "child". */
+	async function run(command: string, signal: AbortSignal): Promise<void> {
+		const { defaultCommandExecutor } = await import("../../src/background/index.js");
+		void defaultCommandExecutor(
+			{ id: "job", payload: { kind: "command", command, cwd: tempDir } } as never,
+			signal,
+		);
+		await vi.waitFor(() => {
+			childPid = Number(fs.readFileSync(path.join(tempDir, "child"), "utf8"));
+			expect(childPid).toBeGreaterThan(0);
+		});
+	}
+
+	it.each([
+		{ ignores: "shell and its child", command: "trap '' TERM; sleep 60 & echo $! >child; wait" },
+		{ ignores: "child", command: "(trap '' TERM; exec sleep 60) & echo $! >child; wait" },
+	])("end 5 s after the abort although this ignores SIGTERM: $ignores", async ({ command }) => {
+		const controller = new AbortController();
+		await run(command, controller.signal);
+
+		controller.abort();
+		vi.advanceTimersByTime(5_000);
+
+		await vi.waitFor(() => expect(isAlive(childPid), "child still runs").toBe(false));
+	});
+
+	it("end when the relay exits", async () => {
+		const listeners = process.listeners("exit");
+		await run("sleep 60 & echo $! >child; wait", new AbortController().signal);
+
+		for (const onExit of process.listeners("exit")) {
+			if (!listeners.includes(onExit)) onExit.call(process, 0);
+		}
+
+		await vi.waitFor(() => expect(isAlive(childPid), "child still runs").toBe(false));
 	});
 });
 

@@ -35,11 +35,7 @@ import {
 	logWhatsAppInboundForwardOutcome,
 	summarizeWhatsAppUpsert,
 } from "./inbound-observe.js";
-import {
-	isStaleWhatsAppBridgeGeneration,
-	shouldCreateWhatsAppBridgeSocket,
-	whatsappBridgeReconnectDelayMs,
-} from "./reconnect.js";
+import { isStaleWhatsAppBridgeGeneration, whatsappBridgeReconnectDelayMs } from "./reconnect.js";
 import { forwardWhatsAppInboundWithRetry } from "./relay-forward.js";
 
 const logger = pino({
@@ -53,6 +49,8 @@ const RELAY_INBOUND_URL =
 	process.env.TELCLAUDE_RELAY_INBOUND_URL ?? "http://telclaude:8790/v1/whatsapp/inbound";
 const INBOUND_SECRET = process.env.TELCLAUDE_WHATSAPP_INBOUND_SECRET?.trim();
 const BRIDGE_SECRET = process.env.TELCLAUDE_WHATSAPP_BRIDGE_SECRET?.trim();
+// Longer than the first reconnect delay and a handshake. The relay's request waits much longer.
+const SEND_CONNECTION_WAIT_MS = 15_000;
 const MAX_BODY_BYTES = 30 * 1024 * 1024;
 export const WHATSAPP_INBOUND_FORWARD_TIMEOUT_MS = 30_000;
 // The relay refuses a signed event that is older than 5 minutes, and the last attempt needs its time.
@@ -123,6 +121,8 @@ export class WhatsAppBridgeRuntime {
 	private generation = 0;
 	private reconnectAttempt = 0;
 	private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+	/** Sends that wait for the present connection to open. */
+	private readonly connectionWaiters = new Set<() => void>();
 	private readonly authDir: string;
 	private readonly authWriteTracker = createWhatsAppAuthWriteTracker();
 	private readonly idempotencyJournal: WhatsAppBridgeIdempotencyJournal;
@@ -151,19 +151,16 @@ export class WhatsAppBridgeRuntime {
 	}
 
 	start(): Promise<void> {
-		if (this.stopping) return Promise.resolve();
-		if (
-			!shouldCreateWhatsAppBridgeSocket({
-				connected: this.status.connected,
-				hasSocket: this.socket !== null,
-			})
-		) {
-			return Promise.resolve();
-		}
+		if (this.stopping || this.socket) return Promise.resolve();
 		if (this.starting) return this.starting;
-		this.starting = this.connect().finally(() => {
-			this.starting = null;
-		});
+		this.starting = this.connect()
+			.catch((err) => {
+				if (!this.stopping) this.scheduleReconnect(null, false);
+				throw err;
+			})
+			.finally(() => {
+				this.starting = null;
+			});
 		return this.starting;
 	}
 
@@ -171,6 +168,7 @@ export class WhatsAppBridgeRuntime {
 		request: WhatsAppBridgeSendRequest,
 		requestDigest: `sha256:${string}`,
 	): Promise<Record<string, unknown>> {
+		await this.waitForConnection();
 		if (this.stopping) {
 			return {
 				ok: false,
@@ -179,15 +177,6 @@ export class WhatsAppBridgeRuntime {
 				retryable: true,
 			};
 		}
-		if (this.reconnectTimer && !this.status.connected) {
-			return {
-				ok: false,
-				code: "whatsapp_bridge_not_connected",
-				reason: "WhatsApp bridge is not paired or not connected.",
-				retryable: true,
-			};
-		}
-		await this.start();
 		if (!this.socket || !this.status.connected) {
 			return {
 				ok: false,
@@ -214,12 +203,31 @@ export class WhatsAppBridgeRuntime {
 		);
 	}
 
+	/** Returns at once when no connection is on its way: only the operator can pair the device. */
+	private waitForConnection(): Promise<void> {
+		const { state } = this.status;
+		if (this.stopping || (state !== "starting" && state !== "disconnected")) {
+			return Promise.resolve();
+		}
+		return new Promise((resolve) => {
+			const done = (): void => {
+				clearTimeout(timer);
+				this.connectionWaiters.delete(done);
+				resolve();
+			};
+			const timer = setTimeout(done, SEND_CONNECTION_WAIT_MS);
+			this.connectionWaiters.add(done);
+		});
+	}
+
+	private releaseConnectionWaiters(): void {
+		for (const done of this.connectionWaiters) done();
+	}
+
 	private async connect(): Promise<void> {
 		this.clearReconnectTimer();
 		this.generation += 1;
 		const generation = this.generation;
-		this.endSocket(this.socket);
-		this.socket = null;
 
 		fs.mkdirSync(this.authDir, { recursive: true });
 		const api = (await import("@whiskeysockets/baileys")) as unknown as BaileysApi;
@@ -291,6 +299,7 @@ export class WhatsAppBridgeRuntime {
 			lastDisconnectReason: "shutdown",
 		};
 		this.endSocket(socket);
+		this.releaseConnectionWaiters();
 
 		const starting = this.starting;
 		this.shutdownPromise = (async () => {
@@ -331,6 +340,7 @@ export class WhatsAppBridgeRuntime {
 				lastConnectionAtMs: Date.now(),
 				lastDisconnectReason: undefined,
 			};
+			this.releaseConnectionWaiters();
 			logger.info("WhatsApp bridge connected.");
 			return;
 		}
