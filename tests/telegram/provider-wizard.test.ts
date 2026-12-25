@@ -190,5 +190,6 @@ describe("provider add wizard", () => {
 		);
 		const reply = api.sendMessage.mock.calls.at(-1)?.[1];
 		expect(reply).toContain("add israel-services.internal to TELCLAUDE_INTERNAL_HOSTS");
+		expect(reply).toContain("replaces the default list");
 	});
 });
