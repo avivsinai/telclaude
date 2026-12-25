@@ -111,7 +111,7 @@ export type HermesRuntimeMcpAuthorityActivation = {
 		readonly connection: TelclaudeMcpAuthorityConnection;
 		readonly nowMs?: number;
 		readonly ttlMs?: number;
-	}): { readonly id: string; readonly expiresAtMs: number };
+	}): { readonly id: string; readonly expiresAtMs: number } | undefined;
 	revoke(id: string, reason?: string, nowMs?: number): boolean;
 };
 
