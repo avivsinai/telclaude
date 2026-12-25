@@ -3036,7 +3036,10 @@ async function handleApproveCommand(
 	});
 	if (sideEffectApproval.handled) {
 		if (sideEffectApproval.ok) {
-			await msg.reply("Hermes side-effect approved. The prepared action can execute now.");
+			await msg.reply(
+				sideEffectApproval.execution?.message ??
+					"Hermes side-effect approved. The prepared action can execute now.",
+			);
 		} else {
 			await msg.reply(sideEffectApproval.reason);
 		}

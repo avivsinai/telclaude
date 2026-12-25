@@ -35,6 +35,7 @@ import {
 	createTelclaudeLiveMcpNodeHttpServer,
 	createTelclaudeLiveMcpRelayHttpServer,
 	type TelclaudeLiveMcpRelayClients,
+	type TelclaudeLiveMcpRelayHttpServer,
 } from "./live-server.js";
 import {
 	createTelclaudeMcpSideEffectLedger,
@@ -75,6 +76,9 @@ export type TelclaudeLiveMcpRuntime = {
 	readonly endpoints: readonly TelclaudeLiveMcpListenEndpoint[];
 	readonly registry: TelclaudeMcpAuthorityRegistry | null;
 	readonly ledger: TelclaudeMcpSideEffectLedger | null;
+	readonly executeApprovedProviderWrite:
+		| TelclaudeLiveMcpRelayHttpServer["executeApprovedProviderWrite"]
+		| null;
 	issueProbeTokenBundle(
 		input: TelclaudeLiveMcpRuntimeProbeTokenInput,
 	): TelclaudeLiveMcpProbeTokenBundle;
@@ -251,6 +255,7 @@ export async function startTelclaudeLiveMcpRuntime(
 		createFailClosedTelclaudeLiveMcpRelayClients();
 	const bindConfigs = liveMcpBindConfigs(options.config);
 	const endpoints: TelclaudeLiveMcpListenEndpoint[] = [];
+	const liveServers: TelclaudeLiveMcpRelayHttpServer[] = [];
 	try {
 		for (const bind of bindConfigs) {
 			const liveServer = createTelclaudeLiveMcpRelayHttpServer({
@@ -274,6 +279,7 @@ export async function startTelclaudeLiveMcpRuntime(
 				nowMs: options.nowMs,
 				isTurnBlocked: options.isTurnBlocked,
 			});
+			liveServers.push(liveServer);
 			const nodeServer = createTelclaudeLiveMcpNodeHttpServer(liveServer, {
 				path: options.config.path,
 				resolveConnection: (request) => resolver.resolveConnection(request),
@@ -293,7 +299,8 @@ export async function startTelclaudeLiveMcpRuntime(
 		throw error;
 	}
 	const [endpoint] = endpoints;
-	if (!endpoint) {
+	const [primaryServer] = liveServers;
+	if (!endpoint || !primaryServer) {
 		resolver.clear();
 		registry.clear();
 		throw new Error("live MCP runtime did not create a listen endpoint");
@@ -396,6 +403,7 @@ export async function startTelclaudeLiveMcpRuntime(
 		endpoints,
 		registry,
 		ledger,
+		executeApprovedProviderWrite: primaryServer.executeApprovedProviderWrite,
 		issueProbeTokenBundle,
 		activateRuntimeAuthority(input) {
 			if (stopped) throw new Error("live MCP runtime is stopped");
@@ -455,7 +463,6 @@ export function createFailClosedTelclaudeLiveMcpRelayClients(
 		webFetch: fail,
 		webSearch: fail,
 		browse: fail,
-		browseAct: fail,
 		browseActPrepare: fail,
 		imageGenerate: fail,
 		tts: fail,
@@ -486,6 +493,7 @@ function disabledRuntime(): TelclaudeLiveMcpRuntime {
 		endpoints: [],
 		registry: null,
 		ledger: null,
+		executeApprovedProviderWrite: null,
 		issueProbeTokenBundle() {
 			throw new Error("live MCP runtime is disabled");
 		},

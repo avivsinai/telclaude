@@ -263,67 +263,6 @@ describe("BrowserActExecutor entry-page navigation (Option A)", () => {
 	});
 });
 
-describe("BrowserActExecutor inline act", () => {
-	it("refuses inline fill without dispatching or opening custody", async () => {
-		const driver = new FakeDriver(new FakeLivePage(PAGE_URL, PAGE_DOM), new FakeContext(), {});
-		const { executor, pool } = buildExecutor({ driver });
-
-		await expect(
-			executor.act(
-				commitRequest("n/a", {
-					verb: "fill",
-					target: "#email",
-					submittedValues: "a@b.com",
-				}),
-			),
-		).rejects.toMatchObject({ code: "browser_act_inline_disabled" });
-		expect(driver.dispatched).toHaveLength(0);
-		expect(driver.settleCalls).toBe(0);
-		expect(driver.page.closes).toBe(0);
-		expect(driver.context.closes).toBe(0);
-		expect(pool.size()).toBe(0);
-	});
-
-	it("refuses committing verbs on the inline path before dispatch", async () => {
-		const { executor } = buildExecutor({});
-		await expect(executor.act(commitRequest("n/a"))).rejects.toMatchObject({
-			code: "browser_act_inline_disabled",
-		});
-	});
-
-	it("refuses an inline goto (committing) WITHOUT dispatching the navigation", async () => {
-		const driver = new FakeDriver(new FakeLivePage(PAGE_URL, PAGE_DOM), new FakeContext(), {});
-		const { executor, pool } = buildExecutor({ driver });
-		await expect(
-			executor.act(
-				commitRequest("n/a", {
-					verb: "goto",
-					target: undefined,
-					submittedValues: "https://shop.example.com/account/delete",
-				}),
-			),
-		).rejects.toMatchObject({ code: "browser_act_inline_disabled" });
-		expect(driver.dispatched).toHaveLength(0);
-		expect(driver.dispatched.some((d) => d.verb === "goto")).toBe(false);
-		expect(driver.settleCalls).toBe(0);
-		expect(pool.size()).toBe(0);
-	});
-
-	it("refuses an inline act carrying a resolved login session with the same hard gate", async () => {
-		const driver = new FakeDriver(new FakeLivePage(PAGE_URL, PAGE_DOM), new FakeContext(), {});
-		const { executor, pool } = buildExecutor({ driver });
-		const cookieBearing = {
-			...commitRequest("n/a", { verb: "fill", target: "#email", submittedValues: "a@b.com" }),
-			session: { storageState: { cookies: [] }, originScope: ["shop.example.com"] },
-		} as BrowserActRequest;
-		await expect(executor.act(cookieBearing)).rejects.toMatchObject({
-			code: "browser_act_inline_disabled",
-		});
-		expect(driver.dispatched).toHaveLength(0);
-		expect(pool.size()).toBe(0);
-	});
-});
-
 describe("BrowserActExecutor prepareIntent", () => {
 	it("holds the live driver + approved values without firing the act", async () => {
 		const driver = new FakeDriver(new FakeLivePage(PAGE_URL, PAGE_DOM), new FakeContext());
