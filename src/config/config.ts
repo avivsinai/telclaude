@@ -1125,8 +1125,28 @@ export function loadConfig(): TelclaudeConfig {
 			}
 			return TelclaudeConfigSchema.parse({});
 		}
-		throw err;
+		throw describeConfigError(err, configPath);
 	}
+}
+
+/** Name the file and say in plain words what is wrong with it. */
+function describeConfigError(err: unknown, configPath: string): unknown {
+	if (err instanceof SyntaxError) {
+		const reason = err.message
+			.replace(/^JSON5: /, "")
+			.replace(/at (\d+):(\d+)$/, "at line $1, column $2");
+		return new Error(`${configPath} is not valid JSON5: ${reason}`, { cause: err });
+	}
+	if (err instanceof z.ZodError) {
+		const issues = err.issues.map(
+			(issue) => `  ${issue.path.join(".") || "(top level)"}: ${issue.message}`,
+		);
+		return new Error(
+			`the config from ${configPath} and its overlays has wrong values:\n${issues.join("\n")}`,
+			{ cause: err },
+		);
+	}
+	return err;
 }
 
 /**

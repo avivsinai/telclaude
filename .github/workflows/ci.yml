@@ -25,10 +25,9 @@ jobs:
   verify:
     name: Verify
     runs-on: ubuntu-latest
-    # The Hermes wrapper suite adds heavy crypto/containment tests; tests/commands/hermes.test.ts
-    # alone runs ~15 min as a single file (vitest can't parallelize within one file), which set a
-    # floor above the old 10-min cap. William's pull-based GitOps deployer gates on Verify.
-    # Follow-up: split hermes.test.ts so vitest parallelizes it and this can come back down.
+    # A ceiling for a hung run, not the expected time. It includes the system dependency step
+    # below, which may take up to 25 min. William's pull-based GitOps deployer gates on Verify, so
+    # check the real run times before you lower it.
     timeout-minutes: 45
     steps:
       - name: Checkout

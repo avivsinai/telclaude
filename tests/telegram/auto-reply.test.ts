@@ -34,7 +34,6 @@ const verifyTOTPImpl = vi.hoisted(() => vi.fn(async () => false));
 const disableTOTPImpl = vi.hoisted(() => vi.fn(async () => false));
 const isTOTPDaemonAvailableImpl = vi.hoisted(() => vi.fn(async () => true));
 const collectUpdateStatusImpl = vi.hoisted(() => vi.fn());
-const dispatchMainDeployImpl = vi.hoisted(() => vi.fn());
 const loggerImpl = vi.hoisted(() => ({
 	info: vi.fn(),
 	warn: vi.fn(),
@@ -126,7 +125,6 @@ vi.mock("../../src/security/totp.js", () => ({
 
 vi.mock("../../src/services/update-deploy.js", () => ({
 	collectUpdateStatus: (...args: unknown[]) => collectUpdateStatusImpl(...args),
-	dispatchMainDeploy: (...args: unknown[]) => dispatchMainDeployImpl(...args),
 }));
 
 vi.mock("../../src/telegram/system-context.js", () => ({
@@ -1020,7 +1018,6 @@ describe("auto-reply control commands", () => {
 			mainShortSha: "2222222",
 			relation: "behind",
 			aheadBy: 2,
-			workflowUrl: "https://github.com/avivsinai/telclaude/actions/workflows/ci.yml",
 			...overrides,
 		};
 	}
@@ -1054,12 +1051,6 @@ describe("auto-reply control commands", () => {
 		isTOTPDaemonAvailableImpl.mockResolvedValue(true);
 		collectUpdateStatusImpl.mockReset();
 		collectUpdateStatusImpl.mockResolvedValue(updateStatus());
-		dispatchMainDeployImpl.mockReset();
-		dispatchMainDeployImpl.mockResolvedValue({
-			ok: true,
-			workflowUrl: "https://github.com/avivsinai/telclaude/actions/workflows/ci.yml",
-			runUrl: "https://github.com/avivsinai/telclaude/actions/runs/123",
-		});
 		sendProviderOtpImpl.mockReset();
 		sendProviderOtpImpl.mockResolvedValue({ status: "ok" });
 	});
@@ -1073,7 +1064,6 @@ describe("auto-reply control commands", () => {
 		disableTOTPImpl.mockReset();
 		isTOTPDaemonAvailableImpl.mockReset();
 		collectUpdateStatusImpl.mockReset();
-		dispatchMainDeployImpl.mockReset();
 		sendProviderOtpImpl.mockReset();
 		loggerImpl.info.mockReset();
 		loggerImpl.warn.mockReset();
@@ -1315,68 +1305,7 @@ describe("auto-reply control commands", () => {
 		expect(executeHermesQueryImpl).not.toHaveBeenCalled();
 		expect(collectUpdateStatusImpl).toHaveBeenCalledTimes(1);
 		expect(replies.at(-1)).toContain("Running v1.2.3 @1111111 · main @2222222 — 2 commits behind.");
-		expect(replies.at(-1)).toContain("/update deploy to ship current main.");
-	});
-
-	it("admin-gates /update deploy", async () => {
-		await dispatchControl("/update deploy");
-
-		expect(dispatchMainDeployImpl).not.toHaveBeenCalled();
-		expect(replies.at(-1)).toBe("Only admin can deploy updates.");
-	});
-
-	it("confirms and dispatches /update deploy", async () => {
-		seedAdmin();
-
-		await dispatchControl("/update deploy");
-		const pendingReply = replies.at(-1) ?? "";
-		const token = pendingReply.match(/\/update deploy (deploy-[a-f0-9]+)/)?.[1];
-		expect(token).toBeTruthy();
-		expect(dispatchMainDeployImpl).not.toHaveBeenCalled();
-
-		await dispatchControl(`/update deploy ${token}`);
-
-		expect(dispatchMainDeployImpl).toHaveBeenCalledTimes(1);
-		expect(replies.at(-1)).toContain("Deploy workflow dispatched:");
-		expect(replies.at(-1)).toContain("https://github.com/avivsinai/telclaude/actions/runs/123");
-		expect(replies.at(-1)).toContain("live Hermes runtime gates");
-	});
-
-	it("surfaces GitHub App Actions permission failures from /update deploy", async () => {
-		seedAdmin();
-		dispatchMainDeployImpl.mockResolvedValueOnce({
-			ok: false,
-			code: "forbidden",
-			message:
-				"GitHub App permission denied. Ask the operator to grant Actions: write. Fallback: gh workflow run ci.yml --ref main",
-			workflowUrl: "https://github.com/avivsinai/telclaude/actions/workflows/ci.yml",
-		});
-
-		await dispatchControl("/update deploy");
-		const token = (replies.at(-1) ?? "").match(/\/update deploy (deploy-[a-f0-9]+)/)?.[1];
-		expect(token).toBeTruthy();
-		await dispatchControl(`/update deploy ${token}`);
-
-		expect(replies.at(-1)).toContain("Actions: write");
-		expect(replies.at(-1)).toContain("gh workflow run ci.yml --ref main");
-	});
-
-	it("handles missing GitHub App config before minting a deploy confirmation", async () => {
-		seedAdmin();
-		collectUpdateStatusImpl.mockResolvedValueOnce(
-			updateStatus({
-				ok: false,
-				code: "not_configured",
-				message: "GitHub App is not configured. Run telclaude secrets setup-github-app.",
-			}),
-		);
-
-		await dispatchControl("/update deploy");
-
-		expect(dispatchMainDeployImpl).not.toHaveBeenCalled();
-		expect(replies.at(-1)).toContain("GitHub App is not configured");
-		expect(replies.at(-1)).toContain("Fallback: gh workflow run ci.yml --ref main");
-		expect(replies.at(-1)).not.toContain("To confirm");
+		expect(replies.at(-1)).toContain("main deploys by itself after its checks pass.");
 	});
 
 	it("rate limits bare /start help replies", async () => {
