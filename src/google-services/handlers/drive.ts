@@ -3,7 +3,7 @@
  */
 
 import type { Readable } from "node:stream";
-import { google } from "googleapis";
+import { google } from "../google-apis.js";
 import { createGoogleAuth, formatError } from "../handler-utils.js";
 import type { FetchRequest, FetchResponse } from "../types.js";
 
