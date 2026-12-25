@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Curator: the "skill looks unused" suggestion is gone. Nothing recorded skill use, so it named every agent skill older than 30 days.
 - Removed `hermes private-runtime status`: it always returned the same constant. Use `hermes verify-live` to check the runtime.
 - `hermes doctor --probes --compat-lock` warns with the number of lockfile digests that no longer match the source. The exit code is unchanged.
+- Security: a text file is not sent to Telegram when its secret scan fails. Before, a very long match crashed the scan and the file was sent. Some text files of several MB with one very long unbroken run of characters are now refused.
 - `hermes verify-live` fails the memory and provider checks when the tool call returned an error or no result. Before, a call was enough, so an expired provider login looked healthy.
 - Security: do not quote malformed vault JSON in client errors, request logs or decrypted-entry errors.
 - Daily usage caps hold for the whole UTC day: the 60-second cleanup no longer deletes the day counters.
