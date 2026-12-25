@@ -216,7 +216,7 @@ export function registerDoctorCommand(program: Command): void {
 					process.exitCode = exitCodeFromReport(report);
 				} catch (err) {
 					logger.error({ error: String(err) }, "doctor command failed");
-					console.error(`Error: ${err}`);
+					console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
 					process.exit(1);
 				}
 			},

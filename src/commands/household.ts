@@ -255,11 +255,11 @@ function mediaCheck(
 	required: boolean,
 ): CheckResult {
 	if (activation.enabled) {
-		return pass(
+		return warn(
 			"household.media",
 			"media",
-			"Household media activation gates are green",
-			`eligible bindings=${activation.eligibleBindingIds.size}`,
+			"Household media gates are green, but media processing is not connected in this release",
+			`Voice notes and documents are not processed; eligible bindings=${activation.eligibleBindingIds.size}`,
 		);
 	}
 	const summary = `Household media inactive: ${activation.reason}`;

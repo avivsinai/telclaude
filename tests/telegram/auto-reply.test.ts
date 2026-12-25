@@ -467,6 +467,18 @@ describe("auto-reply executeAndReply", () => {
 		expect(captureTelegramTurnMemoryImpl).not.toHaveBeenCalled();
 	});
 
+	it("does not record a secret-blocked answer as delivered when streaming is off", async () => {
+		executeHermesQueryImpl.mockReturnValueOnce(successfulTurn(`ghp_${"a1B2".repeat(9)}`));
+
+		const ctx = baseCtx();
+		await autoReplyTest.executeAndReply(ctx as never);
+
+		expect(ctx.auditLogger.log.mock.calls).toEqual([
+			[expect.objectContaining({ outcome: "blocked" })],
+		]);
+		expect(captureTelegramTurnMemoryImpl).not.toHaveBeenCalled();
+	});
+
 	describe("a second message during a turn", () => {
 		let finishFirst: () => void;
 

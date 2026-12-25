@@ -63,6 +63,7 @@ import { buildRuntimeSnapshot } from "../system-metadata.js";
 import { sendAdminAlert } from "../telegram/admin-alert.js";
 import { sendApprovalScopeCard } from "../telegram/cards/create-helpers.js";
 import { initCardSystem } from "../telegram/cards/init.js";
+import { TELEGRAM_REQUEST_TIMEOUT_SECONDS } from "../telegram/constants.js";
 import { handleAnthropicProxyRequest, isAnthropicProxyRequest } from "./anthropic-proxy.js";
 import { buildAttachmentFilename, ensureDocumentsDir } from "./attachment-helpers.js";
 import { mintGitProxyToken } from "./git-proxy-auth.js";
@@ -946,7 +947,9 @@ async function getRelayTelegramApi(overrideApi?: Api): Promise<Api> {
 	if (!cachedTelegramApi) {
 		cachedTelegramApi = readEnv().then(({ telegramBotToken }) => {
 			initCardSystem();
-			return new Bot(telegramBotToken).api;
+			return new Bot(telegramBotToken, {
+				client: { timeoutSeconds: TELEGRAM_REQUEST_TIMEOUT_SECONDS },
+			}).api;
 		});
 	}
 	return cachedTelegramApi;

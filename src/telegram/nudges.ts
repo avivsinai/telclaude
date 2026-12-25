@@ -2,6 +2,7 @@ import type { Api } from "grammy";
 import { collectCronOverview } from "../commands/cron.js";
 import { listCronJobs } from "../cron/store.js";
 import type { CronAction } from "../cron/types.js";
+import { TELCLAUDE_MCP_SIDE_EFFECT_HUMAN_APPROVAL_TOOL_KEY_PREFIX } from "../hermes/mcp/side-effect-human-approval.js";
 import { getChildLogger } from "../logging.js";
 import { getEntries } from "../memory/store.js";
 import {
@@ -187,7 +188,12 @@ export function createNudgeEngine(opts: {
 	async function nudgeApprovalWaiting(): Promise<void> {
 		const now = Date.now();
 		const planApproval = getMostRecentPendingPlanApproval(opts.chatId);
-		const regularApprovals = getPendingApprovalsForChat(opts.chatId);
+		// The nudge card has an Approve button, which would use up a Hermes approval without running
+		// it. Those are approved with the code on their own card.
+		const regularApprovals = getPendingApprovalsForChat(opts.chatId).filter(
+			(approval) =>
+				!approval.toolKey?.startsWith(TELCLAUDE_MCP_SIDE_EFFECT_HUMAN_APPROVAL_TOOL_KEY_PREFIX),
+		);
 		const candidates = [
 			...regularApprovals.map((approval) => ({
 				nonce: approval.nonce,

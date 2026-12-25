@@ -450,16 +450,7 @@ export class StreamingResponse {
 				"secrets detected in rollover chunk — aborting rollover",
 			);
 			// Replace the current message with a warning and stop streaming
-			try {
-				await this.api.editMessageText(
-					this.chatId,
-					this.messageId,
-					"⚠️ Response blocked by security filter.\n\n" +
-						"The response contained what appears to be sensitive credentials.",
-				);
-			} catch {
-				// Best effort
-			}
+			await this.replaceWithBlockedWarning(this.messageId);
 			this.isFinished = true;
 			return;
 		}
@@ -687,9 +678,6 @@ export class StreamingResponse {
 		const filterResult = filterWithOptionalConfig(this.content, this.config.secretFilterConfig);
 
 		if (filterResult.blocked) {
-			const blockedMsg =
-				"⚠️ Response blocked by security filter.\n\n" +
-				"The response contained what appears to be sensitive credentials.";
 			logger.warn(
 				{ chatId: this.chatId, patterns: filterResult.matches.map((m) => m.pattern) },
 				"secrets detected in final streaming content",
@@ -703,11 +691,7 @@ export class StreamingResponse {
 				}
 			}
 			// Replace the current message with a warning
-			try {
-				await this.api.editMessageText(this.chatId, this.messageId, blockedMsg);
-			} catch {
-				// Best effort
-			}
+			await this.replaceWithBlockedWarning(this.messageId);
 			return "blocked";
 		}
 
@@ -780,6 +764,42 @@ export class StreamingResponse {
 		await this.reactionController?.setDone();
 
 		return "delivered";
+	}
+
+	/**
+	 * Replace a blocked message with a warning. When Telegram rejects the edit, the message is
+	 * deleted and the warning is sent as a new one.
+	 */
+	private async replaceWithBlockedWarning(messageId: number): Promise<void> {
+		const warning =
+			"⚠️ Response blocked by security filter.\n\n" +
+			"The response contained what appears to be sensitive credentials.";
+		try {
+			await this.api.editMessageText(this.chatId, messageId, warning);
+			return;
+		} catch (err) {
+			if (String(err).includes("message is not modified")) return;
+			logger.warn(
+				{ chatId: this.chatId, error: String(err) },
+				"warning edit rejected, deleting the blocked message",
+			);
+		}
+		try {
+			await this.api.deleteMessage(this.chatId, messageId);
+		} catch (err) {
+			logger.error(
+				{ chatId: this.chatId, messageId, error: String(err) },
+				"blocked message could not be replaced or deleted and may still be visible",
+			);
+		}
+		try {
+			const sent = await this.api.sendMessage(this.chatId, warning, {
+				message_thread_id: this.messageThreadId,
+			});
+			this.messageId = sent.message_id;
+		} catch (err) {
+			logger.warn({ chatId: this.chatId, error: String(err) }, "blocked warning not sent");
+		}
 	}
 
 	/**

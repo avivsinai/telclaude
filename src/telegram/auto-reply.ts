@@ -166,6 +166,7 @@ import {
 	handleStartOnboarding,
 	sendPostAuthStatusCard,
 } from "./onboarding.js";
+import { filterWithOptionalConfig } from "./outbound.js";
 import { computeBackoff, resolveReconnectPolicy, sleepWithAbort } from "./reconnect.js";
 import type { StreamDelivery, StreamingResponse } from "./streaming.js";
 import { buildSystemInfoContext } from "./system-context.js";
@@ -1959,6 +1960,12 @@ async function executeWithSession(
 						} else {
 							// Non-streaming fallback
 							await msg.reply(finalResponse);
+							// reply() sends a notice in place of an answer that holds a secret.
+							const { blocked } = filterWithOptionalConfig(
+								finalResponse,
+								ctx.config.security?.secretFilter,
+							);
+							if (blocked) delivery = "blocked";
 						}
 						// The user has the answer: a restart from here on must not replace it with a notice.
 						endChatTurn(msg.chatId, msg.id);

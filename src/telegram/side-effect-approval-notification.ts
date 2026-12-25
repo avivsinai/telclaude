@@ -3,6 +3,7 @@ import { readEnv } from "../env.js";
 import { redactSecrets } from "../security/output-filter.js";
 import { sendApprovalCard } from "./cards/create-helpers.js";
 import { initCardSystem } from "./cards/init.js";
+import { TELEGRAM_REQUEST_TIMEOUT_SECONDS } from "./constants.js";
 
 export type SideEffectApprovalNotification = {
 	readonly chatId: number;
@@ -20,7 +21,9 @@ export async function sendConfiguredSideEffectApprovalNotificationCard(
 	if (!configuredTelegramApi) {
 		configuredTelegramApi = readEnv().then(({ telegramBotToken }) => {
 			initCardSystem();
-			return new Bot(telegramBotToken).api;
+			return new Bot(telegramBotToken, {
+				client: { timeoutSeconds: TELEGRAM_REQUEST_TIMEOUT_SECONDS },
+			}).api;
 		});
 	}
 	await sendSideEffectApprovalNotificationCard(await configuredTelegramApi, input);
