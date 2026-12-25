@@ -2408,6 +2408,9 @@ export function registerHermesCommand(program: Command): void {
 					for (const check of report.checks) {
 						console.log(`- ${check.status.toUpperCase()} ${check.name}: ${check.detail}`);
 					}
+					for (const warning of report.warnings) {
+						console.log(`- WARN ${warning}`);
+					}
 				}
 				process.exitCode = report.status === "pass" ? 0 : 1;
 			},

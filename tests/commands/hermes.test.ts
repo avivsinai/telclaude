@@ -1205,6 +1205,59 @@ describe("Hermes wrapper foundation", () => {
 		expect(report.status).toBe("pass");
 	});
 
+	it("warns about stale lockfile digests in doctor without failing it", async () => {
+		const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "hermes-doctor-stale-"));
+		const matrixPath = path.join(tempDir, "feature-probes.json");
+		const lockfilePath = path.join(tempDir, "hermes-compat.lock.json");
+		const [probe] = featureProbeMatrix.probes;
+		const matrix = {
+			...featureProbeMatrix,
+			probes: [probe, { ...probe, surface_id: "surface.fresh" }],
+		};
+		writeJson(matrixPath, matrix);
+		const draft = buildCompatibilityLockfileDraft({
+			pin: hermesPin,
+			featureProbeMatrix: matrix,
+			wrapperPackageVersion: "0.7.1",
+		});
+		const doctor = (...extra: string[]) =>
+			runHermesCommand([
+				"hermes",
+				"doctor",
+				"--probes",
+				"--feature-probes",
+				matrixPath,
+				"--compat-lock",
+				"--lockfile",
+				lockfilePath,
+				...extra,
+			]);
+
+		writeJson(lockfilePath, draft);
+		expect((await doctor()).stdout).not.toContain("WARN");
+
+		writeJson(lockfilePath, {
+			...draft,
+			adapterApiSignatures: {
+				...draft.adapterApiSignatures,
+				[probe.surface_id]: "sha256:old",
+			},
+			paritySuiteDigests: { p0: "sha256:old" },
+		});
+		const text = await doctor();
+		expect(text.stdout).toContain("1 of 2 adapterApiSignatures entries are stale");
+		expect(text.stdout).toContain("1 of 1 paritySuiteDigests entries are stale");
+		expect(text.exitCode).toBe(0);
+		const json = await doctor("--json");
+		expect(JSON.parse(json.stdout)).toMatchObject({
+			status: "pass",
+			warnings: [
+				expect.stringContaining("1 of 2 adapterApiSignatures"),
+				expect.stringContaining("1 of 1 paritySuiteDigests"),
+			],
+		});
+	});
+
 	it("uses the compatibility lockfile Hermes pin as the default doctor pin", async () => {
 		const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "hermes-lockfile-pin-"));
 		writeJson(path.join(tempDir, "docs/hermes/hermes-compat.lock.json"), compatLockfile);

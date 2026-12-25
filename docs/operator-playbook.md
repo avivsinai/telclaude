@@ -287,7 +287,7 @@ pnpm dev hermes network-probes --allow-run
 pnpm dev hermes verify-live
 ```
 
-Treat `doctor` + `probes` + `verify-live` as the **Hermes runtime** readiness gate: doctor fails closed unless the pinned feature-probe matrix and compatibility lockfile are present and green, `prove --upstream-clean` proves the checkout is unmodified upstream, and `verify-live` exercises the live contained runtime end to end. These commands are not a prerequisite for Clalit pills or secretless Grok reads.
+Treat `doctor` + `probes` + `verify-live` as the **Hermes runtime** readiness gate: doctor fails closed unless the recorded feature-probe matrix and compatibility lockfile are present, green and consistent (it runs no probe, and only warns when the lockfile is older than the source), `prove --upstream-clean` proves the checkout is unmodified upstream, and `verify-live` exercises the live contained runtime end to end. These commands are not a prerequisite for Clalit pills or secretless Grok reads.
 
 ### Clalit / Grok product canaries
 

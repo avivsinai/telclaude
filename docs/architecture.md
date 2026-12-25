@@ -351,6 +351,8 @@ Because the runtime is wrapped rather than forked, telclaude does not "trust the
 - **Runtime tool-surface gate** — `telclaude hermes verify-live`'s `runtime.toolset_inventory` docker-execs `_get_platform_tools(load_config(), "api_server")` in the contained runtime and fails closed unless the resolved native toolset is exactly `[skills, telclaudeRelay, todo]`; `runtime.skill_manage_write_denied` execs `skill_manage(create)` in-container and passes only on genuine FS write-denial. This is distinct from served-MCP containment (below): it proves the *agent's own* native surface, not the relay endpoint's served surface.
 - **Live canary** — `telclaude hermes verify-live` exercises the contained runtime, live MCP, and provider canaries end to end.
 
+`doctor --probes --compat-lock` reads recorded files only. It proves that the pin, the committed probe matrix and the lockfile are well formed and agree with each other. It runs no probe, so it does not prove that the recorded results hold for the current source. It warns with the number of lockfile digests that no longer match the source; the warning does not change the exit code, and CI does not fail on it.
+
 Production readiness is `doctor` (pin + green matrix + consistent compatibility lockfile) plus `probes` plus `verify-live`. Rollback is the previous container image: redeploy the prior pinned digest with the same overlay.
 
 ### Signed Evidence & Attestations

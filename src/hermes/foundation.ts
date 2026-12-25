@@ -904,6 +904,8 @@ export type HermesDoctorReport = {
 	status: "pass" | "fail";
 	pin: HermesPin | null;
 	checks: Array<{ name: string; status: "pass" | "fail"; detail: string }>;
+	/** Not a failure: the status and the exit code do not depend on it. */
+	warnings: string[];
 };
 
 export function parseHermesPin(rawPin: string | undefined): HermesPin | null {
@@ -1239,6 +1241,45 @@ export function collectFeatureProbeEvidence(
 	return { schemaVersion: 1, results };
 }
 
+function computeAdapterApiSignatures(matrix: FeatureProbeMatrix): Record<string, string> {
+	return Object.fromEntries(
+		matrix.probes.map((probe) => [
+			probe.surface_id,
+			computeHermesArtifactDigest({
+				probe: {
+					surface_id: probe.surface_id,
+					documented_seam: probe.documented_seam,
+					probe_command: probe.probe_command,
+					expected_result: probe.expected_result,
+					negative_probe: probe.negative_probe,
+					security_scope: probe.security_scope,
+					approval_equivalent: probe.approval_equivalent,
+					failure_outcome: probe.failure_outcome,
+				},
+				files: computeFileSetDigest(hermesAdapterSignatureFilesForSurface(probe.surface_id)),
+			}),
+		]),
+	);
+}
+
+function computeParitySuiteDigests(): Record<string, string> {
+	return { p0: computeFileSetDigest(P0_PARITY_DIGEST_FILES) };
+}
+
+function describeStaleDigests(
+	name: string,
+	recorded: Record<string, string>,
+	current: Record<string, string>,
+): string[] {
+	const keys = [...new Set([...Object.keys(recorded), ...Object.keys(current)])];
+	const stale = keys.filter((key) => recorded[key] !== current[key]);
+	return stale.length === 0
+		? []
+		: [
+				`compatibility lockfile: ${stale.length} of ${keys.length} ${name} entries are stale; the source changed after the lockfile was written`,
+			];
+}
+
 export function buildCompatibilityLockfileDraft(input: {
 	pin: HermesPin | null;
 	featureProbeMatrix: unknown;
@@ -1263,24 +1304,7 @@ export function buildCompatibilityLockfileDraft(input: {
 			status: probe.status === "pass" ? "pass" : "fail",
 			evidence_path: probe.evidence_path,
 		})),
-		adapterApiSignatures: Object.fromEntries(
-			parsed.data.probes.map((probe) => [
-				probe.surface_id,
-				computeHermesArtifactDigest({
-					probe: {
-						surface_id: probe.surface_id,
-						documented_seam: probe.documented_seam,
-						probe_command: probe.probe_command,
-						expected_result: probe.expected_result,
-						negative_probe: probe.negative_probe,
-						security_scope: probe.security_scope,
-						approval_equivalent: probe.approval_equivalent,
-						failure_outcome: probe.failure_outcome,
-					},
-					files: computeFileSetDigest(hermesAdapterSignatureFilesForSurface(probe.surface_id)),
-				}),
-			]),
-		),
+		adapterApiSignatures: computeAdapterApiSignatures(parsed.data),
 		capabilities: {
 			plugins: ["platform-adapter", "tool-registration", "curated-skills-profile"],
 			mcp: [
@@ -1300,9 +1324,7 @@ export function buildCompatibilityLockfileDraft(input: {
 		],
 		generatedProfileSchemaVersion: "1",
 		wrapperPackageVersion: input.wrapperPackageVersion,
-		paritySuiteDigests: {
-			p0: computeFileSetDigest(P0_PARITY_DIGEST_FILES),
-		},
+		paritySuiteDigests: computeParitySuiteDigests(),
 		noForkProofEvidencePath: input.noForkProofEvidencePath ?? DEFAULT_NO_FORK_PROOF_PATH,
 		sourceDriftSignals: {
 			sourceCommit: currentGitCommit(),
@@ -1319,6 +1341,7 @@ export function buildHermesDoctorReport(options: {
 	lockfileMissing?: string;
 }): HermesDoctorReport {
 	const checks: HermesDoctorReport["checks"] = [];
+	const warnings: string[] = [];
 	const pin = options.pin ?? null;
 	if (pin) {
 		checks.push({ name: "hermes.pin", status: "pass", detail: "pinned Hermes artifact supplied" });
@@ -1386,12 +1409,28 @@ export function buildHermesDoctorReport(options: {
 					? "compatibility lockfile schema is valid and tied to the current probe matrix"
 					: consistencyFailures.join("; "),
 		});
+		const matrix = FeatureProbeMatrixSchema.safeParse(options.featureProbeMatrix);
+		if (parsed.success && matrix.success) {
+			warnings.push(
+				...describeStaleDigests(
+					"adapterApiSignatures",
+					parsed.data.adapterApiSignatures,
+					computeAdapterApiSignatures(matrix.data),
+				),
+				...describeStaleDigests(
+					"paritySuiteDigests",
+					parsed.data.paritySuiteDigests,
+					computeParitySuiteDigests(),
+				),
+			);
+		}
 	}
 
 	return {
 		status: checks.every((check) => check.status === "pass") ? "pass" : "fail",
 		pin,
 		checks,
+		warnings,
 	};
 }
 

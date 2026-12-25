@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Social: a post, quote or reply is sent once. After a timeout or a connection reset the outcome is unknown, so it is not sent again; for a post or quote the operator gets an alert. An idea stays queued when the connection was never made.
 - Curator: the "skill looks unused" suggestion is gone. Nothing recorded skill use, so it named every agent skill older than 30 days.
 - Removed `hermes private-runtime status`: it always returned the same constant. Use `hermes verify-live` to check the runtime.
+- `hermes doctor --probes --compat-lock` warns with the number of lockfile digests that no longer match the source. The exit code is unchanged.
 - `hermes verify-live` fails the memory and provider checks when the tool call returned an error or no result. Before, a call was enough, so an expired provider login looked healthy.
 - Security: do not quote malformed vault JSON in client errors, request logs or decrypted-entry errors.
 - Daily usage caps hold for the whole UTC day: the 60-second cleanup no longer deletes the day counters.
