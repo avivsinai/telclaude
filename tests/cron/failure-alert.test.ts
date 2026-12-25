@@ -48,4 +48,13 @@ describe("cron failure alert", () => {
 			expect.objectContaining({ message: expect.stringContaining("book the table") }),
 		);
 	});
+
+	it("does not send text that the secret filter blocked to the admins", async () => {
+		sendTelegramMessage.mockResolvedValueOnce({ success: false, blocked: true, error: "blocked" });
+		await sendCronFailureAlert(JOB, "bad key custom-secret", CONFIG);
+
+		const alert = sendAdminAlert.mock.lastCall?.[0];
+		expect(alert.message).toContain("cron-1");
+		expect(alert.message).not.toContain("custom-secret");
+	});
 });

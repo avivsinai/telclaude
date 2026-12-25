@@ -16,11 +16,12 @@ import {
 	isChatPaired,
 } from "../security/pairing.js";
 import { isBotMessage, removeReaction, storeReaction } from "../storage/reactions.js";
-import { chatIdToString, normalizeTelegramId } from "../utils.js";
+import { chatIdToString, normalizeTelegramId, sleep } from "../utils.js";
 import { resolveControlCommandGate } from "./command-gating.js";
 import { hasTelegramControlCommand } from "./control-commands.js";
 import { registerKeyboardHandlers } from "./keyboard-handlers.js";
 import { resolveMentionGatingWithBypass } from "./mention-gating.js";
+import { isTranscribable } from "./multimodal.js";
 import { convertAndSendMessage, SECRET_BLOCKED_MESSAGE, sendMediaToChat } from "./outbound.js";
 import { sanitizeAndSplitResponse } from "./sanitize.js";
 import {
@@ -62,6 +63,9 @@ export type InboxMonitorOptions = {
 export type InboxMonitorHandle = {
 	close: () => Promise<void>;
 };
+
+/** An album is complete when no further file of it arrives in this time. */
+const ALBUM_WAIT_MS = 1_000;
 
 const ZERO_WIDTH_CHARS_REGEX = /\u200B|\u200C|\u200D|\uFEFF/gu;
 export type InboundBodyNormalization = {
@@ -391,6 +395,7 @@ export async function monitorTelegramInbox(
 
 		// Download media if present
 		let mediaPath: string | undefined;
+		let mediaTooLarge = false;
 		const mediaType = getMediaTypeFromMessage(message);
 		let mediaFilePath: string | undefined;
 		let mediaFileId: string | undefined;
@@ -414,6 +419,8 @@ export async function monitorTelegramInbox(
 					mimeType = saved.contentType;
 				}
 			} catch (err) {
+				// handleInboundMessage tells the sender, after its access checks.
+				mediaTooLarge = /file is too big|media too large/i.test(String(err));
 				logger.warn({ fileId, error: String(err) }, "failed to download media");
 			}
 		}
@@ -439,6 +446,7 @@ export async function monitorTelegramInbox(
 			messageThreadId,
 			mediaPath,
 			mediaType,
+			mediaTooLarge,
 			mediaFilePath,
 			mediaFileId,
 			mimeType,
@@ -550,6 +558,44 @@ export async function monitorTelegramInbox(
 		return inboundMsg;
 	};
 
+	/** Files of the albums that are still arriving. Telegram sends one message for each file. */
+	const albums = new Map<string, Context[]>();
+
+	/** One message for a whole album, returned to the handler of its first file. */
+	const buildAlbumMessage = async (
+		albumId: string,
+		ctx: Context,
+	): Promise<TelegramInboundMessage | null> => {
+		const arriving = albums.get(albumId);
+		if (arriving) {
+			arriving.push(ctx);
+			return null;
+		}
+		const album = [ctx];
+		albums.set(albumId, album);
+		let size: number;
+		do {
+			size = album.length;
+			await sleep(ALBUM_WAIT_MS);
+		} while (album.length > size);
+		albums.delete(albumId);
+
+		const messages = (await Promise.all(album.map((part) => buildInboundMessage(part)))).filter(
+			(msg) => msg !== null,
+		);
+		if (messages.length === 0) return null;
+		const failedDownload = messages.find((msg) => !msg.mediaPath);
+		const body = messages
+			.map((msg) => msg.body)
+			.filter(Boolean)
+			.join("\n");
+		return {
+			...(failedDownload ?? messages[0]),
+			body,
+			normalizedBody: normalizeInboundBody(body).normalized,
+		};
+	};
+
 	// Register keyboard handlers (callback queries must be registered before message handlers)
 	if (enableKeyboards) {
 		registerKeyboardHandlers(bot, { auditLogger });
@@ -592,7 +638,13 @@ export async function monitorTelegramInbox(
 			if (seen.has(msgId)) return;
 			seen.add(msgId);
 
-			const msg = await buildInboundMessage(ctx, false);
+			// Each file of an album that can be transcribed stays a message of its own.
+			const albumId = isTranscribable(getMediaTypeFromMessage(ctx.message))
+				? undefined
+				: ctx.message.media_group_id;
+			const msg = albumId
+				? await buildAlbumMessage(`${ctx.chat.id}:${albumId}`, ctx)
+				: await buildInboundMessage(ctx, false);
 			if (!msg) return;
 
 			try {

@@ -34,6 +34,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Household reminders: a reminder stays active while a change or cancel question is open. An unanswered question expires after 10 minutes and no longer blocks new questions or the answer to a media confirmation. At the first start, reminders that were paused this way become active again; one whose time has passed is marked as failed and reported.
 - Scheduled tasks: an early `cron run` no longer cancels the scheduled run of a one-shot job. A one-shot prompt is started up to three times when the agent runtime cannot be reached. A prompt or heartbeat run that a relay restart interrupted is recorded as "result unknown" and is not run again on its own. A failed one-shot job, a household reminder that could not be sent and an interrupted run now send an alert.
 - Webhooks: a trigger that arrives while its cron job runs waits in the queue and runs next. Before, it was accepted with 202 and then dropped.
+- Telegram: a photo, video, PDF or other file that the agent cannot open gets a clear notice instead of an answer that pretends. With a caption, the caption runs and the agent is told that it cannot open the file. An album counts as one message, about 1 s after its last file arrives. A voice message that cannot be transcribed gets a notice with the reason. The plan preview in the strict profile now knows the transcript or the unreadable file.
+- Telegram: a file that cannot be downloaded gets one notice, which names the 20 MB limit when that is the cause, and starts no turn. Before, it became the prompt "Hello".
+- Results of scheduled prompts and `telclaude send` survive a short rate limit, a network fault or a rejected Markdown, for at most 2 minutes. Text or a file that the secret filter blocks is now reported as not sent, so the scheduled job counts as failed and `telclaude send` exits 1.
 
 ## [0.11.0] - 2026-12-21
 ### Changed
