@@ -284,6 +284,10 @@ export class WhatsAppBridgeRuntime {
 			browser: api.Browsers.macOS("Chrome"),
 			logger: baileysLogger,
 			syncFullHistory: false,
+			// Baileys defaults to announcing "available" on connect. This socket stays
+			// up all day, so WhatsApp would treat the owner as active on this device
+			// and hold back the alerts on their phone.
+			markOnlineOnConnect: false,
 			getMessage: (key: {
 				readonly remoteJid?: string;
 				readonly id?: string;

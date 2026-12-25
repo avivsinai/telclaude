@@ -4,7 +4,12 @@ import path from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { WhatsAppBridgeRuntime } from "../../src/whatsapp-bridge/index.js";
 
-type FakeSocket = { update: (update: unknown) => void; sent: string[]; ended: boolean };
+type FakeSocket = {
+	options: Record<string, unknown>;
+	update: (update: unknown) => void;
+	sent: string[];
+	ended: boolean;
+};
 
 const baileys = vi.hoisted(() => ({
 	sockets: [] as FakeSocket[],
@@ -12,8 +17,8 @@ const baileys = vi.hoisted(() => ({
 }));
 
 vi.mock("@whiskeysockets/baileys", () => ({
-	default: () => {
-		const socket: FakeSocket = { update: () => {}, sent: [], ended: false };
+	default: (options: Record<string, unknown>) => {
+		const socket: FakeSocket = { options, update: () => {}, sent: [], ended: false };
 		baileys.sockets.push(socket);
 		return {
 			ev: {
@@ -93,6 +98,11 @@ it("sends a reply that arrives during a handshake or a reconnect, once", async (
 
 	expect(await duringReconnect).toMatchObject({ ok: true });
 	expect(baileys.sockets.map(({ sent }) => sent)).toEqual([["one"], ["two"]]);
+});
+
+it("does not announce itself online, which would hold back the owner's phone alerts", async () => {
+	await runtime.start();
+	expect(baileys.sockets[0]?.options.markOnlineOnConnect).toBe(false);
 });
 
 it("connects again after a failed attempt, and refuses a send that waited 15 s", async () => {
