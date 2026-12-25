@@ -130,7 +130,7 @@ Two distinct surfaces. Don't conflate them.
 
 **Runtime** — `~/.telclaude/` on host (or the mounted data dir inside Docker, see `src/utils.ts:CONFIG_DIR`):
 
-- SQLite stores: cards, cron jobs, webhooks, curator queue, sessions, audit logs, skill telemetry, JTI replay table.
+- SQLite stores: cards, cron jobs, webhooks, curator queue, sessions, audit logs, JTI replay table.
 - Snapshots from `skill-manage` operations (`.telclaude-managed.json` metadata + tarball snapshots).
 - Vault encrypted credential file, vault Unix socket.
 - Generated `MEMORY.md` materialised into Claude's project memory path immediately before each query.
@@ -205,7 +205,7 @@ Three ways telclaude receives work:
 2. **`/profile switch <id>`.** Rebinds the chat. Subsequent messages, including async cards landing in the chat, use the new profile.
 3. **Cron + webhooks.** Asynchronous delivery. Results show up as cards in the configured `--delivery` target. The card lifecycle (revision counter, callback ACK, liveness re-check) is the source of truth, not in-flight memory — see `docs/architecture.md`'s "Telegram Cards" section.
 
-The curator inbox (`/curator`, `src/commands/curator.ts`) sits across all three: it collects local suggestions (unused skills, cron hardening, background attention, memory queue) and lets the operator accept or reject them. Signed producer items from peer agents (`claude-code`, `codex`) flow through `curator sign-producer` and `curator submit-signed`.
+The curator inbox (`/curator`, `src/commands/curator.ts`) sits across all three: it collects local suggestions (cron hardening, background attention, memory queue) and lets the operator accept or reject them. Signed producer items from peer agents (`claude-code`, `codex`) flow through `curator sign-producer` and `curator submit-signed`.
 
 ## Workflow recipes
 

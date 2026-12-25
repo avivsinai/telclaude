@@ -889,25 +889,6 @@ function initializeSchema(database: Database.Database): void {
 			PRIMARY KEY (service_id, notification_id)
 		);
 
-		-- Skill invocation telemetry (metadata only; no args, outputs, or skill bodies)
-		CREATE TABLE IF NOT EXISTS skill_invocations (
-			id INTEGER PRIMARY KEY AUTOINCREMENT,
-			session_key TEXT NOT NULL,
-			turn_index INTEGER,
-			skill_name TEXT NOT NULL,
-			decision TEXT NOT NULL CHECK(decision IN ('allow', 'deny')),
-			deny_reason TEXT,
-			source TEXT NOT NULL CHECK(source IN ('telegram', 'social')),
-			service_id TEXT,
-			duration_ms INTEGER,
-			result_status TEXT CHECK(result_status IN ('success', 'error', 'unknown') OR result_status IS NULL),
-			created_at INTEGER NOT NULL
-		);
-		CREATE INDEX IF NOT EXISTS idx_skill_invocations_session_created
-			ON skill_invocations(session_key, created_at);
-		CREATE INDEX IF NOT EXISTS idx_skill_invocations_skill_source_created
-			ON skill_invocations(skill_name, source, created_at);
-
 		-- Signed inbound webhooks (definitions only; HMAC secrets live in vault/secrets storage)
 		CREATE TABLE IF NOT EXISTS webhooks (
 			slug TEXT PRIMARY KEY,
@@ -1344,7 +1325,6 @@ export function cleanupExpired(): {
 	pairingLockouts: number;
 	backgroundJobs: number;
 	approvalAllowlist: number;
-	skillInvocations: number;
 	webhookHits: number;
 	webhookDeliveries: number;
 } {
@@ -1352,7 +1332,6 @@ export function cleanupExpired(): {
 	const now = Date.now();
 	const oneDayAgo = now - 24 * 3600 * 1000;
 	const thirtyDaysAgo = now - 30 * 24 * 3600 * 1000;
-	const oneYearAgo = now - 365 * 24 * 3600 * 1000;
 
 	const run = database.transaction(() => {
 		const approvalsResult = database.prepare("DELETE FROM approvals WHERE expires_at < ?").run(now);
@@ -1428,9 +1407,6 @@ export function cleanupExpired(): {
 		const webhookHitsResult = database
 			.prepare("DELETE FROM webhook_hits WHERE created_at < ?")
 			.run(thirtyDaysAgo);
-		const skillInvocationsResult = database
-			.prepare("DELETE FROM skill_invocations WHERE created_at < ?")
-			.run(oneYearAgo);
 
 		// W1 graduated approval allowlist:
 		//   - delete anything past its expiry
@@ -1470,7 +1446,6 @@ export function cleanupExpired(): {
 				allowlistExpiredResult.changes +
 				allowlistStaleOnceResult.changes +
 				allowlistStaleAlwaysResult.changes,
-			skillInvocations: skillInvocationsResult.changes,
 			webhookHits: webhookHitsResult.changes,
 			webhookDeliveries: webhookDeliveriesResult.changes,
 		};
