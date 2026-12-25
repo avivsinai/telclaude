@@ -166,6 +166,8 @@ export async function consumeTelclaudeLiveMcpSideEffectApproval(
 		retryable: false,
 	}));
 	const execution = approvalExecution(result, ledger.get(actionRef));
+	// The reply asks for a new prepare, so the agent must not run this one with the same approval.
+	if (execution.outcome === "refused") ledger.revoke(actionRef, "relay execution refused");
 	logger.info(
 		{
 			actionRef,

@@ -831,6 +831,18 @@ describe("Hermes MCP side-effect human approvals", () => {
 		},
 	);
 
+	it("closes a provider write that the relay reports as not run", async () => {
+		const live = await approvedWriteHarness();
+		vi.spyOn(vault, "verifyPayload").mockRejectedValueOnce(new Error("vault unavailable"));
+
+		await expect(live.approve()).resolves.toMatchObject({
+			ok: true,
+			execution: { outcome: "refused" },
+		});
+		await expect(live.agentExecute()).resolves.toMatchObject({ ok: false, code: "effect_revoked" });
+		expect(live.providerProxy).not.toHaveBeenCalled();
+	});
+
 	it("leaves an approved provider write without a chat turn to the agent", async () => {
 		const live = await approvedWriteHarness({ withoutTurn: true });
 
