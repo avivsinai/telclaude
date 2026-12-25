@@ -116,7 +116,6 @@ import type {
 	TelclaudeMcpBridgeDependencies,
 	TelclaudeMcpBrowseRequest,
 	TelclaudeMcpBrowserActPrepareRequest,
-	TelclaudeMcpBrowserActRequest,
 	TelclaudeMcpDomain,
 	TelclaudeMcpGithubGetTreeRequest,
 	TelclaudeMcpGithubListRefsRequest,
@@ -222,9 +221,9 @@ export type CreateTelclaudeLiveMcpRelayClientsOptions = {
 	 */
 	readonly browser?: BrowseExecutor;
 	/**
-	 * Relay-owned interactive browser-act surface backing tc_browse_act /
-	 * tc_browse_act_prepare. Omitted until a live tc-browser endpoint is wired —
-	 * the act tools then fail closed with a typed not-configured error. The
+	 * Relay-owned interactive browser-act surface backing tc_browse_act_prepare.
+	 * Omitted until a live tc-browser endpoint is wired — the tool then fails
+	 * closed with a typed not-configured error. The
 	 * committing-act EXECUTE path is served separately by the ledger's
 	 * browser-write committer (injected at the live MCP server), not here.
 	 */
@@ -362,7 +361,6 @@ export type TelclaudeMcpCapabilityClients = Pick<
 	| "webFetch"
 	| "webSearch"
 	| "browse"
-	| "browseAct"
 	| "browseActPrepare"
 	| "browseActExecute"
 	| "imageGenerate"
@@ -394,9 +392,6 @@ export function createNotConfiguredTelclaudeMcpCapabilityClients(): TelclaudeMcp
 		},
 		async browse() {
 			throw new TelclaudeLiveMcpToolNotConfiguredError("tc_browse");
-		},
-		async browseAct() {
-			throw new TelclaudeLiveMcpToolNotConfiguredError("tc_browse_act");
 		},
 		async browseActPrepare() {
 			throw new TelclaudeLiveMcpToolNotConfiguredError("tc_browse_act_prepare");
@@ -969,29 +964,6 @@ export function createTelclaudeLiveMcpRelayClients(
 				truncated: result.truncated,
 			});
 			return result;
-		},
-
-		async browseAct(request: TelclaudeMcpBrowserActRequest) {
-			assertAuthorityMemoryBoundary(request);
-			enforceRateLimit("web_browse", request.actorId, webRateLimit());
-			// Same egress preflight as a browse: refuse a secret-shaped entry URL
-			// before any browser work. For a `goto` the real navigation target is the
-			// submittedValues string (NOT request.url), so preflight that destination
-			// too — secret-shaped or non-http(s) destinations fail closed here. (goto is
-			// committing, so the executor below also refuses it inline; this guards the
-			// destination before any browser/executor work regardless.)
-			assertSafeWebEgress(request.url, "url");
-			assertSafeBrowserGotoDestination(request.verb, request.submittedValues);
-			if (!options.browserAct) {
-				throw new TelclaudeLiveMcpToolNotConfiguredError("tc_browse_act");
-			}
-			consumeRateLimit("web_browse", request.actorId);
-			// Inline browser mutation is intentionally disabled at the relay surface;
-			// the typed fail-closed error tells the runtime to prepare + approve.
-			await options.browserAct.act(
-				browserActSurfaceRequest(request, request.verb, request.target, request.submittedValues),
-			);
-			throw new BrowserActInlineDisabledError();
 		},
 
 		async browseActPrepare(request: TelclaudeMcpBrowserActPrepareRequest) {
@@ -2112,14 +2084,6 @@ class BrowserGotoDestinationError extends Error {
 	constructor() {
 		super("browser act goto destination must be an http(s) URL string");
 		this.name = "BrowserGotoDestinationError";
-	}
-}
-
-class BrowserActInlineDisabledError extends Error {
-	readonly code = "browser_act_inline_disabled";
-	constructor() {
-		super("inline browser acts are disabled; use prepare + approval + execute");
-		this.name = "BrowserActInlineDisabledError";
 	}
 }
 

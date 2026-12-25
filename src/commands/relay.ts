@@ -490,7 +490,7 @@ export function registerRelayCommand(program: Command): void {
 							: "  tc_browse: enabled (broker wired; cookie-less — no session store key)",
 					);
 				}
-				// S3 interactive browser acts (tc_browse_act / _prepare / _execute). The
+				// S3 interactive browser acts (tc_browse_act_prepare / _execute). The
 				// executor drives the SAME hardened tc-browser endpoint as the read-only
 				// broker, but through a PERSISTENT context that survives the async approval
 				// (createBrowserActDriverFactory). The commitment secret is an HKDF subkey of
@@ -523,10 +523,10 @@ export function registerRelayCommand(program: Command): void {
 					: undefined;
 				const liveMcpBrowserWriteCommitter = liveMcpBrowserActExecutor?.committer();
 				if (liveMcpBrowserActSurface) {
-					console.log("  tc_browse_act: enabled (interactive write surface + committer wired)");
+					console.log("  tc_browse_act_*: enabled (interactive write surface + committer wired)");
 				} else if (liveMcpBrowserBrokerConfig && !liveMcpBrowserWriteApproverActorId) {
 					console.log(
-						"  tc_browse_act: disabled (TELCLAUDE_HERMES_BROWSER_WRITE_APPROVER_ACTOR_ID unset)",
+						"  tc_browse_act_*: disabled (TELCLAUDE_HERMES_BROWSER_WRITE_APPROVER_ACTOR_ID unset)",
 					);
 				}
 				const liveMcpAttachmentQuarantineStore = createAttachmentQuarantineStore({

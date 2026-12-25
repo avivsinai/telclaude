@@ -18,7 +18,6 @@
 import type { BrowserActJsonValue } from "./browser-act-evidence.js";
 import type {
 	BrowserActExecutor,
-	BrowserActInlineResult,
 	BrowserActPrepareResult,
 	BrowserActRequest,
 	BrowserActVerb,
@@ -59,8 +58,6 @@ export interface BrowserActSurfaceRequest {
 
 /** The narrow surface the live-relay-clients layer calls for browser acts. */
 export interface BrowserActExecutorSurface {
-	/** Refuse inline acts; all browser interactions must prepare + approve + execute. */
-	act(request: BrowserActSurfaceRequest): Promise<BrowserActInlineResult>;
 	/** Stage a COMMITTING act for approval, keyed by the pre-allocated ledger ref. */
 	prepareIntent(
 		request: BrowserActSurfaceRequest & { readonly actionRef: string },
@@ -169,13 +166,6 @@ export function createBrowserActExecutorSurface(
 	};
 
 	return {
-		async act(request) {
-			resolved(request);
-			throw new BrowserActSurfaceError(
-				"browser_act_inline_disabled",
-				"inline browser acts are disabled; use prepareIntent + human approval",
-			);
-		},
 		async prepareIntent(request) {
 			const { base } = resolved(request);
 			// The pool is keyed by the pre-allocated ledger ref so the committer can

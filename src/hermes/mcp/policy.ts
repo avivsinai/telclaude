@@ -18,7 +18,6 @@ export const TELCLAUDE_MCP_TOOL_NAMES = [
 	"tc_schedule_cancel",
 	"tc_schedule_update",
 	"tc_browse",
-	"tc_browse_act",
 	"tc_browse_act_prepare",
 	"tc_browse_act_execute",
 	"tc_github_list_repos",
@@ -45,12 +44,9 @@ export const TELCLAUDE_MCP_TOOL_CAPABILITY_SCOPES = {
 	tc_schedule_cancel: "schedule.write",
 	tc_schedule_update: "schedule.write",
 	tc_browse: "browse.use",
-	// Interactive browser acts (fill/type inline on cookie-less pages, plus the
-	// committing two-phase prepare/execute for everything else) require a SEPARATE,
-	// stronger scope
+	// Interactive browser acts (two-phase prepare/execute) require a SEPARATE, stronger scope
 	// than read-only browsing — an authority granted browse.use is not implicitly
 	// allowed to drive interactive writes. Fail-closed: no browse.act, no act.
-	tc_browse_act: "browse.act",
 	tc_browse_act_prepare: "browse.act",
 	tc_browse_act_execute: "browse.act",
 	// Read-only GitHub repository access via the relay-owned App installation token.

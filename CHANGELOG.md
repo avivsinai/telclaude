@@ -39,6 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Results of scheduled prompts and `telclaude send` survive a short rate limit, a network fault or a rejected Markdown, for at most 2 minutes. A file is not sent again after a network fault, and a media file that cannot be read fails at once. Text or a file that the secret filter blocks is now reported as not sent, so the scheduled job counts as failed and `telclaude send` exits 1.
 - A fact that the agent saves with `tc_memory_write` in a Telegram turn is in the prompt memory of the next turns of the same chat and profile. Before, it was stored without its chat and never came back on its own. `tc_memory_search` searches the newest 500 entries, not only as many as the number of results it was asked for.
 - A provider write whose result is not known (for example a timeout) ends as failed with `provider_result_unknown`, and the same action can never be sent again. Before, it went back to prepared. The `idempotencyKey` argument of `tc_provider_prepare_write` is removed: it did not stop a duplicate.
+- The tool `tc_browse_act`, which always refused, is removed. Use `tc_browse_act_prepare` and `tc_browse_act_execute`.
 
 ## [0.11.0] - 2026-12-21
 ### Changed

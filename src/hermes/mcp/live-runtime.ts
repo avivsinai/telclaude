@@ -442,7 +442,6 @@ export function createFailClosedTelclaudeLiveMcpRelayClients(
 		webFetch: fail,
 		webSearch: fail,
 		browse: fail,
-		browseAct: fail,
 		browseActPrepare: fail,
 		imageGenerate: fail,
 		tts: fail,

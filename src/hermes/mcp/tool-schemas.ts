@@ -451,42 +451,6 @@ export const TELCLAUDE_MCP_TOOL_DEFINITIONS: readonly TelclaudeMcpToolDefinition
 		),
 	},
 	{
-		name: "tc_browse_act",
-		description:
-			"Deprecated fail-closed browser interaction endpoint (requires the browse.act capability " +
-			"scope). Inline browser mutation is disabled because even fill/type can synchronously " +
-			"disclose values or trigger page side effects before post-act classification can undo " +
-			"them. Use tc_browse_act_prepare followed by human approval and tc_browse_act_execute for " +
-			"all browser interactions.",
-		inputSchema: objectSchema(
-			{
-				url: {
-					type: "string",
-					format: "uri",
-					minLength: 1,
-					maxLength: 2048,
-				},
-				verb: {
-					type: "string",
-					enum: ["click", "fill", "selectOption", "press", "goto", "type"],
-				},
-				target: {
-					type: "string",
-					minLength: 1,
-					maxLength: 2048,
-				},
-				submittedValues: {},
-				timeoutMs: {
-					type: "integer",
-					minimum: 1_000,
-					maximum: 120_000,
-				},
-			},
-			["url", "verb"],
-			false,
-		),
-	},
-	{
 		name: "tc_browse_act_prepare",
 		description:
 			"Stage an interactive browser action (fill, type, selectOption, press, click, or goto) " +
