@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
-import type http from "node:http";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -569,7 +569,7 @@ describe("WhatsApp inbound HTTP bridge", () => {
 		expect(replyInputs[0]).toMatchObject({ body: "שלום", recipientAddressRef: OPERATOR_PHONE });
 	});
 
-	it("skips the fallback reply when Hermes returns no text", async () => {
+	it("tells the sender when Hermes returns no text", async () => {
 		const { createAttachmentQuarantineStore } = await import(
 			"../../src/relay/attachment-quarantine-store.js"
 		);
@@ -611,7 +611,87 @@ describe("WhatsApp inbound HTTP bridge", () => {
 		});
 
 		await vi.waitFor(() => expect(dispatch).toHaveBeenCalledTimes(1));
-		expect(replySender).not.toHaveBeenCalled();
+		await new Promise((resolve) => setImmediate(resolve));
+		expect(replySender.mock.calls.map(([sent]) => sent.body)).toEqual([
+			expect.stringContaining("could not finish"),
+		]);
+	});
+
+	it.each([
+		["fails", async () => ({ ok: false as const, code: "hermes_down", reason: "x", retryable: true })],
+		[
+			"throws",
+			async () => {
+				throw new Error("hermes down");
+			},
+		],
+		[
+			"writes a reply that household safety refuses",
+			async () => ({
+				ok: true as const,
+				response: "Send the credit card number now",
+				success: true,
+				toolUses: 0,
+				outboundToolUses: 0,
+				outboundExecuteSucceeded: false,
+				toolResults: 0,
+			}),
+		],
+	])("sends one notice to a household sender when the turn %s", async (_name, runTurn) => {
+		const fixture = await householdNoticeFixture();
+		const dispatch = vi.fn(runTurn);
+
+		await expect(fixture.post({ dispatch })).resolves.toMatchObject({ status: 202 });
+
+		await vi.waitFor(() => expect(dispatch).toHaveBeenCalledTimes(1));
+		await new Promise((resolve) => setImmediate(resolve));
+		expect(fixture.sentBodies).toEqual([expect.stringContaining("ייתכן שחלק מהבקשה כבר בוצע")]);
+	});
+
+	it("tells a household sender in Hebrew that a queued turn never started", async () => {
+		const fixture = await householdNoticeFixture();
+		const dispatch = vi.fn(async () => ({
+			ok: false as const,
+			code: "whatsapp_inbound_turn_not_started",
+			reason: "Another task is still running.",
+			retryable: true,
+		}));
+
+		await fixture.post({ dispatch });
+
+		await vi.waitFor(() =>
+			expect(fixture.sentBodies).toEqual([expect.stringContaining("שום דבר לא בוצע")]),
+		);
+	});
+
+	it("sends no failure notice when a provider challenge stopped the turn", async () => {
+		const fixture = await householdNoticeFixture();
+		const { providerChallengeTurnControl } = await import(
+			"../../src/relay/provider-challenge-turn-control.js"
+		);
+		const dispatch = vi.fn(async ({ turn }: { turn: { ref: string } }) => {
+			providerChallengeTurnControl.block(turn.ref);
+			return { ok: false as const, code: "stopped", reason: "x", retryable: true };
+		});
+
+		await fixture.post({ dispatch });
+
+		await vi.waitFor(() => expect(dispatch).toHaveBeenCalledTimes(1));
+		await new Promise((resolve) => setImmediate(resolve));
+		expect(fixture.sentBodies).toEqual([]);
+	});
+
+	it("answers content that the bridge could not deliver with a notice and no turn", async () => {
+		const fixture = await householdNoticeFixture();
+		const dispatch = vi.fn();
+		const event = { text: "what is this?", contentUndelivered: true as const };
+
+		await expect(fixture.post({ dispatch, event })).resolves.toMatchObject({ status: 202 });
+
+		await vi.waitFor(() =>
+			expect(fixture.sentBodies).toEqual([expect.stringContaining("ההודעה לא טופלה")]),
+		);
+		expect(dispatch).not.toHaveBeenCalled();
 	});
 
 	it("denies invalid signatures, unlinked senders, groups, and bad attachments before dispatch", async () => {
@@ -832,7 +912,7 @@ describe("WhatsApp inbound HTTP bridge", () => {
 			expect.objectContaining({ body: "תכתבי את המספרים בהודעה" }),
 		);
 		expect(conversationStore.inspect(conversation.token)).toMatchObject({
-			threadMessageIds: [],
+			threadMessageIds: ["wa-msg-otp-audio"],
 			inboundCursor: null,
 			auditIds: [],
 		});
@@ -1014,6 +1094,49 @@ describe("WhatsApp inbound HTTP bridge", () => {
 				dispatchPending: true,
 			});
 			await vi.waitFor(() => expect(dispatched).toHaveLength(1));
+		} finally {
+			await closeServer(server);
+		}
+	});
+
+	it("accepts a WhatsApp message while the model streams fill the relay limit", async () => {
+		const { startCapabilityServer } = await import("../../src/relay/capabilities.js");
+		const { WHATSAPP_INBOUND_BRIDGE_PATH } = await import(
+			"../../src/relay/whatsapp-inbound-http.js"
+		);
+		const server = startCapabilityServer({ port: 0, host: "127.0.0.1", whatsappInbound: false });
+		const baseUrl = await listenUrl(server);
+		const openRequests = Array.from({ length: 4 }, () => {
+			const request = http.request(`${baseUrl}/v1/summarize`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+			});
+			request.on("error", () => {});
+			request.write("{");
+			return request;
+		});
+		try {
+			await vi.waitFor(async () =>
+				expect((await postJson(`${baseUrl}/v1/summarize`, "{}")).status).toBe(429),
+			);
+			const inbound = await postJson(`${baseUrl}${WHATSAPP_INBOUND_BRIDGE_PATH}`, "{}");
+			await expect(inbound.json()).resolves.toMatchObject({ code: "whatsapp_inbound_disabled" });
+		} finally {
+			for (const request of openRequests) request.destroy();
+			await closeServer(server);
+		}
+	});
+
+	it("answers 413 to a body over the limit instead of cutting the connection", async () => {
+		const { startCapabilityServer } = await import("../../src/relay/capabilities.js");
+		const server = startCapabilityServer({ port: 0, host: "127.0.0.1" });
+		try {
+			const baseUrl = await listenUrl(server);
+			const outcome = await postJson(`${baseUrl}/v1/summarize`, "x".repeat(900 * 1024)).then(
+				(response) => response.status,
+				() => "connection cut",
+			);
+			expect(outcome).toBe(413);
 		} finally {
 			await closeServer(server);
 		}
@@ -1740,6 +1863,60 @@ async function mintHouseholdCl1Event() {
 		conversation: result.conversation,
 		turn: result.turn,
 		identity: result.identity,
+	};
+}
+
+async function householdNoticeFixture() {
+	const { createAttachmentQuarantineStore } = await import(
+		"../../src/relay/attachment-quarantine-store.js"
+	);
+	const { createRelayConversationStore } = await import(
+		"../../src/hermes/relay-conversation-store.js"
+	);
+	const { TelclaudeEdgeRuntime } = await import("../../src/hermes/edge-adapter-runtime.js");
+	const { createWhatsAppInboundReplyPolicyStore, createWhatsAppInboundReplySender } = await import(
+		"../../src/relay/whatsapp-inbound-reply.js"
+	);
+	const { handleWhatsAppInboundBridgePost, whatsappInboundBridgeBody } = await import(
+		"../../src/relay/whatsapp-inbound-http.js"
+	);
+	const { signWhatsAppInboundBridgeEvent } = await import(
+		"../../src/relay/whatsapp-inbound-cl1.js"
+	);
+	const conversationStore = createRelayConversationStore({ nowMs: () => NOW });
+	const sentBodies: string[] = [];
+	const replySender = createWhatsAppInboundReplySender({
+		edgeRuntime: new TelclaudeEdgeRuntime({ now: () => new Date(NOW).toISOString() }),
+		dispatch: async (prepared) => {
+			sentBodies.push(prepared.finalRenderedBody);
+			return sentReceipt(prepared.outboundRef);
+		},
+		policyStore: createWhatsAppInboundReplyPolicyStore({ conversationStore, nowMs: () => NOW }),
+	});
+	return {
+		sentBodies,
+		post(input: { dispatch: unknown; event?: Record<string, unknown> }) {
+			const event = {
+				...whatsappEvent({
+					senderAddressRef: "whatsapp:+15557654321",
+					conversationKey: "whatsapp:15557654321@s.whatsapp.net",
+				}),
+				...input.event,
+			};
+			return handleWhatsAppInboundBridgePost({
+				body: whatsappInboundBridgeBody(event),
+				signatureHeader: signWhatsAppInboundBridgeEvent(event, SECRET),
+				options: {
+					signatureSecret: SECRET,
+					config: householdDispatcherConfig,
+					conversationStore,
+					quarantineStore: createAttachmentQuarantineStore({ now: () => NOW }),
+					nowMs: () => NOW,
+					dispatch: input.dispatch as never,
+					replySender,
+				},
+			});
+		},
 	};
 }
 

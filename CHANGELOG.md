@@ -35,6 +35,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Telegram: an answer that a network outage held back is delivered within about 1 minute after the outage. Before, that could take up to 1 h.
 - Security: the social Hermes container can no longer use the authority of a private or household turn. The relay binds each turn to the address of its container (`TELCLAUDE_HERMES_CONTAINED_IP`, `TELCLAUDE_HERMES_SOCIAL_IP`) and a turn whose container is not in `TELCLAUDE_HERMES_LIVE_MCP_ALLOWED_PEERS` still runs without `tc_*` tools, with a warning in the log.
 - After a failed first turn, Hermes gets the same session id as the relay database, so a relay restart does not move the chat to another session.
+- WhatsApp: a photo followed quickly by a text is no longer dropped as replayed. A repeated message id is still refused, now also for login codes and confirmation replies.
+- WhatsApp: the sender gets one notice when a turn fails, ends without an answer, or writes a household reply that the safety check refuses. The notice says that part of the request may already be done.
+- WhatsApp: a photo, video or file between about 3 MiB and 22 MiB is no longer refused as invalid.
+- WhatsApp: media above 22 MiB, media that cannot be downloaded, and content that the bot cannot read (a location, contact or poll) are answered with a notice instead of an endless upload or an empty turn.
+- WhatsApp: message intake has its own request limit, so long model streams no longer block it. The bridge retries a busy or restarting relay for up to 4.5 minutes, then stops.
+- WhatsApp: a message that first fails to decrypt is answered when the readable copy arrives, and a reaction, edit or delete no longer starts a turn. The photos of an album are forwarded.
+- The relay answers 413 to a request body over the limit instead of cutting the connection.
 
 ## [0.11.0] - 2026-12-21
 ### Changed

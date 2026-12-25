@@ -562,15 +562,23 @@ function parseBody(req: http.IncomingMessage, maxBytes: number): Promise<string>
 
 		req.on("data", (chunk: Buffer) => {
 			received += chunk.length;
-			if (received > maxBytes) {
-				reject(new Error("Body too large"));
-				req.destroy();
+			if (received <= maxBytes) {
+				chunks.push(chunk);
 				return;
 			}
-			chunks.push(chunk);
+			// Read the rest without keeping it: the client gets the 413 only if the socket stays open.
+			chunks.length = 0;
+			if (received > maxBytes * 2) {
+				reject(new Error("Body too large"));
+				req.destroy();
+			}
 		});
 
 		req.on("end", () => {
+			if (received > maxBytes) {
+				reject(new Error("Body too large"));
+				return;
+			}
 			resolve(Buffer.concat(chunks).toString("utf-8"));
 		});
 
@@ -995,7 +1003,8 @@ export function startCapabilityServer(options: CapabilityServerOptions = {}): ht
 	const ttsLimit = Number(process.env.TELCLAUDE_CAP_TTS_LIMIT ?? DEFAULT_TTS_LIMIT);
 	const pathLimit = Number(process.env.TELCLAUDE_CAP_PATH_LIMIT ?? DEFAULT_PATH_LIMIT);
 
-	let inFlight = 0;
+	const sharedRequests = { inFlight: 0 };
+	const whatsAppInboundRequests = { inFlight: 0 };
 
 	const server = http.createServer(async (req, res) => {
 		if (!req.url) {
@@ -1018,27 +1027,30 @@ export function startCapabilityServer(options: CapabilityServerOptions = {}): ht
 			return;
 		}
 
-		if (inFlight >= MAX_INFLIGHT) {
+		// Long model streams must not make the relay refuse a WhatsApp message.
+		const lane =
+			requestPath === WHATSAPP_INBOUND_BRIDGE_PATH ? whatsAppInboundRequests : sharedRequests;
+		if (lane.inFlight >= MAX_INFLIGHT) {
 			writeJson(res, 429, { error: "Too many in-flight requests." });
 			return;
 		}
 
 		if (isAnthropicProxyRequest(req.url)) {
-			inFlight += 1;
+			lane.inFlight += 1;
 			try {
 				await handleAnthropicProxyRequest(req, res);
 			} finally {
-				inFlight -= 1;
+				lane.inFlight -= 1;
 			}
 			return;
 		}
 
 		if (isOpenAiCodexProxyRequest(req.url)) {
-			inFlight += 1;
+			lane.inFlight += 1;
 			try {
 				await handleOpenAiCodexProxyRequest(req, res);
 			} finally {
-				inFlight -= 1;
+				lane.inFlight -= 1;
 			}
 			return;
 		}
@@ -1058,7 +1070,7 @@ export function startCapabilityServer(options: CapabilityServerOptions = {}): ht
 			}
 		}
 
-		inFlight += 1;
+		lane.inFlight += 1;
 
 		try {
 			const body = isMemorySnapshotGet
@@ -2073,7 +2085,7 @@ export function startCapabilityServer(options: CapabilityServerOptions = {}): ht
 				writeJson(res, 500, { error: "Capability request failed." });
 			}
 		} finally {
-			inFlight = Math.max(0, inFlight - 1);
+			lane.inFlight = Math.max(0, lane.inFlight - 1);
 		}
 	});
 

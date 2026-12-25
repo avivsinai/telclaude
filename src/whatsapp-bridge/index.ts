@@ -55,6 +55,10 @@ const INBOUND_SECRET = process.env.TELCLAUDE_WHATSAPP_INBOUND_SECRET?.trim();
 const BRIDGE_SECRET = process.env.TELCLAUDE_WHATSAPP_BRIDGE_SECRET?.trim();
 const MAX_BODY_BYTES = 30 * 1024 * 1024;
 export const WHATSAPP_INBOUND_FORWARD_TIMEOUT_MS = 30_000;
+// The relay refuses a signed event that is older than 5 minutes, and the last attempt needs its time.
+const WHATSAPP_INBOUND_RETRY_WINDOW_MS = 5 * 60 * 1000 - WHATSAPP_INBOUND_FORWARD_TIMEOUT_MS;
+// Base64 in a JSON body: 22 MiB of media fits the relay's 30 MiB body limit.
+const MAX_INBOUND_MEDIA_BYTES = 22 * 1024 * 1024;
 
 export type WhatsAppBridgeBaileysSender = {
 	sendMessage(
@@ -111,7 +115,7 @@ type BridgeStatus = {
 	inboundForwardingConfigured: boolean;
 };
 
-class WhatsAppBridgeRuntime {
+export class WhatsAppBridgeRuntime {
 	private socket: BaileysSocket | null = null;
 	private starting: Promise<void> | null = null;
 	private shutdownPromise: Promise<void> | null = null;
@@ -456,6 +460,12 @@ class WhatsAppBridgeRuntime {
 			return;
 		}
 
+		const content = await extractContent(api, message);
+		if (!content) {
+			logWhatsAppInboundForwardOutcome(logger, { kind: "skipped", reason: "no_content" });
+			return;
+		}
+
 		const receivedAtMs = Date.now();
 		const relayConversationId = identity.conversationKey;
 		const eventPayload: WhatsAppInboundBridgeEvent = {
@@ -466,8 +476,7 @@ class WhatsAppBridgeRuntime {
 			chatKind,
 			senderAddressRef: identity.senderAddressRef,
 			conversationKey: relayConversationId,
-			...extractText(message.message),
-			attachments: await extractAttachments(api, message),
+			...content,
 			receivedAtMs,
 		};
 
@@ -490,6 +499,7 @@ class WhatsAppBridgeRuntime {
 				{
 					timeoutMs: WHATSAPP_INBOUND_FORWARD_TIMEOUT_MS,
 					signal: this.inboundForwardAbortController.signal,
+					deadlineMs: receivedAtMs + WHATSAPP_INBOUND_RETRY_WINDOW_MS,
 					onRetry: ({ attempt, delayMs, status }) =>
 						logWhatsAppInboundForwardOutcome(logger, {
 							kind: "retrying",
@@ -747,43 +757,62 @@ function parseSendRequest(
 	return { ok: true, request };
 }
 
-function extractText(message: unknown): { readonly text?: string } {
-	const text = extractTextValue(message);
-	return text ? { text } : {};
-}
+type InboundContent = Pick<
+	WhatsAppInboundBridgeEvent,
+	"text" | "attachments" | "contentUndelivered"
+>;
 
-function extractTextValue(message: unknown): string | undefined {
-	if (!isRecord(message)) return undefined;
-	if (typeof message.conversation === "string") return message.conversation;
-	if (
-		isRecord(message.extendedTextMessage) &&
-		typeof message.extendedTextMessage.text === "string"
-	) {
-		return message.extendedTextMessage.text;
-	}
-	for (const key of ["imageMessage", "videoMessage", "documentMessage"] as const) {
-		const entry = message[key];
-		if (isRecord(entry) && typeof entry.caption === "string") return entry.caption;
-	}
-	for (const key of ["ephemeralMessage", "viewOnceMessage", "viewOnceMessageV2"] as const) {
-		const nested = message[key];
-		if (isRecord(nested)) {
-			const found = extractTextValue(nested.message);
-			if (found) return found;
-		}
-	}
-	if (isRecord(message.documentWithCaptionMessage)) {
-		return extractTextValue(message.documentWithCaptionMessage.message);
-	}
-	return undefined;
-}
+const MEDIA_CONTENT_KEYS = [
+	"imageMessage",
+	"videoMessage",
+	"audioMessage",
+	"documentMessage",
+	"stickerMessage",
+];
 
-async function extractAttachments(
+// Nothing to answer. The photos of an album follow as messages of their own.
+const CONTROL_CONTENT_KEYS = new Set([
+	"albumMessage",
+	"encReactionMessage",
+	"fastRatchetKeySenderKeyDistributionMessage",
+	"keepInChatMessage",
+	"messageContextInfo",
+	"pinInChatMessage",
+	"pollUpdateMessage",
+	"protocolMessage",
+	"reactionMessage",
+	"secretEncryptedMessage",
+	"senderKeyDistributionMessage",
+]);
+
+/** Returns null when the message has nothing that the sender expects an answer to. */
+async function extractContent(
 	api: BaileysApi,
-	message: unknown,
-): Promise<WhatsAppInboundBridgeEvent["attachments"]> {
-	const mediaType = mediaTypeForMessage(isRecord(message) ? message.message : undefined);
-	if (!mediaType || !api.downloadMediaMessage) return [];
+	message: Record<string, unknown>,
+): Promise<InboundContent | null> {
+	const content = unwrapMessage(message.message);
+	if (!isRecord(content)) return null;
+	const text = extractText(content);
+	const undelivered: InboundContent = {
+		...(text ? { text } : {}),
+		attachments: [],
+		contentUndelivered: true,
+	};
+	const media = MEDIA_CONTENT_KEYS.map((key) => content[key]).find(isRecord);
+	if (!media) {
+		if (text) return { text, attachments: [] };
+		const hasUnreadableContent = Object.entries(content).some(
+			([key, value]) => isRecord(value) && !CONTROL_CONTENT_KEYS.has(key),
+		);
+		return hasUnreadableContent ? undelivered : null;
+	}
+	if (
+		typeof media.mimetype !== "string" ||
+		!api.downloadMediaMessage ||
+		Number(media.fileLength ?? 0) > MAX_INBOUND_MEDIA_BYTES
+	) {
+		return undelivered;
+	}
 	try {
 		const downloaded = await api.downloadMediaMessage(
 			message,
@@ -792,40 +821,41 @@ async function extractAttachments(
 			{ logger: pino({ level: "silent" }) },
 		);
 		const bytes = Buffer.from(downloaded);
-		if (bytes.byteLength === 0) return [];
-		return [{ mediaType, bytesBase64: bytes.toString("base64"), scanState: "pending" }];
+		if (bytes.byteLength === 0 || bytes.byteLength > MAX_INBOUND_MEDIA_BYTES) return undelivered;
+		return {
+			...(text ? { text } : {}),
+			attachments: [
+				{ mediaType: media.mimetype, bytesBase64: bytes.toString("base64"), scanState: "pending" },
+			],
+		};
 	} catch (err) {
-		logger.warn({ err: errorMessage(err) }, "media download failed; forwarding text only");
-		return [];
+		logger.warn({ err: errorMessage(err) }, "media download failed");
+		return undelivered;
 	}
 }
 
-function mediaTypeForMessage(message: unknown): string | null {
-	const unwrapped = unwrapMessage(message);
-	if (!isRecord(unwrapped)) return null;
-	for (const key of [
-		"imageMessage",
-		"videoMessage",
-		"audioMessage",
-		"documentMessage",
-		"stickerMessage",
-	]) {
-		const entry = unwrapped[key];
-		if (isRecord(entry) && typeof entry.mimetype === "string") return entry.mimetype;
+function extractText(content: Record<string, unknown>): string | undefined {
+	if (typeof content.conversation === "string") return content.conversation;
+	if (
+		isRecord(content.extendedTextMessage) &&
+		typeof content.extendedTextMessage.text === "string"
+	) {
+		return content.extendedTextMessage.text;
 	}
-	return null;
+	for (const key of ["imageMessage", "videoMessage", "documentMessage"] as const) {
+		const entry = content[key];
+		if (isRecord(entry) && typeof entry.caption === "string") return entry.caption;
+	}
+	return undefined;
 }
 
+/** WhatsApp wraps content (disappearing, view-once, album photo, edit) as `{ <kind>: { message } }`. */
 function unwrapMessage(message: unknown): unknown {
 	if (!isRecord(message)) return message;
-	for (const key of ["ephemeralMessage", "viewOnceMessage", "viewOnceMessageV2"] as const) {
-		const nested = message[key];
-		if (isRecord(nested) && nested.message) return unwrapMessage(nested.message);
-	}
-	if (isRecord(message.documentWithCaptionMessage)) {
-		return unwrapMessage(message.documentWithCaptionMessage.message);
-	}
-	return message;
+	const wrapper = Object.values(message).find(
+		(value): value is Record<string, unknown> => isRecord(value) && isRecord(value.message),
+	);
+	return wrapper ? unwrapMessage(wrapper.message) : message;
 }
 
 function readDisconnectStatusCode(value: unknown): number | null {

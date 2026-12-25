@@ -1,6 +1,6 @@
 import { isTransientNetworkError } from "../infra/network-errors.js";
 
-const RETRYABLE_RELAY_STATUSES = new Set([502, 503, 504]);
+const RETRYABLE_RELAY_STATUSES = new Set([429, 502, 503, 504]);
 const DEFAULT_BASE_DELAY_MS = 1_000;
 const DEFAULT_MAX_DELAY_MS = 30_000;
 const DEFAULT_JITTER = 0.25;
@@ -18,13 +18,17 @@ export type WhatsAppInboundForwardRetryOptions = {
 	readonly baseDelayMs?: number;
 	readonly maxDelayMs?: number;
 	readonly jitter?: number;
+	/** No attempt starts at or after this time. */
+	readonly deadlineMs?: number;
+	readonly nowMs?: () => number;
 	readonly onRetry?: (info: WhatsAppInboundForwardRetryInfo) => void;
 };
 
 /**
- * Keep one signed inbound event in memory until the relay accepts it.
- * Transport failures are expected while the relay is still starting; 4xx
- * responses are returned to the caller because retrying cannot repair them.
+ * Keep one signed inbound event in memory until the relay accepts it or the
+ * deadline passes. Transport failures are expected while the relay is still
+ * starting and 429 means it is busy; other 4xx responses are returned to the
+ * caller because retrying cannot repair them.
  */
 export async function forwardWhatsAppInboundWithRetry(
 	url: string,
@@ -35,6 +39,8 @@ export async function forwardWhatsAppInboundWithRetry(
 	const baseDelayMs = Math.max(0, options.baseDelayMs ?? DEFAULT_BASE_DELAY_MS);
 	const maxDelayMs = Math.max(0, options.maxDelayMs ?? DEFAULT_MAX_DELAY_MS);
 	const jitter = Math.min(1, Math.max(0, options.jitter ?? DEFAULT_JITTER));
+	const deadlineMs = options.deadlineMs ?? Number.POSITIVE_INFINITY;
+	const nowMs = options.nowMs ?? Date.now;
 	let attempt = 0;
 
 	while (true) {
@@ -50,24 +56,21 @@ export async function forwardWhatsAppInboundWithRetry(
 		} catch (error) {
 			if (options.signal?.aborted) throw createAbortError();
 			if (!isTransientNetworkError(error)) throw error;
-			await waitBeforeRetry(options, {
-				attempt,
-				delayMs: computeRetryDelay(baseDelayMs, maxDelayMs, jitter, attempt),
-			});
+			const delayMs = computeRetryDelay(baseDelayMs, maxDelayMs, jitter, attempt);
+			if (nowMs() + delayMs >= deadlineMs) throw error;
+			await waitBeforeRetry(options, { attempt, delayMs });
 			continue;
 		}
 
 		if (!RETRYABLE_RELAY_STATUSES.has(response.status)) return response;
+		const delayMs = computeRetryDelay(baseDelayMs, maxDelayMs, jitter, attempt);
+		if (nowMs() + delayMs >= deadlineMs) return response;
 		try {
 			await response.body?.cancel();
 		} catch {
 			// The response body is already unusable; the next attempt is still safe.
 		}
-		await waitBeforeRetry(options, {
-			attempt,
-			delayMs: computeRetryDelay(baseDelayMs, maxDelayMs, jitter, attempt),
-			status: response.status,
-		});
+		await waitBeforeRetry(options, { attempt, delayMs, status: response.status });
 	}
 }
 
