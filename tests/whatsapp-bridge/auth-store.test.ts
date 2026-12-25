@@ -1,15 +1,19 @@
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { EventEmitter } from "node:events";
 import Database from "better-sqlite3";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+	WhatsAppAuthStoreUnusableError,
 	decideWhatsAppAuthStore,
 	migrateLegacyAuthStateToSqlite,
 	openWhatsAppAuthState,
 	whatsAppAuthLayout,
 	type WhatsAppAuthStoreApi,
 } from "../../src/whatsapp-bridge/auth-store.js";
+import { WhatsAppBridgeRuntime, type BaileysApi } from "../../src/whatsapp-bridge/index.js";
 
 /**
  * The auth store drives the real Baileys adapters (multi-file → SQLite) in
@@ -102,6 +106,18 @@ describe("WhatsApp auth store decision", () => {
 				dbOpenable: true,
 			}),
 		).toEqual({ kind: "multi-file" });
+		// Legacy creds present: the multi-file store stays authoritative.
+		expect(
+			decideWhatsAppAuthStore({
+				legacyDirExists: true,
+				legacyCredsFilePresent: true,
+				legacyCredsParsable: true,
+				dbPresent: true,
+				dbOpenable: false,
+			}),
+		).toEqual({ kind: "multi-file" });
+		// No legacy creds (the folder was archived after migration): there is
+		// nothing to fall back to, so fail closed instead of re-pairing.
 		expect(
 			decideWhatsAppAuthStore({
 				legacyDirExists: false,
@@ -110,7 +126,7 @@ describe("WhatsApp auth store decision", () => {
 				dbPresent: true,
 				dbOpenable: false,
 			}),
-		).toEqual({ kind: "multi-file" });
+		).toEqual({ kind: "fail-closed" });
 	});
 
 	it("starts a fresh SQLite store when there is no legacy state to preserve", () => {
@@ -288,5 +304,244 @@ describe("WhatsApp auth store open and migration", () => {
 		expect(outcome.archiveDir).toContain("auth.migrated-2026-12-25T00-00-00-000Z");
 		expect(fs.existsSync(outcome.archiveDir)).toBe(true);
 		expect(readCredsMarker(tempDir)).toBe(seed.credsMarker);
+	});
+
+	it("fails closed when the database is corrupt and the legacy folder is already archived", async () => {
+		const api = await realBaileysApi();
+		const layout = whatsAppAuthLayout(tempDir);
+		await seedLegacyStore(api, layout.legacyDir);
+
+		// Migrate first so the legacy folder is archived and only the database
+		// carries the login.
+		const first = await openWhatsAppAuthState({ dataDir: tempDir, api });
+		first.close();
+		expect(fs.existsSync(layout.legacyDir)).toBe(false);
+
+		// Corrupt the database after migration: no legacy creds.json exists to
+		// fall back to, so the store must refuse to start instead of silently
+		// re-pairing over the lost login.
+		for (const sidecar of [layout.walPath, layout.shmPath]) {
+			fs.rmSync(sidecar, { force: true });
+		}
+		fs.writeFileSync(layout.dbPath, "garbage garbage garbage");
+
+		const err = await openWhatsAppAuthState({ dataDir: tempDir, api }).catch(
+			(captured: unknown) => captured,
+		);
+		expect(err).toBeInstanceOf(WhatsAppAuthStoreUnusableError);
+		const unusable = err as WhatsAppAuthStoreUnusableError;
+		// The error names the archive that holds the previous login.
+		expect(unusable.message).toContain("auth.migrated-");
+		expect(unusable.archiveDir).toContain("auth.migrated-");
+		// No fresh store was created over the corrupted database.
+		expect(fs.readFileSync(layout.dbPath, "utf8")).toBe("garbage garbage garbage");
+	});
+});
+
+/**
+ * Crash safety for the migration: a SIGKILL at any point must not destroy the
+ * login. The child process runs the real migration against a large legacy
+ * store; the parent kills it while the temporary `auth.sqlite3.migrating`
+ * database exists, then reopens the store and asserts the creds survived.
+ */
+describe("WhatsApp auth store crash safety (SIGKILL during migration)", () => {
+	let tempDir: string;
+
+	beforeEach(() => {
+		tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "tc-wa-kill-"));
+	});
+
+	afterEach(() => {
+		fs.rmSync(tempDir, { recursive: true, force: true });
+	});
+
+	async function seedLargeLegacyStore(api: WhatsAppAuthStoreApi): Promise<void> {
+		const layout = whatsAppAuthLayout(tempDir);
+		const { state, saveCreds } = await api.useMultiFileAuthState(layout.legacyDir);
+		(state.creds as Record<string, unknown>).me = { id: "111.1@s.whatsapp.net", name: "real" };
+		(state.creds as Record<string, unknown>).registered = true;
+		await saveCreds();
+		// Enough legacy files to make the migration slow enough to kill
+		// mid-flight.
+		for (let i = 0; i < 20_000; i++) {
+			fs.writeFileSync(
+				path.join(layout.legacyDir, `lid-mapping-${i}.json`),
+				JSON.stringify(String(i)),
+			);
+		}
+	}
+
+	function readCredsMe(dataDir: string): unknown {
+		const layout = whatsAppAuthLayout(dataDir);
+		const handle = new Database(layout.dbPath, { readonly: true });
+		try {
+			const row = handle
+				.prepare("SELECT value FROM creds WHERE key = '__creds__'")
+				.get() as { value: string } | undefined;
+			if (!row) return undefined;
+			const parsed = JSON.parse(row.value) as { me?: unknown };
+			return parsed.me;
+		} finally {
+			handle.close();
+		}
+	}
+
+	it("keeps the login when the child is SIGKILLed mid-migration", async () => {
+		const api = await realBaileysApi();
+		await seedLargeLegacyStore(api);
+		const layout = whatsAppAuthLayout(tempDir);
+
+		const childScript = path.join("tests", "whatsapp-bridge", "auth-store-child.ts");
+		const out: string[] = [];
+		let killed = false;
+		await new Promise<void>((resolve) => {
+			const child = spawn("npx", ["tsx", childScript, tempDir], {
+				stdio: "pipe",
+				detached: true,
+			});
+			child.stdout.on("data", (d) => out.push(String(d)));
+			child.stderr.on("data", (d) => out.push(String(d)));
+			const poll = setInterval(() => {
+				// With the temp-file migration the final `auth.sqlite3` never
+				// appears mid-migration; the `.migrating` file is the marker.
+				if (!killed && fs.existsSync(layout.migratingPath)) {
+					killed = true;
+					setTimeout(() => {
+						try {
+							process.kill(-child.pid as number, "SIGKILL");
+						} catch {
+							// already gone
+						}
+					}, 20);
+				}
+			}, 1);
+			child.on("close", () => {
+				clearInterval(poll);
+				resolve();
+			});
+		});
+		expect(killed).toBe(true);
+
+		// Whatever point the kill landed at, the next boot must preserve the
+		// login: either the rename never happened (legacy folder intact, temp
+		// files cleaned up, migration retried) or it did (complete database).
+		const store = await openWhatsAppAuthState({ dataDir: tempDir, api });
+		try {
+			expect(store.kind).toBe("sqlite");
+			const creds = store.state.creds as Record<string, unknown>;
+			expect((creds.me as { name?: string } | undefined)?.name).toBe("real");
+			expect(creds.registered).toBe(true);
+			expect(readCredsMe(tempDir)).toEqual({ id: "111.1@s.whatsapp.net", name: "real" });
+		} finally {
+			store.close();
+		}
+		// No leftover temporary database after the successful retry.
+		expect(fs.existsSync(layout.migratingPath)).toBe(false);
+	}, 120_000);
+
+	it("control: an uninterrupted migration keeps the login", async () => {
+		const api = await realBaileysApi();
+		await seedLargeLegacyStore(api);
+
+		const first = await openWhatsAppAuthState({ dataDir: tempDir, api });
+		first.close();
+		const store = await openWhatsAppAuthState({ dataDir: tempDir, api });
+		try {
+			expect(store.kind).toBe("sqlite");
+			const creds = store.state.creds as Record<string, unknown>;
+			expect((creds.me as { name?: string } | undefined)?.name).toBe("real");
+			expect(creds.registered).toBe(true);
+		} finally {
+			store.close();
+		}
+	}, 120_000);
+});
+
+/**
+ * Reconnect handle cleanup: `connect()` replaces `this.authStore` on every
+ * (re)connect, so it must close the previous handle — after draining in-flight
+ * auth writes — instead of leaking SQLite file handles.
+ */
+describe("WhatsApp bridge runtime auth-store lifecycle", () => {
+	let tempDir: string;
+
+	beforeEach(() => {
+		tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "tc-wa-rt-"));
+	});
+
+	afterEach(() => {
+		vi.useRealTimers();
+		fs.rmSync(tempDir, { recursive: true, force: true });
+	});
+
+	function createFakeApi(closes: number[]): { api: BaileysApi; sockets: EventEmitter[] } {
+		const sockets: EventEmitter[] = [];
+		const api = {
+			default: () => {
+				const ev = new EventEmitter();
+				sockets.push(ev);
+				return {
+					ev,
+					sendMessage: async () => ({}),
+					signalRepository: {
+						lidMapping: { getPNForLID: async () => null },
+					},
+					end: () => undefined,
+				};
+			},
+			Browsers: { macOS: () => ["Chrome", "2", "0"] as const },
+			DisconnectReason: { loggedOut: 401 },
+			fetchLatestBaileysVersion: async () => ({ version: [2, 3000, 0] as const }),
+			isHostedLidUser: () => false,
+			isHostedPnUser: () => false,
+			isLidUser: () => false,
+			isPnUser: () => false,
+			makeCacheableSignalKeyStore: (keys: unknown) => keys,
+			useMultiFileAuthState: async () => {
+				throw new Error("multi-file store unexpected in this test");
+			},
+			useSqliteAuthState: async () => ({
+				state: { creds: {}, keys: {} },
+				saveCreds: async () => undefined,
+				close: () => {
+					closes.push(1);
+				},
+			}),
+			migrateAuthState: async () => ({
+				creds: { copied: false },
+				counts: {},
+				verified: true,
+				warnings: [],
+			}),
+		} satisfies BaileysApi;
+		return { api, sockets };
+	}
+
+	it("closes the previous auth store handle before reconnecting", async () => {
+		vi.useFakeTimers();
+		const closes: number[] = [];
+		const { api, sockets } = createFakeApi(closes);
+		const runtime = new WhatsAppBridgeRuntime(tempDir, async () => api);
+
+		await runtime.start();
+		expect(closes).toHaveLength(0);
+		expect(sockets).toHaveLength(1);
+
+		// Simulate a disconnect: the runtime schedules a reconnect after the
+		// generic 5s backoff (attempt 0).
+		sockets[0]?.emit("connection.update", {
+			connection: "close",
+			lastDisconnect: { error: { output: { statusCode: 500 } } },
+		});
+		await vi.runAllTimersAsync();
+
+		// The reconnect opened a second store and closed the first one instead
+		// of leaking its handle.
+		expect(sockets).toHaveLength(2);
+		expect(closes).toEqual([1]);
+
+		await runtime.stop();
+		// Teardown closes the second (current) store.
+		expect(closes).toEqual([1, 1]);
 	});
 });

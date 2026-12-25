@@ -83,7 +83,7 @@ type BaileysSocket = WhatsAppBridgeBaileysSender & {
 	end?(error: Error | undefined): void;
 };
 
-type BaileysApi = {
+export type BaileysApi = {
 	readonly default: (options: Record<string, unknown>) => BaileysSocket;
 	readonly Browsers: {
 		readonly macOS: (browser: string) => readonly [string, string, string];
@@ -112,6 +112,11 @@ type BaileysApi = {
 	) => Promise<Buffer | Uint8Array>;
 };
 
+/** Production loader: the real Baileys module via dynamic import. */
+async function defaultBaileysApiLoader(): Promise<BaileysApi> {
+	return (await import("@whiskeysockets/baileys")) as unknown as BaileysApi;
+}
+
 type BridgeStatus = {
 	connected: boolean;
 	state: "starting" | "waiting_for_pairing" | "connected" | "disconnected" | "logged_out";
@@ -124,7 +129,7 @@ type BridgeStatus = {
 	inboundForwardingConfigured: boolean;
 };
 
-class WhatsAppBridgeRuntime {
+export class WhatsAppBridgeRuntime {
 	private socket: BaileysSocket | null = null;
 	private starting: Promise<void> | null = null;
 	private shutdownPromise: Promise<void> | null = null;
@@ -139,6 +144,12 @@ class WhatsAppBridgeRuntime {
 	private readonly recentMessages = createRecentInboundMessageStore();
 	private readonly sequenceByConversation = new Map<string, number>();
 	private readonly inboundForwardAbortController = new AbortController();
+	/**
+	 * Loads the Baileys module. Overridable via the constructor so tests can
+	 * inject a fake without patching the module graph; production always uses
+	 * the dynamic import.
+	 */
+	private readonly apiLoader: () => Promise<BaileysApi>;
 	private status: BridgeStatus = {
 		connected: false,
 		state: "starting",
@@ -147,8 +158,9 @@ class WhatsAppBridgeRuntime {
 		inboundForwardingConfigured: Boolean(INBOUND_SECRET),
 	};
 
-	constructor(dataDir: string) {
+	constructor(dataDir: string, apiLoader?: () => Promise<BaileysApi>) {
 		this.dataDir = dataDir;
+		this.apiLoader = apiLoader ?? defaultBaileysApiLoader;
 		this.idempotencyJournal = new WhatsAppBridgeIdempotencyJournal({ dataDir });
 	}
 
@@ -231,7 +243,12 @@ class WhatsAppBridgeRuntime {
 		this.endSocket(this.socket);
 		this.socket = null;
 
-		const api = (await import("@whiskeysockets/baileys")) as unknown as BaileysApi;
+		// A reconnect replaces the auth store: close the previous handle first
+		// (after draining in-flight auth writes) so repeated reconnects do not
+		// leak SQLite file handles.
+		await this.closeAuthStore();
+
+		const api = await this.apiLoader();
 		if (this.stopping || isStaleWhatsAppBridgeGeneration(generation, this.generation)) return;
 		const authStore = await openWhatsAppAuthState({ dataDir: this.dataDir, api, logger });
 		if (this.stopping || isStaleWhatsAppBridgeGeneration(generation, this.generation)) {
@@ -309,11 +326,31 @@ class WhatsAppBridgeRuntime {
 		const starting = this.starting;
 		this.shutdownPromise = (async () => {
 			await starting?.catch(() => undefined);
-			await this.authWriteTracker.drain();
-			this.authStore?.close();
-			this.authStore = null;
+			await this.closeAuthStore();
 		})();
 		return this.shutdownPromise;
+	}
+
+	/**
+	 * Close the current auth store, draining in-flight auth writes first so a
+	 * creds write racing the close is persisted rather than cut mid-flight.
+	 * Safe to call when no store is open; used by both `connect()` (reconnect
+	 * replaces the store) and `stop()` (teardown).
+	 */
+	private async closeAuthStore(): Promise<void> {
+		const authStore = this.authStore;
+		if (!authStore) return;
+		this.authStore = null;
+		try {
+			await this.authWriteTracker.drain();
+		} catch {
+			// a failed drain must not block the close
+		}
+		try {
+			authStore.close();
+		} catch {
+			// best-effort: the handle is being replaced or torn down anyway
+		}
 	}
 
 	private handleConnectionUpdate(
