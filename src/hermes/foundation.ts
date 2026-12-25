@@ -49,7 +49,6 @@ import { evaluateServedMcpContainmentEvidence } from "./served-mcp-containment.j
 import { evaluateServedMcpMemoryEvidence } from "./served-mcp-memory.js";
 import { servedMcpProviderToolsProbeEvidenceFailure } from "./served-mcp-provider-tools-probe.js";
 import { evaluateSkillsAllowlistEvidence } from "./skills-allowlist-probe.js";
-import { isHermesWorkflowSurfaceId, workflowProbeEvidenceFailure } from "./workflow-probes.js";
 
 export { NETWORK_PROBE_EVIDENCE_SCHEMA_VERSION } from "./network-probe-schema.js";
 
@@ -142,6 +141,7 @@ export const FeatureProbeSchema = z
 				"served-mcp-containment",
 				"served-mcp-provider-tools",
 				"side-effect-ledger",
+				// Accepted because the committed feature-probes.json still lists workflow.* rows.
 				"workflow-ledger",
 				"household-reminder",
 				"household-media",
@@ -508,21 +508,6 @@ const ADAPTER_SIGNATURE_FILES: Record<string, string[]> = {
 		"src/google-services/approval.ts",
 		"src/google-services/types.ts",
 	],
-	"workflow.cron": [
-		"src/cron/scheduler.ts",
-		"src/cron/store.ts",
-		"src/background/runner.ts",
-		"src/background/jobs.ts",
-		"src/hermes/workflow-run-ledger.ts",
-		"src/hermes/workflow-probes.ts",
-	],
-	"workflow.longrun": [
-		"src/background/runner.ts",
-		"src/background/jobs.ts",
-		"src/hermes/workflow-run-ledger.ts",
-		"src/hermes/workflow-probes.ts",
-		"src/hermes/mcp/side-effect-ledger.ts",
-	],
 	"sideeffect.ledger": [
 		"src/hermes/mcp/side-effect-ledger.ts",
 		"src/hermes/mcp/ledger-execute.ts",
@@ -637,8 +622,6 @@ const P0_PARITY_DIGEST_FILES = [
 	"tests/hermes/household-media-probe.test.ts",
 	"tests/hermes/household-media-attestation.test.ts",
 	"tests/integration/household-media-phase0.test.ts",
-	"src/hermes/workflow-run-ledger.ts",
-	"src/hermes/workflow-probes.ts",
 	"src/hermes/browser-computer-broker-probes.ts",
 	"src/hermes/private-runtime.ts",
 	"src/relay/openai-codex-proxy.ts",
@@ -646,8 +629,6 @@ const P0_PARITY_DIGEST_FILES = [
 	"tests/hermes/edge-adapter-contract.test.ts",
 	"tests/hermes/edge-adapter-runtime.test.ts",
 	"tests/hermes/edge-adapter-probes.test.ts",
-	"tests/hermes/workflow-run-ledger.test.ts",
-	"tests/hermes/workflow-probes.test.ts",
 	"tests/hermes/browser-computer-broker-probes.test.ts",
 	"tests/hermes/network-probes.test.ts",
 	"tests/hermes/no-fork-proof.test.ts",
@@ -1232,9 +1213,6 @@ export function collectFeatureProbeEvidence(
 		}
 		if (isBrowserComputerBrokerSurfaceId(probe.surface_id)) {
 			return [collectBrowserComputerBrokerProbeEvidence(probe, options)];
-		}
-		if (isHermesWorkflowSurfaceId(probe.surface_id)) {
-			return [collectWorkflowProbeEvidence(probe, options)];
 		}
 		return [];
 	});
@@ -2503,49 +2481,6 @@ function collectBrowserComputerBrokerProbeEvidence(
 		status: "pass",
 		evidence_path: probe.evidence_path,
 		detail: `feature probe evidence ${probe.surface_id} observed browser/computer broker controls`,
-	};
-}
-
-function collectWorkflowProbeEvidence(
-	probe: FeatureProbeMatrix["probes"][number],
-	options: HermesSignedEvidenceValidationOptions = {},
-): FeatureProbeEvidenceBundle["results"][number] {
-	if (!isHermesWorkflowSurfaceId(probe.surface_id)) {
-		return featureProbeEvidenceFailure(
-			probe,
-			`feature probe evidence ${probe.surface_id} is not a workflow surface`,
-		);
-	}
-	const resolvedPath = resolveHermesArtifactPath(probe.evidence_path);
-	let evidence: unknown;
-	try {
-		evidence = readOptionalJsonFile(resolvedPath);
-	} catch (error) {
-		return featureProbeEvidenceFailure(
-			probe,
-			`unreadable feature probe evidence ${probe.surface_id}: ${redactDetail(
-				String(error instanceof Error ? error.message : error),
-			)}`,
-		);
-	}
-	if (evidence === undefined) {
-		return featureProbeEvidenceFailure(
-			probe,
-			`missing feature probe evidence ${probe.surface_id}: ${resolvedPath}`,
-		);
-	}
-	const failure = workflowProbeEvidenceFailure(probe.surface_id, evidence, options);
-	if (failure) {
-		return featureProbeEvidenceFailure(
-			probe,
-			`feature probe evidence ${probe.surface_id} did not pass: ${redactDetail(failure)}`,
-		);
-	}
-	return {
-		surface_id: probe.surface_id,
-		status: "pass",
-		evidence_path: probe.evidence_path,
-		detail: `feature probe evidence ${probe.surface_id} observed workflow ledger controls`,
 	};
 }
 

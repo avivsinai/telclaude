@@ -362,7 +362,7 @@ policy, and is covered by the steady-state Hermes proofs.
 The cutover completed; Hermes is the only runtime. What remains is the recurring proof loop, run after every Hermes pin bump or containment change:
 
 - **`prove --upstream-clean`** — the pinned Hermes checkout is byte-identical to upstream: no diff, no patch, no monkeypatch, no runtime source replacement.
-- **`probes` / `probe <surface> --allow-run`** — regenerate the feature-probe matrix from observed evidence (headless execution, API-server and served-MCP containment, served-MCP memory air-gap, skills allowlist, model relay, edge adapters, providers, workflows, side-effect ledger).
+- **`probes` / `probe <surface> --allow-run`** — regenerate the feature-probe matrix from observed evidence (headless execution, API-server and served-MCP containment, served-MCP memory air-gap, skills allowlist, model relay, edge adapters, providers, side-effect ledger).
 - **`network-probes --allow-run`** — gated egress isolation: the relay/control URL stays reachable while direct calls to providers, the vault, the model provider, and DNS exfil targets are all denied. `--posture` is `agent-iptables` or `contained-internal`. Use `--defer-attestation` only to capture an unsigned diagnostic run report; `--from-report` promotes already-attested reports into canonical artifacts.
 - **`doctor --probes --compat-lock`** — fails closed unless the matrix and the pin-bound compatibility lockfile are present, schema-valid, and green.
 - **`verify-live`** — the live canary: exercises the contained runtime, live MCP, and provider canaries end to end.

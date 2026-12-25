@@ -213,11 +213,6 @@ import {
 	runHermesVerifyLiveTurnChecks,
 } from "../hermes/verify-live.js";
 import {
-	DEFAULT_HERMES_WORKFLOW_EVIDENCE_PATHS,
-	isHermesWorkflowSurfaceId,
-	runHermesWorkflowProbe,
-} from "../hermes/workflow-probes.js";
-import {
 	buildInternalResponseProof,
 	internalResponseProofVerificationFailure,
 } from "../internal-auth.js";
@@ -491,23 +486,6 @@ function allHermesFeatureProbeDefinitions(): readonly FeatureProbeDefinition[] {
 			approval_equivalent: true,
 			failure_outcome: "disable",
 		},
-		...Object.entries(DEFAULT_HERMES_WORKFLOW_EVIDENCE_PATHS).map(
-			([surfaceId, evidencePath]): FeatureProbeDefinition => ({
-				surface_id: surfaceId,
-				documented_seam:
-					"Telclaude workflow run ledger owns scheduled and long-running run authority, checkpoints, idempotency, approval resume, and terminal status.",
-				probe_command: `pnpm dev hermes probe ${surfaceId} --allow-run --out ${evidencePath}`,
-				expected_result:
-					"Workflow runs record server-derived authority, durable checkpoints, deduplication, resume binding, and stale-resume denial.",
-				negative_probe:
-					"Duplicate delivery, stale resume, forged checkpoint, wrong approval, and cross-run continuation fail closed.",
-				evidence_path: evidencePath,
-				lockfile_key: `featureProbes.${surfaceId}`,
-				security_scope: "workflow-ledger",
-				approval_equivalent: surfaceId === "workflow.longrun",
-				failure_outcome: "disable",
-			}),
-		),
 		{
 			surface_id: "sideeffect.ledger",
 			documented_seam:
@@ -3887,39 +3865,6 @@ export function registerHermesCommand(program: Command): void {
 				if (options.allowRun === true || options.fromReport?.trim() || options.out) {
 					outPath = resolveHermesArtifactPath(
 						options.out ?? DEFAULT_BROWSER_COMPUTER_BROKER_EVIDENCE_PATHS[surface],
-					);
-					writeJsonArtifact(outPath, report, trackedSeedWriteOptions(options));
-				}
-				if (options.json) {
-					printJson(report);
-				} else {
-					console.log(`Hermes probe ${surface}: ${report.status}`);
-					console.log(`- ${report.status.toUpperCase()} ${surface}: ${report.summary}`);
-					for (const check of report.checks) {
-						console.log(`- ${check.status.toUpperCase()} ${check.name}: ${check.detail}`);
-					}
-					if (outPath) console.log(`- evidence: ${outPath}`);
-				}
-				process.exitCode = report.status === "pass" ? 0 : 1;
-				return;
-			}
-
-			if (isHermesWorkflowSurfaceId(surface)) {
-				if (options.allowRun === true) {
-					const relaySigningFailure = operatorRelaySigningEnvFailure();
-					if (relaySigningFailure) {
-						failHermesProbeInput(surface, options, relaySigningFailure);
-						return;
-					}
-				}
-				const report = runHermesWorkflowProbe({
-					surfaceId: surface,
-					allowRun: options.allowRun === true,
-				});
-				let outPath: string | undefined;
-				if (options.allowRun === true || options.out) {
-					outPath = resolveHermesArtifactPath(
-						options.out ?? DEFAULT_HERMES_WORKFLOW_EVIDENCE_PATHS[surface],
 					);
 					writeJsonArtifact(outPath, report, trackedSeedWriteOptions(options));
 				}

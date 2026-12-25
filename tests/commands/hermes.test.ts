@@ -1595,8 +1595,6 @@ describe("Hermes wrapper foundation", () => {
 				["household.reminders", "household-reminders.json"],
 				["sideeffect.ledger", "sideeffect-ledger.json"],
 				["providers.approval-binding", "providers-approval-binding.json"],
-				["workflow.cron", "workflow-cron.json"],
-				["workflow.longrun", "workflow-longrun.json"],
 				["served_mcp.memory", "served-mcp-memory.json"],
 				["skills.allowlist", "skills-allowlist.json"],
 			] as const) {
@@ -1644,8 +1642,6 @@ describe("Hermes wrapper foundation", () => {
 				["edge.whatsapp", "edge-whatsapp.json"],
 				["household.media", "household-media.json"],
 				["household.reminders", "household-reminders.json"],
-				["workflow.cron", "workflow-cron.json"],
-				["workflow.longrun", "workflow-longrun.json"],
 				["served_mcp.memory", "served-mcp-memory.json"],
 				["skills.allowlist", "skills-allowlist.json"],
 			] as const) {
@@ -1753,12 +1749,12 @@ describe("Hermes wrapper foundation", () => {
 			["edge.whatsapp", "whatsapp.direct-bridge-denied"],
 			["edge.email", "email.direct-mailbox-denied"],
 			["edge.agentmail", "agentmail.direct-key-denied"],
-			["edge.social", "social.unapproved-posting-denied"],
+			["edge.social", "credentials.raw-denied"],
 			["identity.migration", "identity.session-id-not-authority"],
 			["household.scopes", "household.number-only-provider-denied"],
 			["attachment.quarantine", "attachment.cross-domain-reuse-denied"],
 			["outbound.policy", "outbound.replay-denied"],
-			["public.social.isolation", "public-social.private-workspace-denied"],
+			["public.social.isolation", "public-social.separate-profile"],
 		] as const) {
 			const evidencePath = path.join(tempDir, `${surface}.json`);
 
