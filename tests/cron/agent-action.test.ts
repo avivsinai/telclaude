@@ -611,7 +611,7 @@ describe("scheduled agent cron action", () => {
 		{
 			chatTurnMinutes: 20,
 			ok: false,
-			sent: 'The scheduled task "once" did not run. Telclaude was busy with another task for too long, or it was shutting down. Please schedule it again.',
+			sent: 'The scheduled task "once" did not run. Telclaude was busy with another task for too long. Please schedule it again.',
 		},
 	])("one-shot job behind a $chatTurnMinutes min chat turn: ok=$ok", async (expected) => {
 		const {

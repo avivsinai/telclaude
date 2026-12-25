@@ -9,7 +9,7 @@ import {
 	type HermesRuntimeMcpAuthorityActivation,
 } from "./private-runtime.js";
 import { hermesSessionMap } from "./session-map.js";
-import { hermesTurnQueue, TURN_WAIT_LIMIT_MS } from "./turn-queue.js";
+import { hermesTurnQueue, TURN_WAIT_LIMIT_MS, TurnNotStartedError } from "./turn-queue.js";
 
 export type HermesQueryOptions = {
 	cwd: string;
@@ -134,9 +134,10 @@ export async function* executeHermesQuery(
 				signal: options.signal,
 			});
 		} catch (error) {
-			const refusal = turnNotStarted(error instanceof Error ? error.message : String(error));
+			if (!(error instanceof TurnNotStartedError)) throw error;
+			const refusal = turnNotStarted(error.message);
 			// The caller that cancels a turn needs no notice.
-			if (!options.signal?.aborted) refusal.result.queueRefusal = true;
+			if (error.reason !== "cancelled") refusal.result.queueRefusal = error.reason;
 			yield refusal;
 			return;
 		}

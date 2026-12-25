@@ -2,8 +2,8 @@ export type QueryResult = {
 	response: string;
 	success: boolean;
 	error?: string;
-	/** The turn waited and never started. `error` is written for the user. */
-	queueRefusal?: boolean;
+	/** Why the turn never started. `error` is written for the user. */
+	queueRefusal?: "wait_limit" | "shutdown";
 	costUsd: number;
 	numTurns: number;
 	durationMs: number;

@@ -1,8 +1,17 @@
 /** Longer than the default limits of a chat turn (10 min) and of a cron job (15 min). */
 export const TURN_WAIT_LIMIT_MS = 16 * 60_000;
 
+export type TurnRefusal = "cancelled" | "wait_limit" | "shutdown";
+
 /** The turn never started. The message is written for the user. */
-export class TurnNotStartedError extends Error {}
+export class TurnNotStartedError extends Error {
+	constructor(
+		readonly reason: TurnRefusal,
+		message: string,
+	) {
+		super(message);
+	}
+}
 
 type Waiter = {
 	start: () => void;
@@ -15,7 +24,7 @@ export class TurnQueue {
 	private readonly lanes = new Map<string, Waiter[]>();
 	private closed = false;
 
-	/** Resolves when the lane is free for the caller, who must call the returned function once. */
+	/** Resolves when the lane is free for the caller, who must call the returned function to leave. */
 	async enter(
 		lane: string,
 		options: { waitLimitMs: number; signal?: AbortSignal },
@@ -27,7 +36,10 @@ export class TurnQueue {
 		} else {
 			this.lanes.set(lane, []);
 		}
+		let left = false;
 		return () => {
+			if (left) return;
+			left = true;
 			const next = this.lanes.get(lane)?.shift();
 			if (next) next.start();
 			else this.lanes.delete(lane);
@@ -61,15 +73,17 @@ export class TurnQueue {
 					reject(error);
 				},
 			};
-			const giveUp = (message: string) => {
+			const giveUp = (reason: TurnRefusal, message: string) => {
 				const index = waiters.indexOf(waiter);
 				if (index !== -1) waiters.splice(index, 1);
-				waiter.refuse(new TurnNotStartedError(message));
+				waiter.refuse(new TurnNotStartedError(reason, message));
 			};
-			const cancel = () => giveUp("Cancelled while it waited for another task to finish.");
+			const cancel = () =>
+				giveUp("cancelled", "Cancelled while it waited for another task to finish.");
 			const timer = setTimeout(
 				() =>
 					giveUp(
+						"wait_limit",
 						"Another task is still running, so this message was not processed. Please send it again later.",
 					),
 				waitLimitMs,
@@ -83,6 +97,7 @@ export class TurnQueue {
 
 function shutdownError(): TurnNotStartedError {
 	return new TurnNotStartedError(
+		"shutdown",
 		"Telclaude is shutting down, so this message was not processed. Please send it again when it is back.",
 	);
 }

@@ -375,19 +375,20 @@ function checkApproveCommandRateLimit(chatId: number): boolean {
 	}
 }
 
-/** Work under the session lock around the Hermes turn: transcription before it, delivery after it. */
+/** Work under the session lock before the Hermes turn: transcription and the first message. */
 const SESSION_LOCK_OVERHEAD_MS = 2 * 60_000;
 
 /**
  * Runs `fn` when no other message of the session runs. The lock is never taken from a turn that
- * still runs, so the wait limit is the longest time that one turn may hold it. At the limit, and
- * at shutdown, the sender gets a notice and the result is false.
+ * still runs, so the wait limit is the longest time that one turn may hold it. `fn` releases the
+ * lock when its turn has ended, because the delivery of an answer can last as long as a network
+ * outage. At the limit, and at shutdown, the sender gets a notice and the result is false.
  */
 async function withSessionLock(
 	msg: TelegramInboundMessage,
 	sessionKey: string,
 	timeoutSeconds: number,
-	fn: () => Promise<void>,
+	fn: (release: () => void) => Promise<void>,
 	requestId?: string,
 ): Promise<boolean> {
 	let release: () => void;
@@ -402,7 +403,7 @@ async function withSessionLock(
 		return false;
 	}
 	try {
-		await fn();
+		await fn(release);
 		return true;
 	} finally {
 		release();
@@ -1480,7 +1481,7 @@ async function executeAndReply(ctx: ExecutionContext): Promise<void> {
 		msg,
 		sessionKey,
 		timeoutSeconds,
-		async () => {
+		async (releaseSession) => {
 			await executeWithSession(ctx, sessionKey, {
 				userId,
 				providerActorId: identityLink?.localUserId,
@@ -1489,6 +1490,7 @@ async function executeAndReply(ctx: ExecutionContext): Promise<void> {
 				resetTriggers,
 				timeoutSeconds,
 				activeProfile,
+				releaseSession,
 			});
 		},
 		ctx.requestId,
@@ -1531,6 +1533,8 @@ async function executeWithSession(
 		resetTriggers: string[];
 		timeoutSeconds: number;
 		activeProfile: ResolvedChatProfile;
+		/** Lets the next message of the session start. Called when the turn has ended. */
+		releaseSession: () => void;
 	},
 ): Promise<void> {
 	const {
@@ -1550,6 +1554,7 @@ async function executeWithSession(
 		resetTriggers,
 		timeoutSeconds,
 		activeProfile,
+		releaseSession,
 	} = opts;
 	const existingSession = getSession(sessionKey);
 	const now = Date.now();
@@ -1799,6 +1804,7 @@ async function executeWithSession(
 				reactions?.setTool(chunk.toolName);
 			} else if (chunk.type === "done") {
 				if (!chunk.result.success) {
+					releaseSession();
 					const errorMsg = formatHermesFailureForTelegram(chunk.result.error);
 
 					logger.warn({ requestId, error: chunk.result.error }, "Hermes query failed");
@@ -1857,6 +1863,14 @@ async function executeWithSession(
 						"secrets redacted from response before sending to Telegram",
 					);
 				}
+
+				if (finalResponse.trim()) {
+					// Update session in SQLite
+					sessionEntry.updatedAt = Date.now();
+					sessionEntry.systemSent = true;
+					setSession(sessionKey, sessionEntry);
+				}
+				releaseSession();
 
 				let delivery: StreamDelivery = "delivered";
 				if (finalResponse.trim()) {
@@ -1933,11 +1947,6 @@ async function executeWithSession(
 						await msg.reply(finalResponse);
 					}
 
-					// Update session in SQLite
-					sessionEntry.updatedAt = Date.now();
-					sessionEntry.systemSent = true;
-					setSession(sessionKey, sessionEntry);
-
 					if (delivery === "delivered") {
 						try {
 							captureTelegramTurnMemory({
@@ -1982,6 +1991,7 @@ async function executeWithSession(
 			}
 		}
 	} catch (err) {
+		releaseSession();
 		logger.error({ requestId, error: String(err) }, "reply failed");
 		await auditLogger.log({
 			timestamp: new Date(),

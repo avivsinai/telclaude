@@ -4,9 +4,10 @@ import {
 	claimCronJobById,
 	claimDueCronJobs,
 	completeClaimedCronJob,
+	HERMES_TURN_ACTIONS,
 	resetRunningCronJobs,
 } from "./store.js";
-import type { CronAction, CronActionResult, CronJob } from "./types.js";
+import type { CronActionResult, CronJob } from "./types.js";
 
 const logger = getChildLogger({ module: "cron-scheduler" });
 
@@ -28,13 +29,6 @@ export type CronExecutor = (job: CronJob, signal: AbortSignal) => Promise<CronAc
 /** Grace period after abort signal before we forcefully reject (10s). */
 const ABORT_GRACE_MS = 10_000;
 
-/** Actions that run Hermes turns. A turn has its own time limit, which starts after the queue. */
-const HERMES_TURN_ACTIONS: ReadonlySet<CronAction["kind"]> = new Set([
-	"agent-prompt",
-	"private-heartbeat",
-	"social-heartbeat",
-]);
-
 async function runWithTimeout(
 	executor: CronExecutor,
 	job: CronJob,
@@ -43,7 +37,8 @@ async function runWithTimeout(
 	if (actionTimeoutMs <= 0) {
 		return executor(job, new AbortController().signal);
 	}
-	const timeoutMs = HERMES_TURN_ACTIONS.has(job.action.kind)
+	// A turn has its own time limit, which starts after the queue.
+	const timeoutMs = HERMES_TURN_ACTIONS.includes(job.action.kind)
 		? actionTimeoutMs + TURN_WAIT_LIMIT_MS
 		: actionTimeoutMs;
 
@@ -90,6 +85,11 @@ async function executeClaimedJob(
 	const startedAtMs = Date.now();
 	try {
 		const result = await runWithTimeout(executor, job, timeoutMs);
+		if (result.runAtNextStart) {
+			// The job stays claimed: the next start resets the claim and the job is due again.
+			logger.info({ jobId: job.id }, "cron job left for the next relay start");
+			return result;
+		}
 		completeClaimedCronJob({
 			job,
 			startedAtMs,
@@ -143,21 +143,28 @@ export function startCronScheduler(options: {
 }): CronScheduler {
 	const pollIntervalMs = Math.max(5_000, options.pollIntervalMs);
 	const maxJobsPerTick = Math.max(1, options.maxJobsPerTick ?? 10);
-	let running = false;
-
-	const tick = async () => {
-		if (running) {
-			return;
-		}
-		running = true;
-		try {
-			const dueJobs = claimDueCronJobs(Date.now(), maxJobsPerTick);
-			for (const job of dueJobs) {
-				await executeClaimedJob(job, options.executor, options.timeoutMs);
+	const createLane = (hermesTurns: boolean) => {
+		let running = false;
+		return async () => {
+			if (running) {
+				return;
 			}
-		} finally {
-			running = false;
-		}
+			running = true;
+			try {
+				const dueJobs = claimDueCronJobs(Date.now(), maxJobsPerTick, { hermesTurns });
+				for (const job of dueJobs) {
+					await executeClaimedJob(job, options.executor, options.timeoutMs);
+				}
+			} finally {
+				running = false;
+			}
+		};
+	};
+	// A Hermes turn can wait long in the turn queue. Other jobs, such as reminders, do not wait
+	// for it.
+	const lanes = [createLane(true), createLane(false)];
+	const tick = () => {
+		for (const runLane of lanes) void runLane();
 	};
 
 	const resetCount = resetRunningCronJobs();
@@ -165,12 +172,10 @@ export function startCronScheduler(options: {
 		logger.warn({ resetCount }, "reset stale running cron jobs on scheduler start");
 	}
 
-	const timer = setInterval(() => {
-		void tick();
-	}, pollIntervalMs);
+	const timer = setInterval(tick, pollIntervalMs);
 	timer.unref();
 
-	void tick();
+	tick();
 
 	return {
 		stop: () => {

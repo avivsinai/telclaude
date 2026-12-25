@@ -501,6 +501,21 @@ describe("auto-reply executeAndReply", () => {
 			expect(replies).toEqual(["first answer", "second answer"]);
 		});
 
+		it("does not wait for the delivery of the first answer", async () => {
+			let deliver: () => void = () => {};
+			const firstCtx = baseCtx();
+			firstCtx.msg.reply = vi.fn(() => new Promise<void>((resolve) => (deliver = resolve)));
+			const first = autoReplyTest.executeAndReply(firstCtx as never);
+			const second = autoReplyTest.executeAndReply(baseCtx() as never);
+			finishFirst();
+			await vi.advanceTimersByTimeAsync(1_000);
+
+			expect(firstCtx.msg.reply).toHaveBeenCalledWith("first answer");
+			expect(replies).toEqual(["second answer"]);
+			deliver();
+			await Promise.all([first, second]);
+		});
+
 		it("gets a notice when the turn does not end", async () => {
 			const first = autoReplyTest.executeAndReply(baseCtx() as never);
 			const ctx = baseCtx();

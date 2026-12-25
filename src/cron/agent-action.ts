@@ -8,7 +8,7 @@ import {
 	buildTelegramMemoryBundle,
 	buildTelegramMemoryPolicyPrompt,
 } from "../memory/telegram-memory.js";
-import type { StreamChunk } from "../runtime/stream.js";
+import type { QueryResult, StreamChunk } from "../runtime/stream.js";
 import { sendTelegramMessage } from "../telegram/outbound.js";
 import { runCronPreprocess } from "./preprocess.js";
 import { detectCronSuppression } from "./suppression.js";
@@ -68,7 +68,12 @@ export function resolveCronDeliveryDestination(job: CronJob): CronTelegramDestin
 
 async function collectQueryResponse(
 	queryStream: AsyncGenerator<StreamChunk, void, unknown>,
-): Promise<{ success: boolean; response: string; error?: string; queueRefusal?: boolean }> {
+): Promise<{
+	success: boolean;
+	response: string;
+	error?: string;
+	queueRefusal?: QueryResult["queueRefusal"];
+}> {
 	let responseText = "";
 
 	for await (const chunk of queryStream) {
@@ -250,9 +255,9 @@ export async function executeScheduledAgentPromptAction(
 	const queryResult = await collectQueryResponse(queryStream);
 	if (!queryResult.success) {
 		logger.warn({ jobId: job.id, error: queryResult.error }, "scheduled agent prompt failed");
-		if (queryResult.queueRefusal) {
+		if (queryResult.queueRefusal === "wait_limit") {
 			const notice = await send(
-				`The scheduled task "${job.name}" did not run. Telclaude was busy with another task for too long, or it was shutting down.${job.schedule.kind === "at" ? " Please schedule it again." : ""}`,
+				`The scheduled task "${job.name}" did not run. Telclaude was busy with another task for too long.${job.schedule.kind === "at" ? " Please schedule it again." : ""}`,
 			);
 			if (!notice.success) {
 				logger.warn({ jobId: job.id, error: notice.error }, "cron refusal notice not delivered");
@@ -261,6 +266,7 @@ export async function executeScheduledAgentPromptAction(
 		return {
 			ok: false,
 			message: queryResult.error ?? "scheduled prompt failed",
+			...(queryResult.queueRefusal === "shutdown" ? { runAtNextStart: true } : {}),
 		};
 	}
 

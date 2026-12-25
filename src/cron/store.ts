@@ -13,6 +13,13 @@ import type {
 	CronStatusSummary,
 } from "./types.js";
 
+/** Actions that run Hermes turns. */
+export const HERMES_TURN_ACTIONS: readonly CronAction["kind"][] = [
+	"agent-prompt",
+	"private-heartbeat",
+	"social-heartbeat",
+];
+
 type CronJobRow = {
 	id: string;
 	name: string;
@@ -735,8 +742,17 @@ export function resetRunningCronJobs(): number {
 	return result.changes;
 }
 
-export function claimDueCronJobs(nowMs = Date.now(), limit = 20): CronJob[] {
+/** `hermesTurns` claims only the jobs that run Hermes turns (true) or only the others (false). */
+export function claimDueCronJobs(
+	nowMs = Date.now(),
+	limit = 20,
+	options: { hermesTurns?: boolean } = {},
+): CronJob[] {
 	const db = getDb();
+	const actionFilter =
+		options.hermesTurns === undefined
+			? ""
+			: `AND action_kind ${options.hermesTurns ? "IN" : "NOT IN"} ('${HERMES_TURN_ACTIONS.join("','")}')`;
 	return db.transaction(() => {
 		const rows = db
 			.prepare(
@@ -745,6 +761,7 @@ export function claimDueCronJobs(nowMs = Date.now(), limit = 20): CronJob[] {
 				   AND running = 0
 				   AND next_run_at IS NOT NULL
 				   AND next_run_at <= ?
+				   ${actionFilter}
 				 ORDER BY next_run_at ASC
 				 LIMIT ?`,
 			)
