@@ -32,7 +32,6 @@ import type {
 	TelclaudeMcpAuthorityStamp,
 	TelclaudeMcpBridgeDependencies,
 	TelclaudeMcpOutboundExecuteRequest,
-	TelclaudeMcpProviderExecuteWriteRequest,
 } from "./bridge.js";
 import type {
 	TelclaudeMcpBrowserWriteSideEffectRecord,
@@ -99,10 +98,33 @@ export type TelclaudeMcpBrowserWriteExecuteResult =
 			readonly record?: TelclaudeMcpSideEffectRecord;
 	  };
 
+type TelclaudeMcpExecuteAuthority = Pick<
+	TelclaudeMcpAuthorityStamp,
+	"actorId" | "profileId" | "domain" | "turnConversationRef"
+>;
+
+type TelclaudeMcpProviderWriteExecuteRequest = TelclaudeMcpExecuteAuthority & {
+	readonly actionRef: string;
+	readonly providerScopes: readonly string[];
+};
+
+export type TelclaudeMcpProviderWriteExecuteResult =
+	| TelclaudeMcpSideEffectAuthorizeResult
+	| {
+			readonly ok: false;
+			readonly code: string;
+			readonly reason: string;
+			readonly retryable: boolean;
+			readonly record?: TelclaudeMcpSideEffectRecord;
+	  };
+
 export type TelclaudeMcpLedgerExecuteDependencies = Pick<
 	TelclaudeMcpBridgeDependencies,
-	"providerExecuteWrite" | "outboundExecute" | "browseActExecute"
+	"outboundExecute" | "browseActExecute"
 > & {
+	providerExecuteWrite(
+		request: TelclaudeMcpProviderWriteExecuteRequest,
+	): Promise<TelclaudeMcpProviderWriteExecuteResult>;
 	/**
 	 * Execute a confirmed browser write (S3) by ledger ref. This is the concrete
 	 * name the committed ledger/tests use; `browseActExecute` is the bridge-facing
@@ -645,7 +667,7 @@ function browserWriteActiveSessionRef(request: TelclaudeMcpBrowserWriteExecuteRe
 async function providerLedgerEffectRecord(
 	ledger: TelclaudeMcpSideEffectLedger,
 	ref: string,
-	request: TelclaudeMcpProviderExecuteWriteRequest,
+	request: TelclaudeMcpProviderWriteExecuteRequest,
 	nowMs: number,
 	resolveAuthorizedInboundTurn: TelclaudeMcpInboundTurnAuthorityResolver | undefined,
 ): Promise<
@@ -756,7 +778,7 @@ function scheduledOutboundLedgerEffectRecord(
 
 async function liveTurnAuthorityFailure(
 	record: TelclaudeMcpSideEffectRecord,
-	request: TelclaudeMcpAuthorityStamp,
+	request: TelclaudeMcpExecuteAuthority,
 	nowMs: number,
 	resolveAuthorizedInboundTurn: TelclaudeMcpInboundTurnAuthorityResolver | undefined,
 ): Promise<TelclaudeMcpSideEffectTerminalFailure | null> {
@@ -921,6 +943,13 @@ function terminalFailureBeforeApproval(
 		return terminalFailure(
 			"effect_failed",
 			`side effect failed: ${record.failReason ?? "no reason recorded"}`,
+			record,
+		);
+	}
+	if (record.status === "executing") {
+		return terminalFailure(
+			"effect_execution_in_flight",
+			"side effect execution is already in flight for this ref",
 			record,
 		);
 	}
@@ -1356,7 +1385,7 @@ function providerFetchBody(record: TelclaudeMcpProviderSideEffectRecord): {
 
 function sameAuthority(
 	record: TelclaudeMcpSideEffectRecord,
-	request: TelclaudeMcpAuthorityStamp,
+	request: TelclaudeMcpExecuteAuthority,
 ): boolean {
 	return (
 		record.actorId === request.actorId &&
@@ -1367,7 +1396,7 @@ function sameAuthority(
 
 function sameProviderScope(
 	record: TelclaudeMcpSideEffectRecord,
-	request: TelclaudeMcpProviderExecuteWriteRequest | TelclaudeMcpOutboundExecuteRequest,
+	request: TelclaudeMcpProviderWriteExecuteRequest | TelclaudeMcpOutboundExecuteRequest,
 ): boolean {
 	if (record.kind !== "provider") return true;
 	return (

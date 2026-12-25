@@ -40,7 +40,8 @@ export const TELCLAUDE_MCP_TOOL_DEFINITIONS: readonly TelclaudeMcpToolDefinition
 	{
 		name: "tc_provider_prepare_write",
 		description:
-			"Prepare a provider write through the signed Telclaude side-effect ledger before human approval.",
+			"Prepare a provider write through the signed Telclaude side-effect ledger before human approval. " +
+			"When a human approves it with /approve, the relay runs it at once and tells the approver the result.",
 		inputSchema: objectSchema(
 			{
 				providerId: NonEmptyStringSchema,
@@ -54,7 +55,8 @@ export const TELCLAUDE_MCP_TOOL_DEFINITIONS: readonly TelclaudeMcpToolDefinition
 	{
 		name: "tc_provider_execute_write",
 		description:
-			"Execute a previously prepared and approved provider write by side-effect action reference.",
+			"Execute a previously prepared and approved provider write by side-effect action reference. " +
+			"effect_already_executed means that the write is done, and effect_execution_in_flight that it runs now: do not prepare it again.",
 		inputSchema: objectSchema(
 			{
 				actionRef: RefSchema,

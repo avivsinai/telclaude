@@ -10,6 +10,13 @@ import {
 	type TelclaudeMcpSideEffectApprovalSigner,
 	TelclaudeMcpSideEffectJtiStore,
 } from "../../src/hermes/mcp/approval-token.js";
+import { createTelclaudeMcpAuthorityRegistry } from "../../src/hermes/mcp/authority-registry.js";
+import {
+	type CreateTelclaudeMcpLedgerExecuteDependenciesOptions,
+	createTelclaudeMcpLedgerExecuteDependencies,
+} from "../../src/hermes/mcp/ledger-execute.js";
+import { createFailClosedTelclaudeLiveMcpRelayClients } from "../../src/hermes/mcp/live-runtime.js";
+import { createTelclaudeLiveMcpRelayHttpServer } from "../../src/hermes/mcp/live-server.js";
 import {
 	consumeTelclaudeLiveMcpSideEffectApproval,
 	requestTelclaudeLiveMcpSideEffectApproval,
@@ -24,6 +31,7 @@ import {
 	type TelclaudeMcpScheduledOutboundSideEffectPrepareInput,
 	type TelclaudeMcpSideEffectRecord,
 } from "../../src/hermes/mcp/side-effect-ledger.js";
+import type { RelayConversationInboundTurn } from "../../src/hermes/relay-conversation-store.js";
 import {
 	collectHouseholdMetricRollups,
 	configureHouseholdMetrics,
@@ -35,6 +43,7 @@ import {
 	captureBrowserActEvidence,
 } from "../../src/relay/browser-act-evidence.js";
 import { prepareBrowserWrite } from "../../src/relay/browser-write-confirm.js";
+import type { ProviderProxyResponse } from "../../src/relay/provider-proxy.js";
 import { getPendingApprovalsForChat } from "../../src/security/approvals.js";
 import type { StepUpVerificationMetadata } from "../../src/security/totp-session.js";
 import { closeDb, getDb, resetDatabase } from "../../src/storage/db.js";
@@ -742,6 +751,86 @@ describe("Hermes MCP side-effect human approvals", () => {
 		});
 	});
 
+	it("runs an approved provider write once through the relay when the agent no longer waits", async () => {
+		const live = await approvedWriteHarness();
+
+		const approved = await live.approve();
+		expect(live.providerProxy).toHaveBeenCalledTimes(1);
+		expect(live.providerProxy).toHaveBeenCalledWith(
+			expect.objectContaining({
+				providerId: "bank",
+				body: expect.stringContaining('"params":{"amount":100,"currency":"ILS"}'),
+				userId: "telegram:123",
+				approvalToken: "sidecar-token",
+				approvalMode: "preapproved-ledger",
+			}),
+		);
+		expect(approved).toMatchObject({ ok: true, execution: { outcome: "done" } });
+
+		await expect(live.agentExecute()).resolves.toMatchObject({
+			ok: false,
+			code: "effect_already_executed",
+		});
+		await expect(live.approve()).resolves.toEqual({ handled: false });
+		expect(live.providerProxy).toHaveBeenCalledTimes(1);
+	});
+
+	it("runs an approved provider write once when the waiting agent executes first", async () => {
+		const provider = Promise.withResolvers<{ status: "ok"; data: unknown }>();
+		const providerCalled = Promise.withResolvers<void>();
+		const live = await approvedWriteHarness({
+			providerProxy: () => {
+				providerCalled.resolve();
+				return provider.promise;
+			},
+		});
+		const consume = live.controller.consume;
+		let agentResult: Promise<unknown> | undefined;
+		live.controller.consume = async (input) => {
+			const consumed = await consume(input);
+			agentResult = live.agentExecute();
+			await providerCalled.promise;
+			return consumed;
+		};
+
+		await expect(live.approve()).resolves.toMatchObject({
+			ok: true,
+			execution: { outcome: "running" },
+		});
+		provider.resolve({ status: "ok", data: {} });
+		await expect(agentResult).resolves.toMatchObject({ ok: true });
+		expect(live.providerProxy).toHaveBeenCalledTimes(1);
+	});
+
+	it.each([
+		["the turn is not authorized any more", { turnAuthorized: false }, "refused", 0],
+		["the relay closed the turn", { turnBlocked: true }, "refused", 0],
+		[
+			"the provider wants a new login",
+			{
+				providerProxy: async () => ({ status: "error" as const, errorCode: "session_expired" }),
+			},
+			"refused",
+			1,
+		],
+		[
+			"the provider does not answer",
+			{
+				providerProxy: async () => ({ status: "error" as const, errorCode: "provider_timeout" }),
+			},
+			"unknown",
+			1,
+		],
+	])(
+		"reports the true result of an approved provider write when %s",
+		async (_case, options, outcome, calls) => {
+			const live = await approvedWriteHarness(options);
+
+			await expect(live.approve()).resolves.toMatchObject({ ok: true, execution: { outcome } });
+			expect(live.providerProxy).toHaveBeenCalledTimes(calls);
+		},
+	);
+
 	it("fails live provider approval closed until the /approve path supplies fresh step-up metadata", async () => {
 		const ledger = createTelclaudeMcpSideEffectLedger({
 			nowMs: () => 100_000,
@@ -1214,6 +1303,83 @@ describe("Hermes MCP side-effect human approvals", () => {
 		expect(getPendingApprovalsForChat(333)).toHaveLength(1);
 		expect(vault.signCalls).toHaveLength(0);
 	});
+
+	async function approvedWriteHarness(
+		options: {
+			readonly providerProxy?: () => Promise<ProviderProxyResponse>;
+			readonly turnAuthorized?: boolean;
+			readonly turnBlocked?: boolean;
+		} = {},
+	) {
+		const ledger = createTelclaudeMcpSideEffectLedger({
+			nowMs: () => 100_000,
+			makeRef: () => "effect-relay-execute",
+			defaultTtlMs: 300_000,
+			verifyApproval: createTelclaudeMcpSideEffectApprovalVerifier({
+				vaultClient: vault,
+				jtiStore,
+				nowSeconds: () => 100,
+			}),
+		});
+		const turnConversationRef = `turn_${"a".repeat(32)}`;
+		const record = ledger.prepare(
+			providerPrepareInput({ approverActorId: "telegram:111", turnConversationRef }),
+		);
+		const controller = { ...createController() };
+		const providerProxy = vi.fn(
+			options.providerProxy ?? (async () => ({ status: "ok" as const, data: {} })),
+		);
+		const executeOptions = {
+			ledger,
+			providerProxy,
+			providerApprovalTokenIssuer: () => "sidecar-token",
+			sideEffectApprovalTokenResolver: (request) => controller.takeServerSideApproval(request),
+			resolveAuthorizedInboundTurn: (request) =>
+				options.turnAuthorized === false
+					? null
+					: ({
+							ref: request.turnConversationRef,
+							profileId: request.profileId,
+							mcpDomain: request.domain,
+							senderActorId: request.actorId,
+						} as RelayConversationInboundTurn),
+			nowMs: () => 100_000,
+		} satisfies CreateTelclaudeMcpLedgerExecuteDependenciesOptions;
+		const server = createTelclaudeLiveMcpRelayHttpServer({
+			...executeOptions,
+			registry: createTelclaudeMcpAuthorityRegistry(),
+			relayClients: createFailClosedTelclaudeLiveMcpRelayClients(),
+			bindHost: "127.0.0.1",
+			networkName: "test",
+			isTurnBlocked: () => options.turnBlocked === true,
+		});
+		setTelclaudeLiveMcpSideEffectApprovalBinding({
+			ledger,
+			controller,
+			executeApprovedProviderWrite: server.executeApprovedProviderWrite,
+		});
+		await requestTelclaudeLiveMcpSideEffectApproval(controller, record);
+		const nonce = getPendingApprovalsForChat(111)[0]?.nonce ?? "";
+		return {
+			controller,
+			providerProxy,
+			approve: () =>
+				consumeTelclaudeLiveMcpSideEffectApproval({
+					nonce,
+					chatId: 111,
+					stepUp: freshStepUp("telegram:111"),
+				}),
+			agentExecute: () =>
+				createTelclaudeMcpLedgerExecuteDependencies(executeOptions).providerExecuteWrite({
+					actorId: record.actorId,
+					profileId: record.profileId,
+					domain: record.domain,
+					turnConversationRef,
+					actionRef: record.ref,
+					providerScopes: ["bank"],
+				}),
+		};
+	}
 
 	function createController(
 		overrides: Partial<Parameters<typeof createSideEffectHumanApprovalController>[0]> = {},

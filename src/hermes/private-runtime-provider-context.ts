@@ -70,7 +70,7 @@ export function buildHermesPrivateRuntimeProviderContext(
 					"<hermes-provider-runtime>",
 					"Provider access is relay-owned. Do not call provider hostnames, provider URLs, curl, WebFetch, or telclaude provider CLI commands.",
 					"This supersedes any legacy external-provider or provider-query instructions in the surrounding context.",
-					"Use only the served MCP provider tools: tc_provider_read for reads, tc_provider_prepare_write for proposed writes, and tc_provider_execute_write after operator approval.",
+					"Use only the served MCP provider tools: tc_provider_read for reads, tc_provider_prepare_write for proposed writes, and tc_provider_execute_write after operator approval. The relay also runs a write itself when a human sends /approve, so effect_already_executed means done: never prepare the same write again.",
 					`Granted provider scopes: ${providerScopes.join(", ")}.`,
 					capabilityScopes.length > 0
 						? `Granted capability scopes: ${capabilityScopes.join(", ")}.`

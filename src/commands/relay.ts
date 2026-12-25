@@ -965,12 +965,6 @@ export function registerRelayCommand(program: Command): void {
 							}
 						: {}),
 					createRelayClients: ({ ledger }) => {
-						if (liveMcpSideEffectApprovals) {
-							setTelclaudeLiveMcpSideEffectApprovalBinding({
-								ledger,
-								controller: liveMcpSideEffectApprovals.controller,
-							});
-						}
 						return createTelclaudeLiveMcpRelayClients({
 							ledger,
 							conversationStore: liveMcpConversationStore,
@@ -1028,6 +1022,13 @@ export function registerRelayCommand(program: Command): void {
 					admin: createTelclaudeLiveMcpProbeAdminStarter(liveMcpAdminConfig),
 				});
 				if (liveMcpRuntime.enabled && liveMcpRuntime.endpoint) {
+					if (liveMcpSideEffectApprovals && liveMcpRuntime.executeApprovedProviderWrite) {
+						setTelclaudeLiveMcpSideEffectApprovalBinding({
+							ledger: liveMcpLedger,
+							controller: liveMcpSideEffectApprovals.controller,
+							executeApprovedProviderWrite: liveMcpRuntime.executeApprovedProviderWrite,
+						});
+					}
 					setHermesPrivateRuntimeMcpAuthorityActivation({
 						activate: (input) => liveMcpRuntime.activateRuntimeAuthority(input),
 						revoke: (id, reason, nowMs) => liveMcpRuntime.revokeRuntimeAuthority(id, reason, nowMs),
