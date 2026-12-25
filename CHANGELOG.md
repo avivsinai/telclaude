@@ -18,6 +18,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Security: redact the whole secret, not only its first part. Private keys (PEM, `ENCRYPTED` PEM, PGP and GCP service-account JSON) are removed with their body; when the END line is missing, everything after the BEGIN line is removed. A key that is split over stream chunks no longer leaves its tail in the answer. Live text is held back while a secret can still be open, and the answer appears when the turn ends.
 - Security: a live Telegram update is skipped while its text contains a detected secret.
 - A page that repeats a JWT, connection-string or GCP key prefix no longer blocks the relay for seconds.
+- Firewall: a refresh resolves all names first and replaces the allow rules in one step. A DNS fault no longer cuts off hosts that worked before.
+- Firewall: after a start without DNS, missing names are tried again after seconds, not after one hour. The log and `/run/telclaude/firewall-active` list the names that have no allow rule.
+- `telclaude providers` and the Telegram provider wizard name the host to add to `TELCLAUDE_INTERNAL_HOSTS`. The docs no longer say that the firewall opens by itself for a new provider.
+- Security: env files and private config are excluded from the Docker build context in every folder, not only at the root.
+- Removed `/update deploy`: main deploys by itself after its checks pass. `/update` still shows the status.
 - Telegram: the bot polls again by itself after a 409 (second poller on the same token) and, when it was already connected, within about 5 s of the end of a network outage. Before, one 409 stopped polling until a restart, and an outage could add up to 1 h of silence. A revoked token (401) now stops the relay instead of leaving it up without polling.
 
 ## [0.11.0] - 2026-12-21

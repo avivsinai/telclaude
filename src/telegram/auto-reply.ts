@@ -928,10 +928,7 @@ async function dispatchTelegramControlCommand(
 			return true;
 		// ── /update domain ─────────────────────────────────────────────
 		case "update":
-			await handleUpdateCommand(msg, { mode: "status", rawArgs: match.rawArgs });
-			return true;
-		case "update:deploy":
-			await handleUpdateCommand(msg, { mode: "deploy", rawArgs: match.rawArgs });
+			await handleUpdateCommand(msg);
 			return true;
 		// ── /profile domain ────────────────────────────────────────────
 		case "profile":
