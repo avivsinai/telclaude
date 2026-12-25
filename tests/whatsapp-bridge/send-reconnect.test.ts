@@ -38,6 +38,11 @@ vi.mock("@whiskeysockets/baileys", () => ({
 		state: { creds: {}, keys: {} },
 		saveCreds: async () => {},
 	}),
+	useSqliteAuthState: async () => ({
+		state: { creds: {}, keys: {} },
+		saveCreds: async () => {},
+		close: () => {},
+	}),
 }));
 
 let dataDir: string;

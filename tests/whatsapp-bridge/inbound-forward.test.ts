@@ -27,6 +27,11 @@ vi.mock("@whiskeysockets/baileys", () => ({
 	isHostedLidUser: () => false,
 	makeCacheableSignalKeyStore: (keys: unknown) => keys,
 	useMultiFileAuthState: async () => ({ state: { creds: {}, keys: {} }, saveCreds: async () => {} }),
+	useSqliteAuthState: async () => ({
+		state: { creds: {}, keys: {} },
+		saveCreds: async () => {},
+		close: () => {},
+	}),
 	downloadMediaMessage: baileys.downloadMediaMessage,
 }));
 
