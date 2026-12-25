@@ -4,6 +4,8 @@ export type QueryResult = {
 	error?: string;
 	/** Proof that the runtime never received the prompt, so a new attempt cannot repeat it. */
 	neverStarted?: true;
+	/** Why the turn never started. `error` is written for the user. */
+	queueRefusal?: "wait_limit" | "shutdown";
 	costUsd: number;
 	numTurns: number;
 	durationMs: number;

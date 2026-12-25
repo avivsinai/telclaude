@@ -37,6 +37,7 @@ import { executeHermesQuery } from "../hermes/private-execute.js";
 import { buildHermesPrivateRuntimeProviderContext } from "../hermes/private-runtime-provider-context.js";
 import type { RelayConversationStore } from "../hermes/relay-conversation-store.js";
 import { clearHermesSessionMapping } from "../hermes/session-map.js";
+import { hermesTurnQueue, TURN_WAIT_LIMIT_MS, TurnNotStartedError } from "../hermes/turn-queue.js";
 import { getChildLogger } from "../logging.js";
 import { cleanupOldMedia } from "../media/store.js";
 import { getEntries, promoteEntryTrust } from "../memory/store.js";
@@ -374,98 +375,38 @@ function checkApproveCommandRateLimit(chatId: number): boolean {
 	}
 }
 
-// Session locks to prevent race conditions on rapid messages
-// Track both the promise and metadata for better diagnostics
-type SessionLockEntry = {
-	promise: Promise<void>;
-	acquiredAt: number;
-	requestId?: string;
-};
-const sessionLocks = new Map<string, SessionLockEntry>();
+/** Work under the session lock before the Hermes turn: transcription and the first message. */
+const SESSION_LOCK_OVERHEAD_MS = 2 * 60_000;
 
-// Maximum time to wait for an existing lock (prevents deadlocks)
-const SESSION_LOCK_TIMEOUT_MS = 120_000; // 2 minutes
-
-async function withSessionLock<T>(
+/**
+ * Runs `fn` when no other message of the session runs. The lock is never taken from a turn that
+ * still runs, so the wait limit is the longest time that one turn may hold it. `fn` releases the
+ * lock when its turn has ended, because the delivery of an answer can last as long as a network
+ * outage. At the limit, and at shutdown, the sender gets a notice and the result is false.
+ */
+async function withSessionLock(
+	msg: TelegramInboundMessage,
 	sessionKey: string,
-	fn: () => Promise<T>,
+	timeoutSeconds: number,
+	fn: (release: () => void) => Promise<void>,
 	requestId?: string,
-): Promise<T> {
-	// Wait for any existing operation on this session (with timeout)
-	// Use a loop to handle race conditions when multiple threads timeout simultaneously
-	const waitStartedAt = Date.now();
-	// eslint-disable-next-line no-constant-condition
-	while (true) {
-		const existingLock = sessionLocks.get(sessionKey);
-		if (!existingLock) {
-			// No lock exists, proceed to acquire
-			break;
-		}
-
-		const timeoutPromise = new Promise<"timeout">((resolve) =>
-			setTimeout(() => resolve("timeout"), SESSION_LOCK_TIMEOUT_MS),
-		);
-		const result = await Promise.race([
-			existingLock.promise.then(() => "done" as const),
-			timeoutPromise,
-		]);
-
-		if (result === "done") {
-			// Lock was released normally, loop to check if someone else grabbed it
-			continue;
-		}
-
-		// Timeout - attempt to steal the lock, but only if it's still the same one we waited on
-		// This prevents race conditions where two threads timeout and both try to delete
-		const currentLock = sessionLocks.get(sessionKey);
-		if (currentLock === existingLock) {
-			const lockHeldFor = Date.now() - existingLock.acquiredAt;
-			logger.warn(
-				{
-					sessionKey,
-					waitingRequestId: requestId,
-					holdingRequestId: existingLock.requestId,
-					lockHeldForMs: lockHeldFor,
-					timeoutMs: SESSION_LOCK_TIMEOUT_MS,
-				},
-				"session lock timeout - previous operation may be stuck, forcing release",
-			);
-			// Only delete if we're still looking at the same stuck lock
-			sessionLocks.delete(sessionKey);
-			break;
-		}
-		// Someone else already stole/released the lock, loop to wait on the new one
-	}
-
-	const totalWaitMs = Date.now() - waitStartedAt;
-	if (totalWaitMs > 5000) {
-		// Log if we had to wait more than 5 seconds
-		logger.info(
-			{ sessionKey, requestId, waitedMs: totalWaitMs },
-			"session lock acquired after waiting",
-		);
-	}
-
-	// Create a new lock for our operation
-	let resolve: (() => void) | undefined;
-	const lock = new Promise<void>((r) => {
-		resolve = r;
-	});
-	const lockEntry: SessionLockEntry = {
-		promise: lock,
-		acquiredAt: Date.now(),
-		requestId,
-	};
-	sessionLocks.set(sessionKey, lockEntry);
-
+): Promise<boolean> {
+	let release: () => void;
 	try {
-		return await fn();
+		release = await hermesTurnQueue.enter(`session:${sessionKey}`, {
+			waitLimitMs: TURN_WAIT_LIMIT_MS + timeoutSeconds * 1000 + SESSION_LOCK_OVERHEAD_MS,
+		});
+	} catch (error) {
+		if (!(error instanceof TurnNotStartedError)) throw error;
+		logger.warn({ sessionKey, requestId, error: error.message }, "message not processed");
+		await msg.reply(error.message);
+		return false;
+	}
+	try {
+		await fn(release);
+		return true;
 	} finally {
-		if (resolve) resolve();
-		// Only delete if we're still the current lock
-		if (sessionLocks.get(sessionKey) === lockEntry) {
-			sessionLocks.delete(sessionKey);
-		}
+		release();
 	}
 }
 
@@ -1536,9 +1477,11 @@ async function executeAndReply(ctx: ExecutionContext): Promise<void> {
 	const activeProfile = resolveChatProfile(msg.chatId, config);
 
 	// Use session lock to prevent race conditions on rapid messages
-	await withSessionLock(
+	const started = await withSessionLock(
+		msg,
 		sessionKey,
-		async () => {
+		timeoutSeconds,
+		async (releaseSession) => {
 			await executeWithSession(ctx, sessionKey, {
 				userId,
 				providerActorId: identityLink?.localUserId,
@@ -1547,10 +1490,26 @@ async function executeAndReply(ctx: ExecutionContext): Promise<void> {
 				resetTriggers,
 				timeoutSeconds,
 				activeProfile,
+				releaseSession,
 			});
 		},
 		ctx.requestId,
 	);
+	if (started) return;
+	await ctx.auditLogger.log({
+		timestamp: new Date(),
+		requestId: ctx.requestId,
+		telegramUserId: userId,
+		telegramUsername: ctx.username,
+		chatId: msg.chatId,
+		messagePreview: msg.body.slice(0, 100),
+		observerClassification: ctx.observerClassification,
+		observerConfidence: ctx.observerConfidence,
+		permissionTier: ctx.tier,
+		executionTimeMs: Date.now() - startTime,
+		outcome: "error",
+		errorType: "turn_not_started",
+	});
 }
 
 /** Audit result of a successful Hermes turn, by what the user got to see. */
@@ -1574,6 +1533,8 @@ async function executeWithSession(
 		resetTriggers: string[];
 		timeoutSeconds: number;
 		activeProfile: ResolvedChatProfile;
+		/** Lets the next message of the session start. Called when the turn has ended. */
+		releaseSession: () => void;
 	},
 ): Promise<void> {
 	const {
@@ -1593,6 +1554,7 @@ async function executeWithSession(
 		resetTriggers,
 		timeoutSeconds,
 		activeProfile,
+		releaseSession,
 	} = opts;
 	const existingSession = getSession(sessionKey);
 	const now = Date.now();
@@ -1842,6 +1804,7 @@ async function executeWithSession(
 				reactions?.setTool(chunk.toolName);
 			} else if (chunk.type === "done") {
 				if (!chunk.result.success) {
+					releaseSession();
 					const errorMsg = formatHermesFailureForTelegram(chunk.result.error);
 
 					logger.warn({ requestId, error: chunk.result.error }, "Hermes query failed");
@@ -1900,6 +1863,14 @@ async function executeWithSession(
 						"secrets redacted from response before sending to Telegram",
 					);
 				}
+
+				if (finalResponse.trim()) {
+					// Update session in SQLite
+					sessionEntry.updatedAt = Date.now();
+					sessionEntry.systemSent = true;
+					setSession(sessionKey, sessionEntry);
+				}
+				releaseSession();
 
 				let delivery: StreamDelivery = "delivered";
 				if (finalResponse.trim()) {
@@ -1976,11 +1947,6 @@ async function executeWithSession(
 						await msg.reply(finalResponse);
 					}
 
-					// Update session in SQLite
-					sessionEntry.updatedAt = Date.now();
-					sessionEntry.systemSent = true;
-					setSession(sessionKey, sessionEntry);
-
 					if (delivery === "delivered") {
 						try {
 							captureTelegramTurnMemory({
@@ -2025,6 +1991,7 @@ async function executeWithSession(
 			}
 		}
 	} catch (err) {
+		releaseSession();
 		logger.error({ requestId, error: String(err) }, "reply failed");
 		await auditLogger.log({
 			timestamp: new Date(),
@@ -2226,6 +2193,11 @@ export async function monitorTelegramProvider(
 
 	const recentlySent = new Set<string>();
 	let startupNotificationSent = false;
+	let startupInterruptionsHandled = false;
+	const aborted = new Promise<void>((resolve) => {
+		if (abortSignal?.aborted) resolve();
+		abortSignal?.addEventListener("abort", () => resolve(), { once: true });
+	});
 
 	let reconnectAttempts = 0;
 
@@ -2249,12 +2221,16 @@ export async function monitorTelegramProvider(
 			const { startCardSweep } = await import("./cards/init.js");
 			startCardSweep(bot.api);
 
-			// Background job runner: flip leftover running jobs to interrupted,
-			// then start the poller with the bot Api so completion cards route here.
+			// Background job runner: flip running jobs left by a previous process to interrupted
+			// (not on a reconnect: those jobs are still running here), then start the poller
+			// with the bot Api so completion cards route here.
 			const { handleStartupInterruptions, startHostedBackgroundRunner } = await import(
 				"../background/index.js"
 			);
-			await handleStartupInterruptions(bot.api);
+			if (!startupInterruptionsHandled) {
+				await handleStartupInterruptions(bot.api);
+				startupInterruptionsHandled = true;
+			}
 			const backgroundRunnerHandle = startHostedBackgroundRunner({
 				api: bot.api,
 				pollIntervalMs: 2_000,
@@ -2284,7 +2260,7 @@ export async function monitorTelegramProvider(
 				);
 			}
 
-			const { close, onClose } = await monitorTelegramInbox({
+			const { close } = await monitorTelegramInbox({
 				bot,
 				botInfo,
 				verbose,
@@ -2315,7 +2291,17 @@ export async function monitorTelegramProvider(
 					fetch: {
 						allowed_updates: ["message", "edited_message", "callback_query", "message_reaction"],
 					},
+					retryInterval: 5_000,
+					// SECURITY: the runner prints network errors with the request URL, which holds the bot token.
+					silent: true,
 				},
+			});
+			const connectedAt = Date.now();
+
+			// The task ends on a 401 or 409 from getUpdates, possibly while onReady is pending.
+			const runnerTask = runner.task();
+			runnerTask?.catch((err) => {
+				logger.error({ error: String(err) }, "runner task error");
 			});
 
 			if (onReady && !startupNotificationSent) {
@@ -2327,11 +2313,6 @@ export async function monitorTelegramProvider(
 				}
 			}
 
-			// Log runner errors
-			runner.task()?.catch((err) => {
-				logger.error({ error: String(err) }, "runner task error");
-			});
-
 			// Periodic cleanup of expired entries in SQLite
 			// cleanupExpired() handles approvals, linkCodes, totpSessions, adminClaims
 			const cleanupInterval = setInterval(() => {
@@ -2341,25 +2322,20 @@ export async function monitorTelegramProvider(
 
 			logger.info("Listening for Telegram messages. Ctrl+C to stop.");
 
-			reconnectAttempts = 0;
+			try {
+				await Promise.race([runnerTask, aborted]);
+			} finally {
+				clearInterval(cleanupInterval);
+				runner.stop();
+				backgroundRunnerHandle.stop();
+				await close();
+				stopNudges?.();
+				stopNudges = null;
+				// A connection that ends at once (second poller on the same token) keeps backing off.
+				if (Date.now() - connectedAt >= reconnectPolicy.maxMs) reconnectAttempts = 0;
+			}
 
-			const closeReason = await Promise.race([
-				onClose,
-				abortSignal
-					? new Promise<"aborted">((resolve) =>
-							abortSignal.addEventListener("abort", () => resolve("aborted")),
-						)
-					: new Promise<never>(() => {}),
-			]);
-
-			clearInterval(cleanupInterval);
-			runner.stop();
-			backgroundRunnerHandle.stop();
-			await close();
-			stopNudges?.();
-			stopNudges = null;
-
-			if (closeReason === "aborted" || abortSignal?.aborted) {
+			if (abortSignal?.aborted) {
 				logger.info("monitor aborted by signal");
 				break;
 			}
@@ -3280,8 +3256,10 @@ async function executePlanPhase(
 	let planTurnConversationRef = approval.turnConversationRef;
 	const planRedactor = createStreamingRedactor(undefined, cfg.security?.secretFilter);
 
-	await withSessionLock(
+	const started = await withSessionLock(
+		msg,
 		sessionKey,
+		timeoutSeconds,
 		async () => {
 			const existingSession = getSession(sessionKey);
 			const now = Date.now();
@@ -3400,6 +3378,7 @@ async function executePlanPhase(
 		},
 		approval.requestId,
 	);
+	if (!started) return;
 
 	if (!planText) {
 		await msg.reply("Failed to generate execution plan (empty response). Please try again.");

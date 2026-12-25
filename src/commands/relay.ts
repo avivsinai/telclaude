@@ -54,6 +54,7 @@ import { createSideEffectHumanApprovalController } from "../hermes/mcp/side-effe
 import { createTelclaudeMcpSideEffectLedger } from "../hermes/mcp/side-effect-ledger.js";
 import { setHermesPrivateRuntimeMcpAuthorityActivation } from "../hermes/private-execute.js";
 import { createRelayConversationStore } from "../hermes/relay-conversation-store.js";
+import { hermesTurnQueue } from "../hermes/turn-queue.js";
 import { createHouseholdMetricsDigestExecutor } from "../household-metrics/digest.js";
 import { configureHouseholdMetrics } from "../household-metrics/store.js";
 import { resolveHouseholdReminderContext } from "../household-reminders/binding.js";
@@ -1312,6 +1313,7 @@ export function registerRelayCommand(program: Command): void {
 
 				const shutdown = async () => {
 					console.log("\nShutting down...");
+					hermesTurnQueue.close();
 					abortController.abort();
 
 					for (const scheduler of schedulerHandles) {

@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { CronAddInput, CronJob } from "../../src/cron/types.js";
+import type { CronActionResult, CronAddInput, CronJob } from "../../src/cron/types.js";
 
 const ORIGINAL_DATA_DIR = process.env.TELCLAUDE_DATA_DIR;
 const NOW_MS = Date.parse("2026-02-21T10:00:00.000Z");
@@ -42,7 +42,7 @@ describe("cron scheduler", () => {
 	}
 
 	async function start(
-		executor: (job: CronJob) => Promise<{ ok: boolean; message: string }>,
+		executor: (job: CronJob, signal: AbortSignal) => Promise<CronActionResult>,
 		notifyFailure: (job: CronJob, reason: string) => Promise<void> = async () => {},
 		pollIntervalMs = POLL_MS,
 	) {
@@ -174,6 +174,82 @@ describe("cron scheduler", () => {
 		expect(started).toHaveLength(1);
 		const waiting = started[0] === "first" ? "second" : "first";
 		expect(getCronJob(waiting)).toMatchObject({ enabled: true, running: false });
+	});
+
+	it("runs other due jobs while a scheduled prompt waits for its turn", async () => {
+		const { addCronJob } = await import("../../src/cron/store.js");
+		addCronJob(oneShot("prompt"), NOW_MS);
+		addCronJob({ ...oneShot("scan"), action: { kind: "curator-scan" } }, NOW_MS);
+		vi.setSystemTime(DUE_MS);
+		const started: string[] = [];
+
+		await start((job) => {
+			started.push(job.id);
+			return job.id === "scan" ? Promise.resolve({ ok: true, message: "" }) : new Promise(() => {});
+		});
+
+		expect(started.sort()).toEqual(["prompt", "scan"]);
+	});
+
+	describe("with a chat turn in the Hermes container", () => {
+		/** Starts the scheduler with one due prompt behind a chat turn that never ends. */
+		async function startBehindChatTurn() {
+			const { addCronJob } = await import("../../src/cron/store.js");
+			const { executeScheduledAgentPromptAction } = await import("../../src/cron/agent-action.js");
+			const {
+				setHermesPrivateRuntimeAdapterForTest,
+				setHermesPrivateRuntimeMcpAuthorityActivation,
+			} = await import("../../src/hermes/private-execute.js");
+			const { hermesTurnQueue } = await import("../../src/hermes/turn-queue.js");
+			setHermesPrivateRuntimeMcpAuthorityActivation({
+				activate: ({ authorityHandle }) => ({ id: authorityHandle, expiresAtMs: 0 }),
+				revoke: () => true,
+			});
+			setHermesPrivateRuntimeAdapterForTest({
+				run: async function* () {
+					yield { type: "done", response: "scheduled answer" };
+				},
+			});
+			addCronJob(oneShot("once"), NOW_MS);
+			vi.setSystemTime(DUE_MS);
+			await hermesTurnQueue.enter("runtime:private", { waitLimitMs: 0 });
+			const sendMessage = vi.fn(async () => ({ success: true, messageId: 1 }));
+			const notifyFailure = vi.fn(async () => {});
+			const cfg = { telegram: { botToken: "token" }, cron: { timeoutSeconds: 900 }, security: {} };
+			await start(
+				(job, signal) =>
+					executeScheduledAgentPromptAction(job, cfg as never, signal, { sendMessage }),
+				notifyFailure,
+			);
+			return { hermesTurnQueue, sendMessage, notifyFailure };
+		}
+
+		it("runs the prompt at the next start when the relay shuts down before its turn", async () => {
+			const { hermesTurnQueue, sendMessage, notifyFailure } = await startBehindChatTurn();
+			hermesTurnQueue.close();
+			stop?.();
+			await vi.advanceTimersByTimeAsync(0);
+
+			const executor = vi.fn(async () => ({ ok: true, message: "sent" }));
+			await start(executor, notifyFailure);
+
+			expect(executor).toHaveBeenCalledOnce();
+			expect(notifyFailure).not.toHaveBeenCalled();
+			expect(sendMessage).not.toHaveBeenCalled();
+		});
+
+		it("reports a one-shot prompt that waited too long once", async () => {
+			const { sendMessage, notifyFailure } = await startBehindChatTurn();
+
+			await vi.advanceTimersByTimeAsync(20 * 60_000);
+
+			expect(notifyFailure).toHaveBeenCalledOnce();
+			expect(notifyFailure).toHaveBeenCalledWith(
+				expect.objectContaining({ id: "once", enabled: false }),
+				expect.stringContaining("busy with another task"),
+			);
+			expect(sendMessage).not.toHaveBeenCalled();
+		});
 	});
 
 	it("reports a failed one-shot job again until the alert is delivered", async () => {

@@ -8,7 +8,7 @@ import {
 	buildTelegramMemoryBundle,
 	buildTelegramMemoryPolicyPrompt,
 } from "../memory/telegram-memory.js";
-import type { StreamChunk } from "../runtime/stream.js";
+import type { QueryResult, StreamChunk } from "../runtime/stream.js";
 import { sendTelegramMessage } from "../telegram/outbound.js";
 import { runCronPreprocess } from "./preprocess.js";
 import { listCronRuns } from "./store.js";
@@ -72,7 +72,13 @@ export function resolveCronDeliveryDestination(job: CronJob): CronTelegramDestin
 
 async function collectQueryResponse(
 	queryStream: AsyncGenerator<StreamChunk, void, unknown>,
-): Promise<{ success: boolean; response: string; error?: string; neverStarted?: true }> {
+): Promise<{
+	success: boolean;
+	response: string;
+	error?: string;
+	neverStarted?: true;
+	queueRefusal?: QueryResult["queueRefusal"];
+}> {
 	let responseText = "";
 
 	for await (const chunk of queryStream) {
@@ -87,6 +93,7 @@ async function collectQueryResponse(
 					response: responseText,
 					error: chunk.result.error ?? "scheduled prompt failed",
 					...(chunk.result.neverStarted ? { neverStarted: true } : {}),
+					queueRefusal: chunk.result.queueRefusal,
 				};
 			}
 			return {
@@ -240,6 +247,7 @@ export async function executeScheduledAgentPromptAction(
 		enableSkills: true,
 		allowedSkills: job.action.allowedSkills,
 		timeoutMs: cfg.cron.timeoutSeconds * 1000,
+		signal,
 		userId: job.ownerId ?? `cron:${job.id}`,
 		chatId: destination.chatId,
 		threadId: destination.threadId,
@@ -256,13 +264,38 @@ export async function executeScheduledAgentPromptAction(
 		},
 	});
 
+	const send = (text: string) =>
+		(deps.sendMessage ?? sendTelegramMessage)({
+			token: botToken,
+			chatId: destination.chatId,
+			text,
+			messageThreadId: destination.threadId,
+			secretFilterConfig: cfg.security?.secretFilter,
+		});
+
 	const queryResult = await collectQueryResponse(queryStream);
 	if (!queryResult.success) {
 		logger.warn({ jobId: job.id, error: queryResult.error }, "scheduled agent prompt failed");
+		if (queryResult.queueRefusal === "wait_limit") {
+			// The failure alert of the scheduler reports a one-shot job.
+			if (job.schedule.kind !== "at") {
+				const notice = await send(
+					`The scheduled task "${job.name}" did not run. Telclaude was busy with another task for too long.`,
+				);
+				if (!notice.success) {
+					logger.warn({ jobId: job.id, error: notice.error }, "cron refusal notice not delivered");
+				}
+			}
+			return {
+				ok: false,
+				message: "Telclaude was busy with another task for too long, so the job did not run",
+			};
+		}
 		return {
 			ok: false,
 			message: queryResult.error ?? "scheduled prompt failed",
 			...(queryResult.neverStarted ? { retryAtMs: nextStartRetryAtMs(job) } : {}),
+			...(queryResult.queueRefusal === "shutdown" ? { runAtNextStart: true } : {}),
 		};
 	}
 
@@ -282,13 +315,7 @@ export async function executeScheduledAgentPromptAction(
 		};
 	}
 
-	const sendResult = await (deps.sendMessage ?? sendTelegramMessage)({
-		token: botToken,
-		chatId: destination.chatId,
-		text: responseText,
-		messageThreadId: destination.threadId,
-		secretFilterConfig: cfg.security?.secretFilter,
-	});
+	const sendResult = await send(responseText);
 	if (!sendResult.success) {
 		return {
 			ok: false,

@@ -13,6 +13,13 @@ import type {
 	CronStatusSummary,
 } from "./types.js";
 
+/** Actions that run Hermes turns: a second run can repeat its side effects. */
+export const HERMES_TURN_ACTIONS: readonly CronAction["kind"][] = [
+	"agent-prompt",
+	"private-heartbeat",
+	"social-heartbeat",
+];
+
 type CronJobRow = {
 	id: string;
 	name: string;
@@ -727,12 +734,10 @@ export function getCronCoverage(): CronCoverage {
 	};
 }
 
-/** Actions that run an agent turn: a second run can repeat its side effects. */
-const UNREPEATABLE_ACTION_KINDS: ReadonlySet<CronAction["kind"]> = new Set([
-	"agent-prompt",
-	"private-heartbeat",
-	"social-heartbeat",
-]);
+/** Give back a claim whose run never started. The job stays due. */
+export function releaseCronClaim(id: string, nowMs = Date.now()): void {
+	getDb().prepare("UPDATE cron_jobs SET running = 0, updated_at = ? WHERE id = ?").run(nowMs, id);
+}
 
 /**
  * Release the jobs that a stopped relay left running. The result of an
@@ -745,11 +750,8 @@ export function resetRunningCronJobs(nowMs = Date.now()): number {
 		const rows = db.prepare("SELECT * FROM cron_jobs WHERE running = 1").all() as CronJobRow[];
 		for (const row of rows) {
 			const job = rowToJob(row);
-			if (!UNREPEATABLE_ACTION_KINDS.has(job.action.kind)) {
-				db.prepare("UPDATE cron_jobs SET running = 0, updated_at = ? WHERE id = ?").run(
-					nowMs,
-					job.id,
-				);
+			if (!HERMES_TURN_ACTIONS.includes(job.action.kind)) {
+				releaseCronClaim(job.id, nowMs);
 				continue;
 			}
 			const message =
@@ -799,8 +801,17 @@ export function settleCronAlert(alert: CronAlert, nextAttemptAtMs: number | null
 		.run(nextAttemptAtMs, alert.job.id, alert.raisedAtMs);
 }
 
-export function claimDueCronJobs(nowMs = Date.now(), limit = 20): CronJob[] {
+/** `hermesTurns` claims only the jobs that run Hermes turns (true) or only the others (false). */
+export function claimDueCronJobs(
+	nowMs = Date.now(),
+	limit = 20,
+	options: { hermesTurns?: boolean } = {},
+): CronJob[] {
 	const db = getDb();
+	const actionFilter =
+		options.hermesTurns === undefined
+			? ""
+			: `AND action_kind ${options.hermesTurns ? "IN" : "NOT IN"} ('${HERMES_TURN_ACTIONS.join("','")}')`;
 	return db.transaction(() => {
 		const rows = db
 			.prepare(
@@ -809,6 +820,7 @@ export function claimDueCronJobs(nowMs = Date.now(), limit = 20): CronJob[] {
 				   AND running = 0
 				   AND next_run_at IS NOT NULL
 				   AND next_run_at <= ?
+				   ${actionFilter}
 				 ORDER BY next_run_at ASC
 				 LIMIT ?`,
 			)
