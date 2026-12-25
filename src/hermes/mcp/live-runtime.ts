@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import net from "node:net";
+import { getChildLogger } from "../../logging.js";
 import type { OutboundDeliveryDispatcher } from "../../relay/outbound-delivery-dispatcher.js";
 import type { WhatsAppHouseholdReplyBindingResolver } from "../../relay/whatsapp-household-bindings.js";
 import { DEFAULT_HERMES_CONTAINED_IP, DEFAULT_HERMES_SOCIAL_IP } from "../runtime-network.js";
@@ -42,6 +43,8 @@ import {
 	type TelclaudeMcpSideEffectLedger,
 } from "./side-effect-ledger.js";
 
+const logger = getChildLogger({ module: "hermes-live-mcp-runtime" });
+
 export const DEFAULT_TELCLAUDE_LIVE_MCP_HOST = "127.0.0.1";
 export const DEFAULT_TELCLAUDE_LIVE_MCP_PORT = 8793;
 export const DEFAULT_TELCLAUDE_LIVE_MCP_PATH = "/mcp";
@@ -79,9 +82,13 @@ export type TelclaudeLiveMcpRuntime = {
 	issueProbeTokenBundle(
 		input: TelclaudeLiveMcpRuntimeProbeTokenInput,
 	): TelclaudeLiveMcpProbeTokenBundle;
+	/**
+	 * Undefined when the container of the turn is not an allowed peer: the turn then runs without
+	 * `tc_*` tools, because the server would refuse the calls of that container.
+	 */
 	activateRuntimeAuthority(
 		input: Omit<TelclaudeLiveMcpRuntimeAuthorityActivationInput, "peerAddress">,
-	): TelclaudeLiveMcpRuntimeAuthorityActivation;
+	): TelclaudeLiveMcpRuntimeAuthorityActivation | undefined;
 	revokeRuntimeAuthority(id: string, reason?: string, nowMs?: number): boolean;
 	openCanaryWindow(input?: TelclaudeLiveMcpCanaryWindowInput): TelclaudeLiveMcpCanaryWindow;
 	closeCanaryWindow(
@@ -406,10 +413,16 @@ export async function startTelclaudeLiveMcpRuntime(
 				nowMs: input.nowMs ?? options.nowMs?.(),
 			});
 			if (!resolved.ok) throw new Error("live MCP runtime authority is not registered");
-			return resolver.activateRuntimeAuthority({
-				...input,
-				peerAddress: runtimePeerAddress(resolved.authority.domain, options.config),
-			});
+			const { domain } = resolved.authority;
+			const peerAddress = runtimePeerAddress(domain, options.config);
+			if (peerAddress && !options.config.allowedPeerAddresses?.includes(peerAddress)) {
+				logger.warn(
+					{ domain, peerAddress },
+					"this turn has no tc_* tools: add the address of its Hermes container to TELCLAUDE_HERMES_LIVE_MCP_ALLOWED_PEERS",
+				);
+				return undefined;
+			}
+			return resolver.activateRuntimeAuthority({ ...input, peerAddress });
 		},
 		revokeRuntimeAuthority(id, reason, nowMs) {
 			return resolver.revokeRuntimeAuthority(id, reason, nowMs);

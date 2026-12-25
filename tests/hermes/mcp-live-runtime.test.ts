@@ -520,7 +520,7 @@ describe("Telclaude live MCP runtime", () => {
 				"Bearer tc-live-mcp-runtime-token",
 				providerReadCall("social-call"),
 			);
-			runtime.revokeRuntimeAuthority(activation.id);
+			if (activation) runtime.revokeRuntimeAuthority(activation.id);
 			return response.body;
 		};
 		const inactive = { error: { message: "MCP runtime authority is not active" } };
@@ -532,6 +532,32 @@ describe("Telclaude live MCP runtime", () => {
 			await expect(callFromSocial({ domain: "specialist" })).rejects.toThrow(
 				"no Hermes container for the specialist domain",
 			);
+		} finally {
+			await runtime.stop();
+		}
+	});
+
+	it("gives a turn no authority, but does not refuse it, when its container is not allowed", async () => {
+		const runtime = await startTelclaudeLiveMcpRuntime({
+			config: config({ allowedPeerAddresses: ["127.0.0.1"], socialPeerAddress: "172.30.93.11" }),
+			nowMs: () => 2_000,
+		});
+		try {
+			const activate = (overrides: Partial<TelclaudeMcpAuthority>) => {
+				if (!runtime.registry) throw new Error("runtime registry missing");
+				const { handle } = runtime.registry.register({
+					connection: connection(),
+					authority: authority(overrides),
+					nowMs: 1_000,
+				});
+				return runtime.activateRuntimeAuthority({
+					authorityHandle: handle,
+					connection: connection(),
+					nowMs: 1_000,
+				});
+			};
+			expect(activate({ domain: "social", memorySource: "social" })).toBeUndefined();
+			expect(activate({ domain: "private" })).toMatchObject({ peerAddress: "127.0.0.1" });
 		} finally {
 			await runtime.stop();
 		}
