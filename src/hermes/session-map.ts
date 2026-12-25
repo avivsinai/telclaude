@@ -28,7 +28,9 @@ export class HermesSessionMap {
 	}): { record: HermesSessionRecord; created: boolean } {
 		const key = makeMapKey(input.sessionKey, input.profileId);
 		const existing = this.records.get(key);
-		if (existing) {
+		// The caller owns the session id: a new id means that the mapped session is over.
+		const telclaudeSessionId = input.telclaudeSessionId ?? existing?.telclaudeSessionId;
+		if (existing && existing.telclaudeSessionId === telclaudeSessionId) {
 			existing.updatedAt = input.now;
 			return { record: existing, created: false };
 		}
@@ -36,7 +38,7 @@ export class HermesSessionMap {
 		const record: HermesSessionRecord = {
 			sessionKey: input.sessionKey,
 			profileId: input.profileId,
-			telclaudeSessionId: input.telclaudeSessionId ?? this.createTelclaudeSessionId(),
+			telclaudeSessionId: telclaudeSessionId ?? this.createTelclaudeSessionId(),
 			createdAt: input.now,
 			updatedAt: input.now,
 		};

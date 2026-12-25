@@ -7,14 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-- Social: each notification is answered or ignored once. Before, every heartbeat asked the model again about the same mentions and could reply again.
-- Social: a post, quote or reply is sent once. After a timeout or a connection reset the outcome is unknown, so it is not sent again; for a post or quote the operator gets an alert. An idea stays queued when the connection was never made.
-- Curator: the "skill looks unused" suggestion is gone. Nothing recorded skill use, so it named every agent skill older than 30 days.
-- Removed `hermes private-runtime status`: it always returned the same constant. Use `hermes verify-live` to check the runtime.
-- Removed the `workflow.cron` and `workflow.longrun` probes and the social posting, public-social and raw-attachment probe cases that tested code nothing else used. The live checks for these denials are unchanged.
-- `hermes doctor --probes --compat-lock` warns with the number of lockfile digests that no longer match the source. The exit code is unchanged.
-- Security: a text file is not sent to Telegram when its secret scan fails. Before, a very long match crashed the scan and the file was sent. Some text files of several MB with one very long unbroken run of characters are now refused.
-- `hermes verify-live` fails the memory and provider checks when the tool call returned an error or no result. Before, a call was enough, so an expired provider login looked healthy.
 - Security: do not quote malformed vault JSON in client errors, request logs or decrypted-entry errors.
 - Daily usage caps hold for the whole UTC day: the 60-second cleanup no longer deletes the day counters.
 - Gmail drafts have the blank line between headers and body, so a body line can no longer be read as a header.
@@ -38,6 +30,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Security: env files and private config are excluded from the Docker build context in every folder, not only at the root.
 - Removed `/update deploy`: main deploys by itself after its checks pass. `/update` still shows the status.
 - Telegram: the bot polls again by itself after a 409 (second poller on the same token) and, when it was already connected, within about 5 s of the end of a network outage. Before, one 409 stopped polling until a restart, and an outage could add up to 1 h of silence. A revoked token (401) now stops the relay instead of leaving it up without polling.
+- While the live MCP server is on, messages, cron jobs and heartbeats that overlap run one after the other in each Hermes container. Before, two turns at the same time both lost their `tc_*` tools. A Telegram or WhatsApp message, or a scheduled prompt, that waits more than 16 minutes does not run, and the chat gets a notice. When the relay shuts down, a waiting scheduled prompt runs at the next start, and the sender of a waiting message is told to send it again if the notice still gets out. Reminders do not wait behind a scheduled prompt. The wait does not use up `cron.timeoutSeconds`.
+- Telegram: a second message in a chat waits until the first turn ends. Before, it started after 2 minutes beside a turn that still ran.
+- Telegram: an answer that a network outage held back is delivered within about 1 minute after the outage. Before, that could take up to 1 h.
+- Security: the social Hermes container can no longer use the authority of a private or household turn. The relay binds each turn to the address of its container (`TELCLAUDE_HERMES_CONTAINED_IP`, `TELCLAUDE_HERMES_SOCIAL_IP`) and a turn whose container is not in `TELCLAUDE_HERMES_LIVE_MCP_ALLOWED_PEERS` still runs without `tc_*` tools, with a warning in the log.
+- After a failed first turn, Hermes gets the same session id as the relay database, so a relay restart does not move the chat to another session.
+- WhatsApp: a photo followed quickly by a text is no longer dropped as replayed. A repeated message id is still refused, now also for login codes and confirmation replies.
+- WhatsApp: the sender gets one notice when a turn fails, ends without an answer, or writes a household reply that the safety check refuses. The notice says that part of the request may already be done.
+- WhatsApp: a photo, video or file between about 3 MiB and 22 MiB is no longer refused as invalid.
+- WhatsApp: media above 22 MiB, media that cannot be downloaded, and content that the bot cannot read (a location, contact or poll) are answered with a notice instead of an endless upload or an empty turn.
+- WhatsApp: message intake has its own request limit, so long model streams no longer block it. The bridge retries a busy or restarting relay for up to 4.5 minutes, then stops.
+- WhatsApp: a message that first fails to decrypt is answered when the readable copy arrives, and a reaction, edit or delete no longer starts a turn. The photos of an album are forwarded.
+- The relay answers 413 to a request body over the limit instead of cutting the connection.
+- Household reminders: a reminder stays active while a change or cancel question is open. An unanswered question expires after 10 minutes and no longer blocks new questions or the answer to a media confirmation. At the first start, reminders that were paused this way become active again; one whose time has passed is marked as failed and reported.
+- Scheduled tasks: an early `cron run` no longer cancels the scheduled run of a one-shot job. A one-shot prompt is started up to three times when the agent runtime cannot be reached. A prompt or heartbeat run that a relay restart interrupted is recorded as "result unknown" and is not run again on its own. A failed one-shot job, a household reminder that could not be sent and an interrupted run now send an alert.
+- Webhooks: a trigger that arrives while its cron job runs waits in the queue and runs next. Before, it was accepted with 202 and then dropped.
+- Telegram: a photo, video, PDF or other file that the agent cannot open gets a clear notice instead of an answer that pretends. With a caption, the caption runs and the agent is told that it cannot open the file. An album counts as one message, about 1 s after its last file arrives. A voice message that cannot be transcribed gets a notice with the reason. The plan preview in the strict profile now knows the transcript or the unreadable file.
+- Telegram: a file that cannot be downloaded gets one notice, which names the 20 MB limit when that is the cause, and starts no turn. Before, it became the prompt "Hello".
+- Results of scheduled prompts and `telclaude send` survive a short rate limit, a network fault or a rejected Markdown, for at most 2 minutes. A file is not sent again after a network fault, and a media file that cannot be read fails at once. Text or a file that the secret filter blocks is now reported as not sent, so the scheduled job counts as failed and `telclaude send` exits 1.
+- A fact that the agent saves with `tc_memory_write` in a Telegram turn is in the prompt memory of the next turns of the same chat and profile. Before, it was stored without its chat and never came back on its own. If the relay can no longer confirm the turn, for example because the chat changed its profile while the turn ran, the tool returns an error and saves nothing. `tc_memory_search` searches the newest 500 entries, not only as many as the number of results it was asked for.
+- `/approve` runs a provider write that was prepared in a chat turn at once, exactly once, and the reply says whether it is done, was refused, or has an unknown result. Before, only the agent could run it, in the turn that prepared it, so an approval after that turn did nothing. Outbound sends, browser writes and writes prepared by a scheduled job still need the agent. For every action type, a second execute while the first one runs now answers `effect_execution_in_flight`.
+- A provider write whose result is not known (for example a timeout) ends as failed with `provider_result_unknown`, and that prepared action is never sent again; check the provider before you ask for it again. Before, it went back to prepared. The `idempotencyKey` argument of `tc_provider_prepare_write` is removed: it did not stop a duplicate.
+- The tool `tc_browse_act`, which always refused, is removed. Use `tc_browse_act_prepare` and `tc_browse_act_execute`.
+- Cancel stops the work of a background job within about 2 seconds, and a program that ignores the stop signal is killed 5 seconds later. Cancel, a timeout and the end of the relay now reach every program that a command or a Codex job started. Before, they went on after the job was reported as cancelled or failed.
+- Telegram: when a restart interrupts a turn, the chat gets one notice that asks to check and to send the message again. Before, "Thinking..." stayed for ever.
+- Telegram: a message with the same text as the last answer of the bot, for example "Yes", is no longer dropped without a reply.
+- WhatsApp: a reply that falls in a reconnect waits up to 15 seconds for the connection and is then sent. Before, it was refused and it restarted the connection attempt. The bridge also connects again after a failed connection attempt.
+- Social: each notification is answered or ignored once. Before, every heartbeat asked the model again about the same mentions and could reply again.
+- Social: a post, quote or reply is sent once. After a timeout or a connection reset the outcome is unknown, so it is not sent again; for a post or quote the operator gets an alert. An idea stays queued when the connection was never made.
+- Curator: the "skill looks unused" suggestion is gone. Nothing recorded skill use, so it named every agent skill older than 30 days.
+- Removed `hermes private-runtime status`: it always returned the same constant. Use `hermes verify-live` to check the runtime.
+- Removed the `workflow.cron` and `workflow.longrun` probes and the social posting, public-social and raw-attachment probe cases that tested code nothing else used. The live checks for these denials are unchanged.
+- `hermes doctor --probes --compat-lock` warns with the number of lockfile digests that no longer match the source. The exit code is unchanged.
+- Security: a text file is not sent to Telegram when its secret scan fails. Before, a very long match crashed the scan and the file was sent. Some text files of several MB with one very long unbroken run of characters are now refused.
+- `hermes verify-live` fails the memory and provider checks when the tool call returned an error or no result. Before, a call was enough, so an expired provider login looked healthy.
 
 ## [0.11.0] - 2026-12-21
 ### Changed

@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import type { SocialServiceConfig } from "../config/config.js";
 import { executeHermesQuery } from "../hermes/private-execute.js";
-import { isRequestNeverSent, isTransientNetworkError } from "../infra/network-errors.js";
+import { isConnectionNeverOpenedError, isTransientNetworkError } from "../infra/network-errors.js";
 import { retryAsync } from "../infra/retry.js";
 import { withTimeout } from "../infra/timeout.js";
 import { getChildLogger } from "../logging.js";
@@ -666,7 +666,7 @@ export async function handleSocialNotification(
 	try {
 		replyResult = await withTimeout(client.postReply(postId, parsed.body), 30_000, "post-reply");
 	} catch (err) {
-		if (isRequestNeverSent(err)) {
+		if (isConnectionNeverOpenedError(err)) {
 			unmarkNotificationHandled(serviceId, notification.id);
 		} else {
 			logger.error(
@@ -1318,7 +1318,7 @@ async function settleThrownPublish(params: {
 }): Promise<{ posted: true; message: string }> {
 	const { ideaId, serviceId, kind, err } = params;
 	// A thread is many requests: a refused connection can follow a published tweet.
-	if (kind !== "thread" && isRequestNeverSent(err)) throw err;
+	if (kind !== "thread" && isConnectionNeverOpenedError(err)) throw err;
 	try {
 		markEntryPosted(ideaId);
 	} catch (markErr) {
@@ -1884,7 +1884,7 @@ async function handleAutonomousActivity(
 		);
 	} catch (err) {
 		// The reply may be public: spend the budget so that this post is not answered again.
-		if (!isRequestNeverSent(err)) consumeAutonomousReplyBudgets(serviceId, target.id);
+		if (!isConnectionNeverOpenedError(err)) consumeAutonomousReplyBudgets(serviceId, target.id);
 		throw err;
 	}
 	if (!replyResult.ok) {

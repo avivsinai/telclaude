@@ -114,7 +114,7 @@ export function reconcileHouseholdReminderBindings(
 	const storedBindingIds = getDb()
 		.prepare(
 			`SELECT binding_id FROM household_reminders
-			 WHERE status IN ('pending_confirmation','scheduled','paused_confirmation')
+			 WHERE status IN ('pending_confirmation','scheduled')
 			 UNION SELECT binding_id FROM household_media_action_confirmations WHERE status = 'pending'
 			 UNION SELECT binding_id FROM household_media_turn_derivations
 			 UNION SELECT binding_id FROM household_interactive_choice_leases

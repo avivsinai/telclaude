@@ -40,18 +40,14 @@ export const TELCLAUDE_MCP_TOOL_DEFINITIONS: readonly TelclaudeMcpToolDefinition
 	{
 		name: "tc_provider_prepare_write",
 		description:
-			"Prepare a provider write through the signed Telclaude side-effect ledger before human approval.",
+			"Prepare a provider write through the signed Telclaude side-effect ledger before human approval. " +
+			"In a chat turn, the relay runs it at once when a human sends /approve, and tells the approver the result.",
 		inputSchema: objectSchema(
 			{
 				providerId: NonEmptyStringSchema,
 				service: NonEmptyStringSchema,
 				action: NonEmptyStringSchema,
 				params: JsonObjectSchema,
-				idempotencyKey: {
-					type: "string",
-					minLength: 1,
-					maxLength: 128,
-				},
 			},
 			["service", "action"],
 		),
@@ -59,7 +55,8 @@ export const TELCLAUDE_MCP_TOOL_DEFINITIONS: readonly TelclaudeMcpToolDefinition
 	{
 		name: "tc_provider_execute_write",
 		description:
-			"Execute a previously prepared and approved provider write by side-effect action reference.",
+			"Execute a previously prepared and approved provider write by side-effect action reference. " +
+			"effect_already_executed means that the write is done, and effect_execution_in_flight that it runs now: do not prepare it again.",
 		inputSchema: objectSchema(
 			{
 				actionRef: RefSchema,
@@ -453,42 +450,6 @@ export const TELCLAUDE_MCP_TOOL_DEFINITIONS: readonly TelclaudeMcpToolDefinition
 				},
 			},
 			["url"],
-		),
-	},
-	{
-		name: "tc_browse_act",
-		description:
-			"Deprecated fail-closed browser interaction endpoint (requires the browse.act capability " +
-			"scope). Inline browser mutation is disabled because even fill/type can synchronously " +
-			"disclose values or trigger page side effects before post-act classification can undo " +
-			"them. Use tc_browse_act_prepare followed by human approval and tc_browse_act_execute for " +
-			"all browser interactions.",
-		inputSchema: objectSchema(
-			{
-				url: {
-					type: "string",
-					format: "uri",
-					minLength: 1,
-					maxLength: 2048,
-				},
-				verb: {
-					type: "string",
-					enum: ["click", "fill", "selectOption", "press", "goto", "type"],
-				},
-				target: {
-					type: "string",
-					minLength: 1,
-					maxLength: 2048,
-				},
-				submittedValues: {},
-				timeoutMs: {
-					type: "integer",
-					minimum: 1_000,
-					maximum: 120_000,
-				},
-			},
-			["url", "verb"],
-			false,
 		),
 	},
 	{

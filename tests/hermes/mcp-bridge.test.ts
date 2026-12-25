@@ -30,7 +30,6 @@ describe("Telclaude MCP bridge foundation", () => {
 				"tc_schedule_cancel",
 				"tc_schedule_update",
 				"tc_browse",
-				"tc_browse_act",
 				"tc_browse_act_prepare",
 				"tc_browse_act_execute",
 				"tc_github_list_repos",
@@ -735,14 +734,10 @@ describe("Telclaude MCP bridge foundation", () => {
 				baseAuthority(capabilityScopes ? { capabilityScopes } : {}),
 				{
 					...baseDependencies(),
-					browseAct: capture,
 					browseActPrepare: capture,
 					browseActExecute: capture,
 				},
 			);
-			await expect(
-				bridge.tc_browse_act({ url: "https://example.com/cart", verb: "fill", target: "#qty" }),
-			).rejects.toThrow("capability scope denied: browse.act");
 			await expect(
 				bridge.tc_browse_act_prepare({
 					url: "https://example.com/cart",
@@ -759,16 +754,11 @@ describe("Telclaude MCP bridge foundation", () => {
 
 	it("dispatches scoped browser-act tools with relay-stamped authority and the typed action only", async () => {
 		const calls: Record<string, unknown[]> = {
-			browseAct: [],
 			browseActPrepare: [],
 			browseActExecute: [],
 		};
 		const bridge = createTelclaudeMcpBridge(baseAuthority({ capabilityScopes: ["browse.act"] }), {
 			...baseDependencies(),
-			browseAct: async (request) => {
-				calls.browseAct.push(request);
-				return { committing: false };
-			},
 			browseActPrepare: async (request) => {
 				calls.browseActPrepare.push(request);
 				return { actionRef: "effect-bw-1" };
@@ -779,14 +769,6 @@ describe("Telclaude MCP bridge foundation", () => {
 			},
 		});
 
-		await expect(
-			bridge.tc_browse_act({
-				url: "https://example.com/cart",
-				verb: "fill",
-				target: "#qty",
-				submittedValues: "2",
-			}),
-		).resolves.toEqual({ committing: false });
 		await expect(
 			bridge.tc_browse_act_prepare({
 				url: "https://example.com/cart",
@@ -812,15 +794,6 @@ describe("Telclaude MCP bridge foundation", () => {
 			networkNamespace: "netns-private",
 		};
 		// The runtime names only the typed action + url; authority is server-stamped.
-		expect(calls.browseAct).toEqual([
-			{
-				...stamp,
-				url: "https://example.com/cart",
-				verb: "fill",
-				target: "#qty",
-				submittedValues: "2",
-			},
-		]);
 		// forceConfirm is stripped at the bridge boundary — the dependency never sees a
 		// runtime-supplied forceConfirm (RELAY-set + escalate-only).
 		expect(calls.browseActPrepare).toEqual([
@@ -846,14 +819,13 @@ describe("Telclaude MCP bridge foundation", () => {
 		};
 		const bridge = createTelclaudeMcpBridge(baseAuthority({ capabilityScopes: ["browse.act"] }), {
 			...baseDependencies(),
-			browseAct: capture,
 			browseActPrepare: capture,
 			browseActExecute: capture,
 		});
 
 		// Client-supplied authority envelope is rejected before the dependency runs.
 		await expect(
-			bridge.tc_browse_act({
+			bridge.tc_browse_act_prepare({
 				url: "https://example.com/cart",
 				verb: "fill",
 				target: "#qty",
@@ -875,10 +847,10 @@ describe("Telclaude MCP bridge foundation", () => {
 		).rejects.toThrow();
 		// Unknown verb / bad url fail schema validation before dispatch.
 		await expect(
-			bridge.tc_browse_act({ url: "https://example.com", verb: "evaluate" }),
+			bridge.tc_browse_act_prepare({ url: "https://example.com", verb: "evaluate" }),
 		).rejects.toThrow();
 		await expect(
-			bridge.tc_browse_act({ url: "file:///etc/passwd", verb: "goto" }),
+			bridge.tc_browse_act_prepare({ url: "file:///etc/passwd", verb: "goto" }),
 		).rejects.toThrow();
 		expect(calls).toEqual([]);
 	});
@@ -956,7 +928,6 @@ function baseDependencies(): TelclaudeMcpBridgeDependencies {
 		webFetch: async () => ({ text: "" }),
 		webSearch: async () => ({ results: [] }),
 		browse: async () => ({ content: "" }),
-		browseAct: async () => ({ committing: false }),
 		browseActPrepare: async () => ({ actionRef: "effect-browser-act" }),
 		browseActExecute: async () => ({ ok: true }),
 		imageGenerate: async () => ({ attachmentRef: "att_img" }),

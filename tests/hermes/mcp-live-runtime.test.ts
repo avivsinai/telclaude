@@ -492,6 +492,77 @@ describe("Telclaude live MCP runtime", () => {
 		}
 	});
 
+	it("lets only the container that runs the turn use its authority", async () => {
+		// Loopback stands in for the social container.
+		const runtime = await startTelclaudeLiveMcpRuntime({
+			config: config({
+				allowedPeerAddresses: ["172.30.92.11", "127.0.0.1"],
+				socialPeerAddress: "127.0.0.1",
+			}),
+			nowMs: () => 2_000,
+		});
+		const callFromSocial = async (overrides: Partial<TelclaudeMcpAuthority>) => {
+			if (!runtime.registry) throw new Error("runtime registry missing");
+			const grant = runtime.registry.register({
+				connection: connection(),
+				authority: authority(overrides),
+				nowMs: 1_000,
+				ttlMs: 60_000,
+			});
+			const activation = runtime.activateRuntimeAuthority({
+				authorityHandle: grant.handle,
+				connection: connection(),
+				nowMs: 1_000,
+				ttlMs: 60_000,
+			});
+			const response = await postRpc(
+				runtime.endpoint?.url,
+				"Bearer tc-live-mcp-runtime-token",
+				providerReadCall("social-call"),
+			);
+			if (activation) runtime.revokeRuntimeAuthority(activation.id);
+			return response.body;
+		};
+		const inactive = { error: { message: "MCP runtime authority is not active" } };
+		try {
+			expect(await callFromSocial({ domain: "private" })).toMatchObject(inactive);
+			expect(await callFromSocial({ domain: "social", memorySource: "social" })).not.toMatchObject(
+				inactive,
+			);
+			await expect(callFromSocial({ domain: "specialist" })).rejects.toThrow(
+				"no Hermes container for the specialist domain",
+			);
+		} finally {
+			await runtime.stop();
+		}
+	});
+
+	it("gives a turn no authority, but does not refuse it, when its container is not allowed", async () => {
+		const runtime = await startTelclaudeLiveMcpRuntime({
+			config: config({ allowedPeerAddresses: ["127.0.0.1"], socialPeerAddress: "172.30.93.11" }),
+			nowMs: () => 2_000,
+		});
+		try {
+			const activate = (overrides: Partial<TelclaudeMcpAuthority>) => {
+				if (!runtime.registry) throw new Error("runtime registry missing");
+				const { handle } = runtime.registry.register({
+					connection: connection(),
+					authority: authority(overrides),
+					nowMs: 1_000,
+				});
+				return runtime.activateRuntimeAuthority({
+					authorityHandle: handle,
+					connection: connection(),
+					nowMs: 1_000,
+				});
+			};
+			expect(activate({ domain: "social", memorySource: "social" })).toBeUndefined();
+			expect(activate({ domain: "private" })).toMatchObject({ peerAddress: "127.0.0.1" });
+		} finally {
+			await runtime.stop();
+		}
+	});
+
 	it("keeps startup discovery alive when an activation outlives its registry grant", async () => {
 		const runtime = await startTelclaudeLiveMcpRuntime({
 			config: config({ runtimeTransportToken: "tc-contained-mcp-transport-token" }),

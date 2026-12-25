@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { inspect } from "node:util";
-import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 const TOKEN = "123456:poller-test";
 const CONFLICT = {
@@ -18,6 +18,8 @@ const api = vi.hoisted(() => ({
 	goodPolls: 0,
 	down: false,
 	sentTo: [] as number[],
+	/** Texts that the user sees now, by message id. */
+	chat: new Map<number, string>(),
 	onPoll: (_poll: number): unknown => undefined,
 }));
 
@@ -43,12 +45,18 @@ vi.mock("grammy", async (importOriginal) => {
 			return { ok: true, result: [] };
 		}
 		if (method === "sendMessage") {
-			const chatId = JSON.parse(init.body ?? "{}").chat_id;
+			const { chat_id: chatId, text } = JSON.parse(init.body ?? "{}");
 			api.sentTo.push(chatId);
+			const messageId = 1000 + api.sentTo.length;
+			api.chat.set(messageId, text);
 			return {
 				ok: true,
-				result: { message_id: 1, date: 1, chat: { id: chatId, type: "private" } },
+				result: { message_id: messageId, date: 1, chat: { id: chatId, type: "private" } },
 			};
+		}
+		if (method === "editMessageText") {
+			const { message_id: messageId, text } = JSON.parse(init.body ?? "{}");
+			api.chat.set(messageId, text);
 		}
 		return { ok: true, result: true };
 	};
@@ -72,6 +80,10 @@ vi.mock("../../src/commands/skill-manage.js", async (importOriginal) => ({
 	cleanupManagedSkillHousekeeping: () => ({ auditLog: {} }),
 }));
 vi.mock("../../src/env.js", () => ({ readEnv: async () => ({ telegramBotToken: TOKEN }) }));
+vi.mock("../../src/security/totp.js", async (importOriginal) => ({
+	...(await importOriginal<object>()),
+	hasTOTP: async () => ({ hasTOTP: false }),
+}));
 vi.mock("../../src/services/openai-client.js", async (importOriginal) => ({
 	...(await importOriginal<object>()),
 	initializeOpenAIKey: async () => true,
@@ -110,7 +122,15 @@ afterAll(async () => {
 });
 
 beforeEach(() => {
-	Object.assign(api, { polls: 0, goodPolls: 0, down: false, sentTo: [], onPoll: () => undefined });
+	Object.assign(api, {
+		longPollMs: 30_000,
+		polls: 0,
+		goodPolls: 0,
+		down: false,
+		sentTo: [],
+		chat: new Map(),
+		onPoll: () => undefined,
+	});
 	vi.spyOn(Math, "random").mockReturnValue(0.5); // no backoff jitter
 	vi.spyOn(console, "log").mockImplementation(() => {});
 	vi.spyOn(console, "error").mockImplementation(() => {});
@@ -137,14 +157,20 @@ async function startMonitor(): Promise<void> {
 	await vi.advanceTimersByTimeAsync(0);
 }
 
+/** One poll result with a text message from the owner. */
+function incoming(id: number, text: string) {
+	const chat = { id: 42, type: "private", first_name: "o" };
+	const from = { id: 42, is_bot: false, first_name: "o" };
+	return {
+		ok: true,
+		result: [{ update_id: id, message: { message_id: id, date: 1, chat, from, text } }],
+	};
+}
+
 it("answers messages again after one 409, without treating it as a relay restart", async () => {
 	api.onPoll = (poll) => {
 		if (poll === 2) return CONFLICT;
-		if (poll !== 4) return undefined;
-		const chat = { id: 42, type: "private", first_name: "o" };
-		const from = { id: 42, is_bot: false, first_name: "o" };
-		const message = { message_id: 5, date: 1, chat, from, text: "hello" };
-		return { ok: true, result: [{ update_id: 7, message }] };
+		return poll === 4 ? incoming(5, "hello") : undefined;
 	};
 	await startMonitor();
 	const job = background.createJob({
@@ -189,4 +215,112 @@ it("backs off while a second poller keeps the token", async () => {
 
 	// 0, 1, 3, 7, 15, 31 and 63 s
 	expect(api.polls).toBe(7);
+});
+
+it("delivers a waiting answer within a minute of the end of a long network outage", async () => {
+	monitor = Promise.resolve(); // no poller here
+	const { createTelegramBot } = await import("../../src/telegram/client.js");
+	const { bot } = await createTelegramBot({ token: TOKEN });
+	api.down = true;
+	const answer = bot.api.sendMessage(42, "answer");
+	await vi.advanceTimersByTimeAsync(60 * 60_000);
+	expect(api.sentTo).toEqual([]);
+	api.down = false;
+
+	await vi.advanceTimersByTimeAsync(60_000);
+
+	expect(api.sentTo, "chats that got the answer").toEqual([42]);
+	await answer;
+});
+
+describe("turns of the owner", () => {
+	let updates: unknown[];
+	let prompts: string[];
+	let streamed: string;
+	let runTurn: (prompt: string) => Promise<string>;
+	let endTurn: (answer: string) => void = () => {};
+
+	beforeEach(async () => {
+		const { completeAdminClaim } = await import("../../src/security/admin-claim.js");
+		completeAdminClaim(42);
+		const { setHermesPrivateRuntimeAdapterForTest } = await import(
+			"../../src/hermes/private-execute.js"
+		);
+		updates = [];
+		prompts = [];
+		streamed = "";
+		api.longPollMs = 1_000;
+		api.onPoll = () => updates.shift();
+		setHermesPrivateRuntimeAdapterForTest({
+			run: async function* ({ prompt }) {
+				prompts.push(prompt);
+				if (streamed) yield { type: "text_delta", text: streamed };
+				yield { type: "done", response: await runTurn(prompt) };
+			},
+		});
+	});
+
+	afterEach(() => endTurn("late")); // frees the session for the next test
+
+	it("answers a message that repeats the last answer of the bot", async () => {
+		runTurn = async () => "Yes";
+		await startMonitor();
+		updates.push(incoming(11, "Is the light on?"));
+		await vi.waitFor(
+			() => expect([...api.chat.values()]).toEqual([expect.stringMatching(/^Yes\s*$/)]),
+			10_000,
+		);
+
+		updates.push(incoming(12, "Yes"));
+
+		await vi.waitFor(
+			() => expect(prompts, "messages that reached the agent").toHaveLength(2),
+			5_000,
+		);
+	});
+
+	it.each([
+		{ streaming: true, text: "", where: "the placeholder", kept: [] },
+		{
+			streaming: true,
+			text: "word ".repeat(1_000),
+			where: "the second part of a long answer",
+			kept: [expect.stringMatching(/^word [\w\s]*$/)],
+		},
+		{ streaming: false, text: "", where: "a new message", kept: [] },
+	])("reports a turn that a restart interrupted once, in $where", async (example) => {
+		const { streaming, text, kept } = example;
+		streamed = text;
+		fs.writeFileSync(
+			path.join(tempDir, "telclaude.json"),
+			JSON.stringify({
+				telegram: { allowedChats: [42] },
+				inbound: { reply: { streaming: { enabled: streaming } } },
+			}),
+		);
+		runTurn = () => new Promise((resolve) => (endTurn = resolve));
+		const restart = async () => {
+			abort.abort();
+			await monitor;
+			abort = new AbortController();
+			await startMonitor();
+			await vi.advanceTimersByTimeAsync(2_000);
+		};
+		await startMonitor();
+		updates.push(incoming(21, "Plan my week"));
+		await vi.waitFor(() => expect(prompts).toHaveLength(1), 10_000);
+		await vi.advanceTimersByTimeAsync(6_000); // the forced update of a streamed text
+
+		await restart();
+		const afterRestart = [...api.chat.values()];
+		const sent = api.sentTo.length;
+		await restart();
+
+		expect(afterRestart, "what the chat shows after the restart").toEqual([
+			...kept,
+			expect.stringMatching(/restarted .* send your message again/),
+		]);
+		expect(api.sentTo.length, "messages after a second restart").toBe(sent);
+		expect(prompts, "the interrupted turn never runs again").toHaveLength(1);
+	});
 });

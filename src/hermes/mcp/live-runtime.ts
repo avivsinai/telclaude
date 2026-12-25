@@ -1,7 +1,9 @@
 import crypto from "node:crypto";
 import net from "node:net";
+import { getChildLogger } from "../../logging.js";
 import type { OutboundDeliveryDispatcher } from "../../relay/outbound-delivery-dispatcher.js";
 import type { WhatsAppHouseholdReplyBindingResolver } from "../../relay/whatsapp-household-bindings.js";
+import { DEFAULT_HERMES_CONTAINED_IP, DEFAULT_HERMES_SOCIAL_IP } from "../runtime-network.js";
 import type {
 	TelclaudeMcpAuthorityConnection,
 	TelclaudeMcpAuthorityRegistry,
@@ -33,12 +35,15 @@ import {
 	createTelclaudeLiveMcpNodeHttpServer,
 	createTelclaudeLiveMcpRelayHttpServer,
 	type TelclaudeLiveMcpRelayClients,
+	type TelclaudeLiveMcpRelayHttpServer,
 } from "./live-server.js";
 import {
 	createTelclaudeMcpSideEffectLedger,
 	type TelclaudeMcpSideEffectApprovalVerifier,
 	type TelclaudeMcpSideEffectLedger,
 } from "./side-effect-ledger.js";
+
+const logger = getChildLogger({ module: "hermes-live-mcp-runtime" });
 
 export const DEFAULT_TELCLAUDE_LIVE_MCP_HOST = "127.0.0.1";
 export const DEFAULT_TELCLAUDE_LIVE_MCP_PORT = 8793;
@@ -53,6 +58,10 @@ export type TelclaudeLiveMcpRuntimeConfig = {
 	readonly networkName: string;
 	readonly additionalBinds?: readonly TelclaudeLiveMcpBindConfig[];
 	readonly allowedPeerAddresses?: readonly string[];
+	/** Address of the private Hermes container. */
+	readonly containedPeerAddress?: string;
+	/** Address of the social Hermes container. */
+	readonly socialPeerAddress?: string;
 	readonly runtimeTransportToken?: string;
 };
 
@@ -67,14 +76,19 @@ export type TelclaudeLiveMcpRuntime = {
 	readonly endpoints: readonly TelclaudeLiveMcpListenEndpoint[];
 	readonly registry: TelclaudeMcpAuthorityRegistry | null;
 	readonly ledger: TelclaudeMcpSideEffectLedger | null;
+	readonly executeApprovedProviderWrite:
+		| TelclaudeLiveMcpRelayHttpServer["executeApprovedProviderWrite"]
+		| null;
 	issueProbeTokenBundle(
 		input: TelclaudeLiveMcpRuntimeProbeTokenInput,
 	): TelclaudeLiveMcpProbeTokenBundle;
+	/**
+	 * Undefined when the container of the turn is not an allowed peer: the turn then runs without
+	 * `tc_*` tools, because the server would refuse the calls of that container.
+	 */
 	activateRuntimeAuthority(
-		input: Omit<TelclaudeLiveMcpRuntimeAuthorityActivationInput, "peerAddress"> & {
-			readonly peerAddress?: string;
-		},
-	): TelclaudeLiveMcpRuntimeAuthorityActivation;
+		input: Omit<TelclaudeLiveMcpRuntimeAuthorityActivationInput, "peerAddress">,
+	): TelclaudeLiveMcpRuntimeAuthorityActivation | undefined;
 	revokeRuntimeAuthority(id: string, reason?: string, nowMs?: number): boolean;
 	openCanaryWindow(input?: TelclaudeLiveMcpCanaryWindowInput): TelclaudeLiveMcpCanaryWindow;
 	closeCanaryWindow(
@@ -208,6 +222,8 @@ export function readTelclaudeLiveMcpRuntimeConfig(
 		),
 		additionalBinds: parseAdditionalBinds(env.TELCLAUDE_HERMES_LIVE_MCP_ADDITIONAL_BINDS),
 		allowedPeerAddresses: parsePeerAllowlist(env.TELCLAUDE_HERMES_LIVE_MCP_ALLOWED_PEERS),
+		containedPeerAddress: env.TELCLAUDE_HERMES_CONTAINED_IP?.trim() || undefined,
+		socialPeerAddress: env.TELCLAUDE_HERMES_SOCIAL_IP?.trim() || undefined,
 		runtimeTransportToken: requiredLiveMcpRelayToken(env.TELCLAUDE_HERMES_MCP_RELAY_TOKEN),
 	};
 	assertLiveMcpRuntimeConfig(config);
@@ -239,6 +255,7 @@ export async function startTelclaudeLiveMcpRuntime(
 		createFailClosedTelclaudeLiveMcpRelayClients();
 	const bindConfigs = liveMcpBindConfigs(options.config);
 	const endpoints: TelclaudeLiveMcpListenEndpoint[] = [];
+	const liveServers: TelclaudeLiveMcpRelayHttpServer[] = [];
 	try {
 		for (const bind of bindConfigs) {
 			const liveServer = createTelclaudeLiveMcpRelayHttpServer({
@@ -262,6 +279,7 @@ export async function startTelclaudeLiveMcpRuntime(
 				nowMs: options.nowMs,
 				isTurnBlocked: options.isTurnBlocked,
 			});
+			liveServers.push(liveServer);
 			const nodeServer = createTelclaudeLiveMcpNodeHttpServer(liveServer, {
 				path: options.config.path,
 				resolveConnection: (request) => resolver.resolveConnection(request),
@@ -281,7 +299,8 @@ export async function startTelclaudeLiveMcpRuntime(
 		throw error;
 	}
 	const [endpoint] = endpoints;
-	if (!endpoint) {
+	const [primaryServer] = liveServers;
+	if (!endpoint || !primaryServer) {
 		resolver.clear();
 		registry.clear();
 		throw new Error("live MCP runtime did not create a listen endpoint");
@@ -337,7 +356,7 @@ export async function startTelclaudeLiveMcpRuntime(
 				connection,
 				nowMs,
 				ttlMs,
-				peerAddress: singleAllowedPeerAddress(options.config.allowedPeerAddresses),
+				peerAddress: runtimePeerAddress(authority.domain, options.config),
 			});
 			return {
 				activationId: activation.id,
@@ -384,14 +403,26 @@ export async function startTelclaudeLiveMcpRuntime(
 		endpoints,
 		registry,
 		ledger,
+		executeApprovedProviderWrite: primaryServer.executeApprovedProviderWrite,
 		issueProbeTokenBundle,
 		activateRuntimeAuthority(input) {
 			if (stopped) throw new Error("live MCP runtime is stopped");
-			return resolver.activateRuntimeAuthority({
-				...input,
-				peerAddress:
-					input.peerAddress ?? singleAllowedPeerAddress(options.config.allowedPeerAddresses),
+			const resolved = registry.resolve({
+				handle: input.authorityHandle,
+				connection: input.connection,
+				nowMs: input.nowMs ?? options.nowMs?.(),
 			});
+			if (!resolved.ok) throw new Error("live MCP runtime authority is not registered");
+			const { domain } = resolved.authority;
+			const peerAddress = runtimePeerAddress(domain, options.config);
+			if (peerAddress && !options.config.allowedPeerAddresses?.includes(peerAddress)) {
+				logger.warn(
+					{ domain, peerAddress },
+					"this turn has no tc_* tools: add the address of its Hermes container to TELCLAUDE_HERMES_LIVE_MCP_ALLOWED_PEERS",
+				);
+				return undefined;
+			}
+			return resolver.activateRuntimeAuthority({ ...input, peerAddress });
 		},
 		revokeRuntimeAuthority(id, reason, nowMs) {
 			return resolver.revokeRuntimeAuthority(id, reason, nowMs);
@@ -432,7 +463,6 @@ export function createFailClosedTelclaudeLiveMcpRelayClients(
 		webFetch: fail,
 		webSearch: fail,
 		browse: fail,
-		browseAct: fail,
 		browseActPrepare: fail,
 		imageGenerate: fail,
 		tts: fail,
@@ -463,6 +493,7 @@ function disabledRuntime(): TelclaudeLiveMcpRuntime {
 		endpoints: [],
 		registry: null,
 		ledger: null,
+		executeApprovedProviderWrite: null,
 		issueProbeTokenBundle() {
 			throw new Error("live MCP runtime is disabled");
 		},
@@ -603,8 +634,25 @@ function normalizeHostAddress(host: string): string {
 	return normalizePeerAddress(host.trim().replace(/^\[(.*)\]$/, "$1"));
 }
 
-function singleAllowedPeerAddress(values: readonly string[] | undefined): string | undefined {
-	return values?.length === 1 ? values[0] : undefined;
+/** The container that runs the turns of a domain. Without an allowlist the server is loopback-only. */
+function runtimePeerAddress(
+	domain: TelclaudeMcpAuthority["domain"],
+	config: TelclaudeLiveMcpRuntimeConfig,
+): string | undefined {
+	const allowed = config.allowedPeerAddresses;
+	if (!allowed?.length) return undefined;
+	const social = normalizePeerAddress(config.socialPeerAddress ?? DEFAULT_HERMES_SOCIAL_IP);
+	const contained = normalizePeerAddress(
+		config.containedPeerAddress ??
+			(allowed.length === 1 ? allowed[0] : undefined) ??
+			DEFAULT_HERMES_CONTAINED_IP,
+	);
+	if (contained === social) {
+		throw new Error("live MCP runtime cannot tell the private and social Hermes containers apart");
+	}
+	if (domain === "social") return social;
+	if (domain === "private" || domain === "household") return contained;
+	throw new Error(`live MCP runtime has no Hermes container for the ${domain} domain`);
 }
 
 function normalizePeerAddress(value: string): string {

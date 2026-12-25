@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../../src/storage/reactions.js", () => ({ recordBotMessage: vi.fn() }));
+vi.mock("../../src/storage/chat-turns.js", () => ({ moveChatTurnPlaceholder: vi.fn() }));
 
 import { StreamingResponse } from "../../src/telegram/streaming.js";
 

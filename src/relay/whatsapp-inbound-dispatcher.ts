@@ -56,6 +56,9 @@ export type WhatsAppInboundDispatchResult =
 			readonly retryable: boolean;
 	  };
 
+/** The turn waited and never started. `reason` is written for the user. */
+export const WHATSAPP_INBOUND_TURN_NOT_STARTED = "whatsapp_inbound_turn_not_started";
+
 const DEFAULT_WHATSAPP_INBOUND_TIMEOUT_MS = 180_000;
 
 export function isWhatsAppInboundOutboundTool(toolName: string): boolean {
@@ -120,7 +123,9 @@ export async function dispatchWhatsAppInboundToHermes(
 	if (!lastDone.success) {
 		return {
 			ok: false,
-			code: "whatsapp_inbound_dispatch_failed",
+			code: lastDone.queueRefusal
+				? WHATSAPP_INBOUND_TURN_NOT_STARTED
+				: "whatsapp_inbound_dispatch_failed",
 			reason: lastDone.error || "Hermes private runtime failed",
 			retryable: true,
 		};

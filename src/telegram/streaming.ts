@@ -27,6 +27,7 @@ import { convert as convertToTelegramMarkdown } from "telegram-markdown-v2";
 
 import { getChildLogger } from "../logging.js";
 import type { SecretFilterConfig } from "../security/output-filter.js";
+import { moveChatTurnPlaceholder } from "../storage/chat-turns.js";
 import { recordBotMessage } from "../storage/reactions.js";
 import { MAX_STREAMING_UPDATE_LENGTH } from "./constants.js";
 import { createDraftStreamLoop, type DraftStreamLoop } from "./draft-stream-loop.js";
@@ -524,6 +525,7 @@ export class StreamingResponse {
 
 			this.messageId = newMessage.message_id;
 			recordBotMessage(this.chatId, newMessage.message_id);
+			moveChatTurnPlaceholder(this.chatId, prevMessageId, newMessage.message_id);
 
 			this.lastSentContent = this.content;
 			this.lastUpdateTime = Date.now();

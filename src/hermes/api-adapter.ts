@@ -1,3 +1,4 @@
+import { isConnectionNeverOpenedError } from "../infra/network-errors.js";
 import { isUuidV4, redactStructuredSecrets } from "../security/structured-redaction.js";
 import {
 	TELCLAUDE_MCP_AUTHORITY_ENDPOINT_HEADER,
@@ -52,6 +53,8 @@ export type HermesApiRuntimeAdapterOptions = {
 	fetch?: HermesApiFetch;
 };
 
+const STOP_RUN_TIMEOUT_MS = 5_000;
+
 type HermesRunStartResponse = {
 	run_id?: unknown;
 	status?: unknown;
@@ -78,7 +81,10 @@ export class HermesApiRuntimeAdapter implements HermesRuntimeAdapter {
 		try {
 			runId = await this.startRun(request, hermesSessionId);
 		} catch (error) {
-			yield failedDone(errorMessage(error));
+			yield {
+				...failedDone(errorMessage(error)),
+				...(isConnectionNeverOpenedError(error) ? { neverStarted: true } : {}),
+			};
 			return;
 		}
 
@@ -105,16 +111,14 @@ export class HermesApiRuntimeAdapter implements HermesRuntimeAdapter {
 				}
 				yield mapped;
 			}
-		} catch (error) {
-			if (request.signal.aborted) {
-				await this.stopRunBestEffort(runId);
+			if (!sawTerminalEvent) {
+				yield failedDone("Hermes API event stream ended without a terminal run event", response);
 			}
+		} catch (error) {
 			yield failedDone(errorMessage(error), response);
-			return;
-		}
-
-		if (!sawTerminalEvent) {
-			yield failedDone("Hermes API event stream ended without a terminal run event", response);
+		} finally {
+			// A run that is left behind could use the authority of the next turn.
+			if (!sawTerminalEvent) await this.stopRunBestEffort(runId);
 		}
 	}
 
@@ -167,6 +171,7 @@ export class HermesApiRuntimeAdapter implements HermesRuntimeAdapter {
 				method: "POST",
 				headers: this.headers(),
 				body: "{}",
+				signal: AbortSignal.timeout(STOP_RUN_TIMEOUT_MS),
 			});
 		} catch {
 			// Best effort only. The caller already receives the abort/failure.

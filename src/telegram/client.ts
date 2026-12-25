@@ -1,6 +1,7 @@
 import { autoRetry } from "@grammyjs/auto-retry";
 import { Bot, GrammyError, HttpError } from "grammy";
 import { getChildLogger } from "../logging.js";
+import { sleep } from "../utils.js";
 import { getTelegramMenuCommands } from "./control-commands.js";
 import type { BotInfo } from "./types.js";
 
@@ -22,16 +23,26 @@ export async function createTelegramBot(options: TelegramBotOptions): Promise<Te
 
 	const bot = new Bot(options.token);
 
-	// Auto-retry on rate limits (429) and network errors. Not for getUpdates: autoRetry doubles
-	// its wait up to 1 h, so polling would stay asleep long after an outage. The runner retries it.
+	// Auto-retry on rate limits (429) and server errors. autoRetry doubles its wait after a network
+	// error up to 1 h, so an answer would stay undelivered long after an outage. The loop below
+	// retries those at least once a minute. Not for getUpdates: the runner retries it.
 	const retry = autoRetry({
 		maxRetryAttempts: 5,
 		maxDelaySeconds: 60,
 		rethrowInternalServerErrors: false,
+		rethrowHttpErrors: true,
 	});
-	bot.api.config.use((prev, method, payload, signal) =>
-		method === "getUpdates" ? prev(method, payload, signal) : retry(prev, method, payload, signal),
-	);
+	bot.api.config.use(async (prev, method, payload, signal) => {
+		if (method === "getUpdates") return prev(method, payload, signal);
+		for (let delayMs = 3_000; ; delayMs = Math.min(delayMs * 2, 60_000)) {
+			try {
+				return await retry(prev, method, payload, signal);
+			} catch (error) {
+				if (!(error instanceof HttpError) || signal?.aborted) throw error;
+			}
+			await sleep(delayMs);
+		}
+	});
 
 	// Error handling
 	bot.catch((err) => {

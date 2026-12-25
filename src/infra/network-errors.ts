@@ -134,14 +134,14 @@ export function isTransientNetworkError(err: unknown): boolean {
 }
 
 /**
- * True only when the connection was never made, so the server cannot have acted
- * on the request. A reset or a timeout can also come after the server accepted it.
+ * Check if a request failed before its connection opened, so that the server
+ * cannot have received it. A reset or a timeout later on is not such a proof.
  */
-export function isRequestNeverSent(err: unknown): boolean {
+export function isConnectionNeverOpenedError(err: unknown): boolean {
 	return collectErrorCandidates(err).some((candidate) => {
-		if (typeof candidate !== "object" || candidate === null) return false;
+		if (candidate == null || typeof candidate !== "object") return false;
 		const { code, syscall } = candidate as { code?: unknown; syscall?: unknown };
-		return code === "UND_ERR_CONNECT_TIMEOUT" || syscall === "connect" || syscall === "getaddrinfo";
+		return syscall === "connect" || syscall === "getaddrinfo" || code === "UND_ERR_CONNECT_TIMEOUT";
 	});
 }
 

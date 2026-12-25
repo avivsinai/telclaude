@@ -130,7 +130,7 @@ export function splitMessage(text: string, maxLength: number = MAX_MESSAGE_CHUNK
  * Remove dangerous characters from text.
  * Removes zero-width and RTL/LTR override characters that could hide content.
  */
-function removeDangerousChars(text: string): string {
+export function removeDangerousChars(text: string): string {
 	// Remove zero-width characters that could hide content
 	// Using alternation instead of character class due to ZWJ combining behavior
 	let sanitized = text.replace(/\u200B|\u200C|\u200D|\uFEFF/g, "");

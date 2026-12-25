@@ -4,11 +4,10 @@
  *
  * The contained (untrusted) runtime never drives a browser. It asks the relay,
  * through the served MCP, to act on an interactive session. This executor runs
- * relay-side. All mutating acts go through the two-phase write-confirm path:
+ * relay-side. There is no inline act: even fill/type can synchronously disclose
+ * values or trigger page JavaScript before a post-act classifier can undo the side
+ * effect. All acts go through the two-phase write-confirm path:
  *
- * - `act()` is fail-closed. Inline browser mutation is disabled because even
- *   fill/type can synchronously disclose values or trigger page JavaScript before
- *   a post-act classifier can undo the side effect.
  * - `prepareIntent` captures the SETTLED pre-commit page WITHOUT firing, stages a
  *   `prepareBrowserWrite` record for human approval, and HOLDS the live page +
  *   the approved submitted values in the relay-only session pool keyed by the
@@ -133,11 +132,6 @@ export interface BrowserActRequest {
 	readonly settleTimeoutMs?: number;
 }
 
-export interface BrowserActInlineResult {
-	readonly committing: false;
-	readonly evidence: BrowserActEvidence;
-}
-
 export interface BrowserActPrepareResult {
 	readonly committing: true;
 	readonly prepared: PreparedBrowserWrite;
@@ -214,20 +208,6 @@ export class BrowserActExecutor {
 		this.resolveApprover = options.resolveApprover;
 		this.writeConfirmTtlMs = options.writeConfirmTtlMs;
 		this.now = options.now ?? Date.now;
-	}
-
-	/**
-	 * Inline browser mutation is disabled. Even a nominally non-committing fill/type
-	 * can synchronously disclose values or trigger page JavaScript before a post-act
-	 * classifier can undo the side effect. All interactions must go through
-	 * prepareIntent + human approval + execute.
-	 */
-	async act(request: BrowserActRequest): Promise<BrowserActInlineResult> {
-		this.assertActIdentity(request);
-		throw new BrowserActExecutorError(
-			"browser_act_inline_disabled",
-			"inline browser acts are disabled; use prepareIntent + human approval",
-		);
 	}
 
 	/**

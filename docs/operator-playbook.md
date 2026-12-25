@@ -86,6 +86,13 @@ Cron actions cover `--private`, `--social [serviceId]`, `--curator-scan`, and `-
 
 Cron jobs and the interval heartbeat are mutually exclusive per target — pick one or the other.
 
+What happens when a run goes wrong:
+
+- `cron run <id>` before the time of an `--at` job is an extra run; the scheduled run stays.
+- A one-shot `--prompt` job starts again (after 1 and 5 minutes) only when the agent runtime could not be reached at all. Any other failure ends the job, because the prompt may already have acted. A job with a preprocess command is not started again.
+- When the relay restarts during a prompt or heartbeat run, the result is unknown. The run is recorded as an error and is not repeated; a recurring job continues at its next time.
+- A failed one-shot job and an interrupted run send an alert to the chat of the job, or to the admin chats when the job has no chat or that chat cannot be reached. An alert that cannot be sent is tried again every 10 minutes for 24 hours. Alerts need the scheduler (`cron.enabled`).
+
 ### Level 4 — Cron, signed webhooks, and a Codex peer
 
 External systems trigger cron jobs over a localhost-only signed webhook receiver (`src/webhooks/server.ts`). Operators register a webhook against a preconfigured cron job, with HMAC, CIDR allowlist, and per-webhook rate limit:
@@ -101,7 +108,7 @@ echo -n "$WEBHOOK_SECRET" | pnpm dev maintenance webhooks add \
 pnpm dev maintenance webhooks list
 ```
 
-The receiver requires a loopback `Host`, valid signature in the `X-Webhook-Signature` header, and the target cron job to be enabled; otherwise it fails closed (`src/webhooks/auth.ts`, `src/webhooks/policy.ts`, `src/webhooks/server.ts`).
+The receiver requires a loopback `Host`, valid signature in the `X-Webhook-Signature` header, and the target cron job to be enabled; otherwise it fails closed (`src/webhooks/auth.ts`, `src/webhooks/policy.ts`, `src/webhooks/server.ts`). A trigger that arrives while the target job runs stays queued and runs after it.
 
 Codex is the delegated work-unit peer (`src/agent-runtime/codex-work-unit.ts`, `.claude/skills/codex-work-unit/SKILL.md`). From Telegram:
 
@@ -304,7 +311,7 @@ Do not run `pnpm dev hermes prove --upstream-clean` or `pnpm dev hermes verify-l
 Personal/family usability needs more than a contained runtime. The operational baseline is:
 
 - **Google provider:** `providers[].id="google"` with `gmail`, `calendar`, `drive`, and `contacts`, plus a matching `security.network.privateEndpoints` entry for `google-services:3002`. Hermes gets this only through relay-issued authority (`hermes.privateRuntime.providerScopes` or the bound profile's `providerScopes`). An unscoped authority still denies provider reads and writes.
-- **Provider writes:** Gmail draft creation, calendar mutations, Drive writes, and future write-capable providers must stay on the two-phase path: `tc_provider_prepare_write` -> human approval/TOTP -> `tc_provider_execute_write`. Do not add inline write shortcuts to connector setup.
+- **Provider writes:** Gmail draft creation, calendar mutations, Drive writes, and future write-capable providers must stay on the two-phase path: `tc_provider_prepare_write` -> human approval/TOTP -> execute (the relay runs the write on `/approve` and replies with the result; the agent can also call `tc_provider_execute_write` in the same turn). Do not add inline write shortcuts to connector setup.
 - **Web:** `web.fetch` is relay-served; arbitrary public browsing needs `TELCLAUDE_NETWORK_MODE=permissive` while metadata and RFC1918 destinations remain blocked. `web.search` additionally needs `TELCLAUDE_BRAVE_SEARCH_API_KEY` or the Brave key in the host keychain.
 - **Edge channels:** Telegram is the primary inbound operator surface. WhatsApp is the live edge transport through `whatsapp-bridge`; outbound sends require `TELCLAUDE_WHATSAPP_BRIDGE_SECRET` plus `TELCLAUDE_WHATSAPP_ALLOWED_RECIPIENTS`, and inbound bridge events require `TELCLAUDE_WHATSAPP_INBOUND_SECRET` plus `TELCLAUDE_WHATSAPP_INBOUND_OPERATOR_ADDRESSES`. Keep real phone numbers in local `.env` / private deployment secrets only. Gmail/email access is the Google provider, not a standalone edge email connector.
 

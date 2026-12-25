@@ -472,6 +472,7 @@ describe("scheduled agent cron action", () => {
 
 	it("routes scheduled private prompts through Hermes", async () => {
 		const { executeScheduledAgentPromptAction } = await import("../../src/cron/agent-action.js");
+		const job = new AbortController();
 
 		const executeHermes = vi.fn(async function* () {
 			yield {
@@ -510,7 +511,7 @@ describe("scheduled agent cron action", () => {
 				cron: { timeoutSeconds: 30 },
 				security: {},
 			} as never,
-			new AbortController().signal,
+			job.signal,
 			{
 				executeHermes,
 				sendMessage,
@@ -528,6 +529,7 @@ describe("scheduled agent cron action", () => {
 				mcpAuthority: { providerScopes: [] },
 			}),
 		);
+		expect(executeHermes.mock.calls[0]?.[1].signal).toBe(job.signal);
 		expect(sendMessage).toHaveBeenCalledWith(expect.objectContaining({ text: "hermes path" }));
 	});
 
@@ -602,6 +604,80 @@ describe("scheduled agent cron action", () => {
 			}),
 		);
 		expect(sendMessage).toHaveBeenCalledWith(expect.objectContaining({ text: "hermes path" }));
+	});
+
+	it.each([
+		{ chatTurnMinutes: 10, ok: true, sent: "scheduled answer" },
+		{
+			chatTurnMinutes: 20,
+			ok: false,
+			sent: 'The scheduled task "daily" did not run. Telclaude was busy with another task for too long.',
+		},
+	])("recurring job behind a $chatTurnMinutes min chat turn: ok=$ok", async (expected) => {
+		const {
+			executeHermesQuery,
+			setHermesPrivateRuntimeAdapterForTest,
+			setHermesPrivateRuntimeMcpAuthorityActivation,
+		} = await import("../../src/hermes/private-execute.js");
+		const { runCronJobNow } = await import("../../src/cron/scheduler.js");
+		const { addCronJob } = await import("../../src/cron/store.js");
+		const { executeScheduledAgentPromptAction } = await import("../../src/cron/agent-action.js");
+		setHermesPrivateRuntimeMcpAuthorityActivation({
+			activate: ({ authorityHandle }) => ({ id: authorityHandle, expiresAtMs: 0 }),
+			revoke: () => true,
+		});
+		setHermesPrivateRuntimeAdapterForTest({
+			run: async function* ({ prompt, signal }) {
+				const minutes = prompt === "chat" ? expected.chatTurnMinutes : 6;
+				await new Promise((resolve, reject) => {
+					setTimeout(resolve, minutes * 60_000);
+					signal.addEventListener("abort", () => reject(new Error("aborted")));
+				});
+				yield { type: "done", response: `${prompt} answer` };
+			},
+		});
+		const job = addCronJob({
+			name: "daily",
+			schedule: { kind: "every", everyMs: 24 * 60 * 60_000 },
+			deliveryTarget: { kind: "chat", chatId: 123 },
+			action: { kind: "agent-prompt", prompt: "scheduled" },
+		});
+		const sent: Array<string | undefined> = [];
+		const cfg = {
+			telegram: { botToken: "token" },
+			cron: { timeoutSeconds: 900 },
+			security: {},
+		} as never;
+
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		try {
+			const chatTurn = executeHermesQuery("chat", {
+				cwd: "/repo",
+				tier: "WRITE_LOCAL",
+				poolKey: "tg:1",
+				telclaudeSessionId: "session-1",
+				profileId: "default",
+				enableSkills: false,
+				timeoutMs: 30 * 60_000,
+			}).next();
+			const run = runCronJobNow({
+				jobId: job.id,
+				timeoutMs: 900_000,
+				executor: (claimed, signal) =>
+					executeScheduledAgentPromptAction(claimed, cfg, signal, {
+						sendMessage: async ({ text }) => {
+							sent.push(text);
+							return { success: true, messageId: 1 };
+						},
+					}),
+			});
+			await vi.advanceTimersByTimeAsync(30 * 60_000);
+			await chatTurn;
+
+			expect({ ok: (await run).ok, sent }).toEqual({ ok: expected.ok, sent: [expected.sent] });
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	it("fails cleanly when home delivery is requested without a stored home target", async () => {

@@ -32,7 +32,6 @@ import type {
 	TelclaudeMcpAuthorityStamp,
 	TelclaudeMcpBridgeDependencies,
 	TelclaudeMcpOutboundExecuteRequest,
-	TelclaudeMcpProviderExecuteWriteRequest,
 } from "./bridge.js";
 import type {
 	TelclaudeMcpBrowserWriteSideEffectRecord,
@@ -99,10 +98,33 @@ export type TelclaudeMcpBrowserWriteExecuteResult =
 			readonly record?: TelclaudeMcpSideEffectRecord;
 	  };
 
+type TelclaudeMcpExecuteAuthority = Pick<
+	TelclaudeMcpAuthorityStamp,
+	"actorId" | "profileId" | "domain" | "turnConversationRef"
+>;
+
+type TelclaudeMcpProviderWriteExecuteRequest = TelclaudeMcpExecuteAuthority & {
+	readonly actionRef: string;
+	readonly providerScopes: readonly string[];
+};
+
+export type TelclaudeMcpProviderWriteExecuteResult =
+	| TelclaudeMcpSideEffectAuthorizeResult
+	| {
+			readonly ok: false;
+			readonly code: string;
+			readonly reason: string;
+			readonly retryable: boolean;
+			readonly record?: TelclaudeMcpSideEffectRecord;
+	  };
+
 export type TelclaudeMcpLedgerExecuteDependencies = Pick<
 	TelclaudeMcpBridgeDependencies,
-	"providerExecuteWrite" | "outboundExecute" | "browseActExecute"
+	"outboundExecute" | "browseActExecute"
 > & {
+	providerExecuteWrite(
+		request: TelclaudeMcpProviderWriteExecuteRequest,
+	): Promise<TelclaudeMcpProviderWriteExecuteResult>;
 	/**
 	 * Execute a confirmed browser write (S3) by ledger ref. This is the concrete
 	 * name the committed ledger/tests use; `browseActExecute` is the bridge-facing
@@ -269,10 +291,10 @@ export function createTelclaudeMcpLedgerExecuteDependencies(
 				options.providerApprovalTokenIssuer,
 			);
 			if (!executed.ok) {
-				// Provider sidecar failures are retryable by design: release the claim back
-				// to `prepared` rather than failing terminally (browser-write differs), and
-				// report the released (prepared) record on the failure.
-				return releaseAndReport(options.ledger, request.actionRef, executed);
+				const failure = terminalFailure(executed.code, executed.reason, providerRecord);
+				if (!executed.sent) return releaseAndReport(options.ledger, request.actionRef, failure);
+				options.ledger.markFailed(request.actionRef, `${executed.code}: ${executed.reason}`);
+				return { ...failure, record: options.ledger.get(request.actionRef) ?? providerRecord };
 			}
 			const markedExecuted = await options.ledger.markExecuted(request.actionRef, approvalId);
 			if (markedExecuted.ok) {
@@ -645,7 +667,7 @@ function browserWriteActiveSessionRef(request: TelclaudeMcpBrowserWriteExecuteRe
 async function providerLedgerEffectRecord(
 	ledger: TelclaudeMcpSideEffectLedger,
 	ref: string,
-	request: TelclaudeMcpProviderExecuteWriteRequest,
+	request: TelclaudeMcpProviderWriteExecuteRequest,
 	nowMs: number,
 	resolveAuthorizedInboundTurn: TelclaudeMcpInboundTurnAuthorityResolver | undefined,
 ): Promise<
@@ -756,7 +778,7 @@ function scheduledOutboundLedgerEffectRecord(
 
 async function liveTurnAuthorityFailure(
 	record: TelclaudeMcpSideEffectRecord,
-	request: TelclaudeMcpAuthorityStamp,
+	request: TelclaudeMcpExecuteAuthority,
 	nowMs: number,
 	resolveAuthorizedInboundTurn: TelclaudeMcpInboundTurnAuthorityResolver | undefined,
 ): Promise<TelclaudeMcpSideEffectTerminalFailure | null> {
@@ -916,6 +938,20 @@ function terminalFailureBeforeApproval(
 	}
 	if (record.status === "revoked") {
 		return terminalFailure("effect_revoked", "side effect was revoked", record);
+	}
+	if (record.status === "failed") {
+		return terminalFailure(
+			"effect_failed",
+			`side effect failed: ${record.failReason ?? "no reason recorded"}`,
+			record,
+		);
+	}
+	if (record.status === "executing") {
+		return terminalFailure(
+			"effect_execution_in_flight",
+			"side effect execution is already in flight for this ref",
+			record,
+		);
 	}
 	if (record.expiresAtMs < nowMs) {
 		return terminalFailure("effect_expired", "side effect approval window expired", record);
@@ -1242,22 +1278,37 @@ function deliveryReceiptSucceeded(status: string): boolean {
 	return status === "sent" || status === "delivered" || status === "read";
 }
 
+/** Error codes with which a provider says that it stopped before it did the action. */
+const PROVIDER_REFUSAL_CODES: ReadonlySet<string> = new Set([
+	"approval_required",
+	"auth_required",
+	"credentials_missing",
+	"session_expired",
+]);
+
+type ProviderSidecarResult =
+	| { readonly ok: true }
+	| {
+			readonly ok: false;
+			readonly sent: boolean;
+			readonly code: string;
+			readonly reason: string;
+	  };
+
 async function executeProviderSidecar(
 	providerProxy: ProviderProxy,
 	record: TelclaudeMcpProviderSideEffectRecord,
 	approvalTokenIssuer: TelclaudeMcpProviderSidecarApprovalTokenIssuer | undefined,
-): Promise<TelclaudeMcpSideEffectAuthorizeResult> {
-	if (record.kind !== "provider") {
-		return terminalFailureForRecord("effect_kind_mismatch", "side effect kind mismatch", record);
-	}
+): Promise<ProviderSidecarResult> {
 	const body = providerFetchBody(record);
 	const providerActorId = record.providerActorId ?? record.actorId;
 	if (!approvalTokenIssuer) {
-		return terminalFailureForRecord(
-			"provider_approval_token_issuer_missing",
-			"provider sidecar approval token issuer is not configured",
-			record,
-		);
+		return {
+			ok: false,
+			sent: false,
+			code: "provider_approval_token_issuer_missing",
+			reason: "provider sidecar approval token issuer is not configured",
+		};
 	}
 	let sidecarApprovalToken: string;
 	try {
@@ -1272,11 +1323,12 @@ async function executeProviderSidecar(
 			approvalNonce: record.approvalRequestId,
 		});
 	} catch (error) {
-		return terminalFailureForRecord(
-			"provider_approval_token_mint_failed",
-			redactSecrets(error instanceof Error ? error.message : String(error)),
-			record,
-		);
+		return {
+			ok: false,
+			sent: false,
+			code: "provider_approval_token_mint_failed",
+			reason: redactSecrets(error instanceof Error ? error.message : String(error)),
+		};
 	}
 	let response: ProviderProxyResponse;
 	try {
@@ -1290,20 +1342,29 @@ async function executeProviderSidecar(
 			approvalMode: "preapproved-ledger",
 		});
 	} catch (error) {
-		return terminalFailureForRecord(
-			"provider_execute_failed",
-			redactSecrets(error instanceof Error ? error.message : String(error)),
-			record,
-		);
+		return providerResultUnknown(error instanceof Error ? error.message : String(error));
 	}
-	if (response.status === "error") {
-		return terminalFailureForRecord(
-			response.errorCode ? `provider_${response.errorCode}` : "provider_execute_failed",
-			redactSecrets(response.error || "provider execute failed"),
-			record,
-		);
+	if (response.status === "ok") return { ok: true };
+	if (response.errorCode && PROVIDER_REFUSAL_CODES.has(response.errorCode)) {
+		return {
+			ok: false,
+			sent: true,
+			code: `provider_${response.errorCode}`,
+			reason: redactSecrets(response.error || "provider refused the action"),
+		};
 	}
-	return { ok: true, record };
+	return providerResultUnknown(
+		[response.errorCode, response.error].filter(Boolean).join(": ") || "provider execute failed",
+	);
+}
+
+function providerResultUnknown(detail: string): ProviderSidecarResult {
+	return {
+		ok: false,
+		sent: true,
+		code: "provider_result_unknown",
+		reason: `the provider may have done this action; check it before you prepare it again (${redactSecrets(detail)})`,
+	};
 }
 
 function providerFetchBody(record: TelclaudeMcpProviderSideEffectRecord): {
@@ -1324,7 +1385,7 @@ function providerFetchBody(record: TelclaudeMcpProviderSideEffectRecord): {
 
 function sameAuthority(
 	record: TelclaudeMcpSideEffectRecord,
-	request: TelclaudeMcpAuthorityStamp,
+	request: TelclaudeMcpExecuteAuthority,
 ): boolean {
 	return (
 		record.actorId === request.actorId &&
@@ -1335,7 +1396,7 @@ function sameAuthority(
 
 function sameProviderScope(
 	record: TelclaudeMcpSideEffectRecord,
-	request: TelclaudeMcpProviderExecuteWriteRequest | TelclaudeMcpOutboundExecuteRequest,
+	request: TelclaudeMcpProviderWriteExecuteRequest | TelclaudeMcpOutboundExecuteRequest,
 ): boolean {
 	if (record.kind !== "provider") return true;
 	return (
@@ -1380,10 +1441,9 @@ function terminalFailureForRecord(
 }
 
 /**
- * Provider/outbound only: a sidecar/delivery failure after the single-flight claim is
- * retryable by design, so revert `executing -> prepared` and report the released
- * (prepared) record on the failure. Browser-write never uses this — its post-claim
- * failures are terminal (`markFailed`) because the commit is irreversible.
+ * For an outbound delivery failure, or a provider write that was not sent: revert
+ * `executing -> prepared` and report the released record on the failure. A provider
+ * write that was sent, and a browser write, end as `failed` instead.
  */
 function releaseAndReport<T extends Extract<TelclaudeMcpSideEffectAuthorizeResult, { ok: false }>>(
 	ledger: TelclaudeMcpSideEffectLedger,
