@@ -30,7 +30,6 @@ import {
 	getMediaTypeFromMessage,
 	getMimeTypeFromMessage,
 	type TelegramInboundMessage,
-	type TelegramListenerCloseReason,
 	type TelegramMediaPayload,
 } from "./types.js";
 
@@ -62,7 +61,6 @@ export type InboxMonitorOptions = {
 
 export type InboxMonitorHandle = {
 	close: () => Promise<void>;
-	onClose: Promise<TelegramListenerCloseReason>;
 };
 
 const ZERO_WIDTH_CHARS_REGEX = /\u200B|\u200C|\u200D|\uFEFF/gu;
@@ -115,11 +113,6 @@ export async function monitorTelegramInbox(
 	const pairingDefaultTier: PermissionTier = pairing?.defaultTier ?? "READ_ONLY";
 	const logger = getChildLogger({ module: "telegram-inbound" });
 	const seen = new Set<string>();
-
-	let onCloseResolve: ((reason: TelegramListenerCloseReason) => void) | null = null;
-	const onClose = new Promise<TelegramListenerCloseReason>((resolve) => {
-		onCloseResolve = resolve;
-	});
 
 	const botIdStr = chatIdToString(botInfo.id);
 	const botUsername = botInfo.username?.toLowerCase();
@@ -675,8 +668,6 @@ export async function monitorTelegramInbox(
 	return {
 		close: async () => {
 			await bot.stop();
-			onCloseResolve?.({ isTokenRevoked: false });
 		},
-		onClose,
 	};
 }

@@ -22,13 +22,15 @@ export async function createTelegramBot(options: TelegramBotOptions): Promise<Te
 
 	const bot = new Bot(options.token);
 
-	// Auto-retry on rate limits (429) and network errors
-	bot.api.config.use(
-		autoRetry({
-			maxRetryAttempts: 5,
-			maxDelaySeconds: 60,
-			rethrowInternalServerErrors: false,
-		}),
+	// Auto-retry on rate limits (429) and network errors. Not for getUpdates: autoRetry doubles
+	// its wait up to 1 h, so polling would stay asleep long after an outage. The runner retries it.
+	const retry = autoRetry({
+		maxRetryAttempts: 5,
+		maxDelaySeconds: 60,
+		rethrowInternalServerErrors: false,
+	});
+	bot.api.config.use((prev, method, payload, signal) =>
+		method === "getUpdates" ? prev(method, payload, signal) : retry(prev, method, payload, signal),
 	);
 
 	// Error handling

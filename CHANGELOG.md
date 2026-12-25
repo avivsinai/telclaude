@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `telclaude providers` and the Telegram provider wizard name the host to add to `TELCLAUDE_INTERNAL_HOSTS`. The docs no longer say that the firewall opens by itself for a new provider.
 - Security: env files and private config are excluded from the Docker build context in every folder, not only at the root.
 - Removed `/update deploy`: main deploys by itself after its checks pass. `/update` still shows the status.
+- Telegram: the bot polls again by itself after a 409 (second poller on the same token) and, when it was already connected, within about 5 s of the end of a network outage. Before, one 409 stopped polling until a restart, and an outage could add up to 1 h of silence. A revoked token (401) now stops the relay instead of leaving it up without polling.
 
 ## [0.11.0] - 2026-12-21
 ### Changed
