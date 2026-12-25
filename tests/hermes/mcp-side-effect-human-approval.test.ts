@@ -831,6 +831,15 @@ describe("Hermes MCP side-effect human approvals", () => {
 		},
 	);
 
+	it("leaves an approved provider write without a chat turn to the agent", async () => {
+		const live = await approvedWriteHarness({ withoutTurn: true });
+
+		const approved = await live.approve();
+		expect(approved).toMatchObject({ ok: true });
+		expect(approved).not.toHaveProperty("execution");
+		expect(live.providerProxy).not.toHaveBeenCalled();
+	});
+
 	it("fails live provider approval closed until the /approve path supplies fresh step-up metadata", async () => {
 		const ledger = createTelclaudeMcpSideEffectLedger({
 			nowMs: () => 100_000,
@@ -1309,6 +1318,7 @@ describe("Hermes MCP side-effect human approvals", () => {
 			readonly providerProxy?: () => Promise<ProviderProxyResponse>;
 			readonly turnAuthorized?: boolean;
 			readonly turnBlocked?: boolean;
+			readonly withoutTurn?: boolean;
 		} = {},
 	) {
 		const ledger = createTelclaudeMcpSideEffectLedger({
@@ -1321,7 +1331,7 @@ describe("Hermes MCP side-effect human approvals", () => {
 				nowSeconds: () => 100,
 			}),
 		});
-		const turnConversationRef = `turn_${"a".repeat(32)}`;
+		const turnConversationRef = options.withoutTurn ? undefined : `turn_${"a".repeat(32)}`;
 		const record = ledger.prepare(
 			providerPrepareInput({ approverActorId: "telegram:111", turnConversationRef }),
 		);

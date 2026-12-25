@@ -104,8 +104,8 @@ export type TelclaudeLiveMcpRelayHttpServer = {
 		context?: TelclaudeLiveMcpConnectionContext | null,
 	): Promise<TelclaudeLiveMcpJsonRpcResponse>;
 	/**
-	 * Runs a provider write that a human approved, without the agent. It takes only the
-	 * ledger ref and passes every check of tc_provider_execute_write.
+	 * Runs a provider write that a human approved, without the agent. The request comes from
+	 * the ledger record, so the live checks are the turn, expiry, approval token and claim.
 	 */
 	executeApprovedProviderWrite(actionRef: string): Promise<TelclaudeMcpProviderWriteExecuteResult>;
 };

@@ -41,7 +41,7 @@ export const TELCLAUDE_MCP_TOOL_DEFINITIONS: readonly TelclaudeMcpToolDefinition
 		name: "tc_provider_prepare_write",
 		description:
 			"Prepare a provider write through the signed Telclaude side-effect ledger before human approval. " +
-			"When a human approves it with /approve, the relay runs it at once and tells the approver the result.",
+			"In a chat turn, the relay runs it at once when a human sends /approve, and tells the approver the result.",
 		inputSchema: objectSchema(
 			{
 				providerId: NonEmptyStringSchema,

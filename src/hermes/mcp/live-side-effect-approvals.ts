@@ -4,6 +4,7 @@ import {
 	type PendingApproval,
 	peekPendingApprovalByNonce,
 } from "../../security/approvals.js";
+import { redactSecrets } from "../../security/output-filter.js";
 import type { StepUpVerificationMetadata } from "../../security/totp-session.js";
 import type { TelclaudeMcpProviderWriteExecuteResult } from "./ledger-execute.js";
 import {
@@ -154,20 +155,34 @@ export async function consumeTelclaudeLiveMcpSideEffectApproval(
 		approvalId: consumed.approvalId,
 	} as const;
 	const { ledger, executeApprovedProviderWrite } = activeBinding;
-	if (record.kind !== "provider" || !executeApprovedProviderWrite) return approved;
-	const result = await executeApprovedProviderWrite(actionRef);
+	// Without a turn there is no live authority to check, so only the agent can execute.
+	if (record.kind !== "provider" || !record.turnConversationRef || !executeApprovedProviderWrite) {
+		return approved;
+	}
+	const result = await executeApprovedProviderWrite(actionRef).catch((error: unknown) => ({
+		ok: false as const,
+		code: "relay_execution_failed",
+		reason: redactSecrets(error instanceof Error ? error.message : String(error)),
+		retryable: false,
+	}));
 	const execution = approvalExecution(result, ledger.get(actionRef));
 	logger.info(
 		{
 			actionRef,
 			approvalId: consumed.approvalId,
 			outcome: execution.outcome,
-			...(result.ok ? {} : { code: result.code }),
+			...(result.ok ? {} : { code: result.code, reason: result.reason }),
 		},
 		"relay executed an approved provider write",
 	);
 	return { ...approved, execution };
 }
+
+const AGENT_EXECUTED_FIRST_CODES = new Set([
+	"approval_replayed",
+	"approval_token_unavailable",
+	"effect_execution_in_flight",
+]);
 
 /** The agent can win the race for the same write, so the outcome comes from the ledger record. */
 function approvalExecution(
@@ -177,17 +192,16 @@ function approvalExecution(
 	if (result.ok || record?.status === "executed") {
 		return { outcome: "done", message: "Approved. The action is done." };
 	}
-	if (
-		record?.status === "executing" ||
-		result.code === "approval_replayed" ||
-		result.code === "approval_token_unavailable"
-	) {
+	if (record?.status !== "failed" && AGENT_EXECUTED_FIRST_CODES.has(result.code)) {
 		return {
 			outcome: "running",
 			message: "Approved. The agent used this approval first; its result is not known yet.",
 		};
 	}
-	if (record?.status === "failed" && record.failReason?.startsWith("provider_result_unknown")) {
+	if (
+		record?.status === "executing" ||
+		(record?.status === "failed" && record.failReason?.startsWith("provider_result_unknown"))
+	) {
 		return {
 			outcome: "unknown",
 			message:
