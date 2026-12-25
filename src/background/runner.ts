@@ -14,11 +14,15 @@
  * hard timeout ~10s past the soft timeout to prevent leaks.
  *
  * Cancellation coherency:
- *   - `cancelJob()` flips the status to `cancelled` immediately, but cannot
- *     forcibly stop a running executor. The runner checks the job status right
- *     before completion and discards the terminal transition if the job was
- *     cancelled meanwhile (see `completeJob` — it only transitions from
- *     `running`, so cancellation "wins").
+ *   - `cancelJob()` flips the status to `cancelled` immediately, in any
+ *     process. The next tick aborts the signal of each running job whose row is
+ *     no longer `running`. The runner checks the job status right before
+ *     completion and discards the terminal transition if the job was cancelled
+ *     meanwhile (see `completeJob` — it only transitions from `running`, so
+ *     cancellation "wins").
+ *
+ * When the relay exits, the processes of the running jobs end with it. Their
+ * rows stay `running`, so the next start reports them as interrupted.
  */
 
 import { spawn } from "node:child_process";
@@ -26,6 +30,7 @@ import { codexWorkUnitExecutor } from "../agent-runtime/codex-work-unit.js";
 import { getChildLogger } from "../logging.js";
 import { cronRunExecutor } from "./cron-run-executor.js";
 import { claimQueuedJobs, completeJob, getJob } from "./jobs.js";
+import { endProcessGroupOnAbort } from "./process-group.js";
 import type { BackgroundJob, BackgroundJobPayload, BackgroundJobResult } from "./types.js";
 
 const logger = getChildLogger({ module: "background-runner" });
@@ -57,6 +62,9 @@ const GRACE_MS = 10_000;
 const DEFAULT_COMMAND_TIMEOUT_MS = 30 * 60 * 1000; // 30 min — matches heartbeat ceiling.
 const MAX_OUTPUT_CHARS = 8_000;
 
+/** The jobs that this process runs. They outlive a runner: a Telegram reconnect starts a new one. */
+const inFlight = new Map<string, AbortController>();
+
 export function truncateOutput(value: string, limit = MAX_OUTPUT_CHARS): string {
 	if (value.length <= limit) return value;
 	const head = value.slice(0, limit);
@@ -79,7 +87,6 @@ export async function defaultCommandExecutor(
 	}
 	const payload = job.payload;
 	const cwd = payload.cwd ?? process.cwd();
-	const timeoutMs = payload.timeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS;
 
 	let child: ReturnType<typeof spawn>;
 	try {
@@ -87,6 +94,7 @@ export async function defaultCommandExecutor(
 			cwd,
 			env: process.env,
 			stdio: ["ignore", "pipe", "pipe"],
+			detached: true,
 		});
 	} catch (err) {
 		return { ok: false, error: `Failed to spawn: ${String(err)}` };
@@ -111,33 +119,7 @@ export async function defaultCommandExecutor(
 		}
 	});
 
-	const onAbort = (): void => {
-		try {
-			if (!child.killed) {
-				child.kill("SIGTERM");
-				// Hard kill after grace.
-				setTimeout(() => {
-					if (!child.killed) {
-						try {
-							child.kill("SIGKILL");
-						} catch {}
-					}
-				}, 5_000).unref();
-			}
-		} catch (err) {
-			logger.warn({ jobId: job.id, error: String(err) }, "failed to kill background process");
-		}
-	};
-	if (signal.aborted) {
-		onAbort();
-	} else {
-		signal.addEventListener("abort", onAbort, { once: true });
-	}
-
-	const timer = setTimeout(() => {
-		onAbort();
-	}, timeoutMs);
-	timer.unref?.();
+	endProcessGroupOnAbort(child, signal);
 
 	const exit: Promise<{
 		code: number | null;
@@ -153,8 +135,6 @@ export async function defaultCommandExecutor(
 	});
 
 	const { code, signalName, spawnError } = await exit;
-	clearTimeout(timer);
-	signal.removeEventListener?.("abort", onAbort);
 
 	const stdout = truncateOutput(Buffer.concat(stdoutChunks).toString("utf8"));
 	const stderr = truncateOutput(Buffer.concat(stderrChunks).toString("utf8"));
@@ -259,13 +239,10 @@ export type RunnerOptions = {
 	defaultTimeoutMs?: number;
 };
 
-async function runSingleJob(
-	job: BackgroundJob,
-	options: RunnerOptions,
-	inFlight: Set<string>,
-): Promise<void> {
+async function runSingleJob(job: BackgroundJob, options: RunnerOptions): Promise<void> {
 	const executor = resolveExecutor(job.payload, options.executors);
 	const controller = new AbortController();
+	inFlight.set(job.id, controller);
 	const softTimeoutMs =
 		job.payload.kind === "command" && job.payload.timeoutMs
 			? job.payload.timeoutMs
@@ -333,7 +310,6 @@ async function runSingleJob(
 export function startBackgroundRunner(options: RunnerOptions = {}): BackgroundRunnerHandle {
 	const pollIntervalMs = Math.max(500, options.pollIntervalMs ?? 2_000);
 	const maxJobsPerTick = Math.max(1, options.maxJobsPerTick ?? 4);
-	const inFlight = new Set<string>();
 	let running = false;
 	let stopped = false;
 
@@ -341,15 +317,17 @@ export function startBackgroundRunner(options: RunnerOptions = {}): BackgroundRu
 		if (running || stopped) return;
 		running = true;
 		try {
+			for (const [jobId, controller] of inFlight) {
+				if (getJob(jobId)?.status !== "running") controller.abort(new Error("Cancelled"));
+			}
 			if (inFlight.size >= maxJobsPerTick) {
 				return;
 			}
 			const capacity = maxJobsPerTick - inFlight.size;
 			const claimed = claimQueuedJobs(Date.now(), capacity);
 			for (const job of claimed) {
-				inFlight.add(job.id);
 				// Fire-and-forget; `runSingleJob` manages its own finally.
-				void runSingleJob(job, options, inFlight).catch((err) => {
+				void runSingleJob(job, options).catch((err) => {
 					logger.error({ jobId: job.id, error: String(err) }, "background job dispatch threw");
 				});
 			}
