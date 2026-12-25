@@ -3585,17 +3585,23 @@ printf '%s\\n' 'HERMES_OK_DOCKEREXEC'
 		const originalRelayPublicKey = process.env.OPERATOR_RPC_RELAY_PUBLIC_KEY;
 		process.env.OPERATOR_RPC_RELAY_PRIVATE_KEY = cliHeadlessRelaySigningKeys.privateKey;
 		process.env.OPERATOR_RPC_RELAY_PUBLIC_KEY = cliHeadlessRelaySigningKeys.publicKey;
-		const proofObservedAt = new Date(Date.now() + 12_000).toISOString();
+		// Hermes calls the relay while it runs, so the fake Hermes signs the proof when it starts.
+		const signProofPath = path.join(tempDir, "sign-proof.mts");
 		fs.writeFileSync(
-			proofPath,
-			`${JSON.stringify(
+			signProofPath,
+			`import fs from "node:fs";
+import { signOpenAiCodexRelayProof } from ${JSON.stringify(path.resolve("src/relay/openai-codex-relay-proof.ts"))};
+process.env.OPERATOR_RPC_RELAY_PRIVATE_KEY = ${JSON.stringify(cliHeadlessRelaySigningKeys.privateKey)};
+const fields = ${JSON.stringify(
 				cliHeadlessRelayProof({
 					requestId: "codex-proof-docker-exec",
 					model: "gpt-5.5",
 					proofTokenSha256: openAiCodexRelayProofTokenSha256("HERMES_OK_DOCKEREXEC"),
-					observedAt: proofObservedAt,
 				}),
-			)}\n`,
+			)};
+const proof = signOpenAiCodexRelayProof({ ...fields, observedAt: new Date().toISOString() });
+fs.writeFileSync(${JSON.stringify(proofPath)}, JSON.stringify(proof));
+`,
 		);
 		const dockerBin = writeExecutable(
 			tempDir,
@@ -3626,12 +3632,11 @@ case "$*" in
   exit 0
   ;;
 *"relay-proof/latest"*)
-  sleep 2
   cat "${proofPath}"
   exit 0
   ;;
 *"/opt/hermes/hermes"*)
-  sleep 16
+  "${path.resolve("node_modules/.bin/tsx")}" "${signProofPath}" || exit 1
   printf '%s\\n' 'HERMES_OK_DOCKEREXEC'
   exit 0
   ;;
