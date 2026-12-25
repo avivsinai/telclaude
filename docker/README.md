@@ -436,7 +436,7 @@ as advisory readiness without failing a minimal deployment.
 | `TELCLAUDE_HERMES_INFERENCE_MODEL` | No | Hermes inference model; when unset the entrypoint defaults it from the upstream mode (`local-qwen4` for the fleet gateway, `gpt-5.5` for the `chatgpt` opt-in) |
 | `TELCLAUDE_HERMES_LIVE_MCP_ENABLED` | No | Enable the relay live MCP bridge (default `0`) |
 | `TELCLAUDE_HERMES_RELAY_IP` / `TELCLAUDE_HERMES_SOCIAL_RELAY_IP` | No | Override the relay IP on the private/social networks (defaults `172.30.92.10` / `172.30.93.10`) |
-| `TELCLAUDE_HERMES_CONTAINED_IP` / `TELCLAUDE_HERMES_SOCIAL_IP` | No | Override private/social runtime IPs (defaults `172.30.92.11` / `172.30.93.11`) |
+| `TELCLAUDE_HERMES_CONTAINED_IP` / `TELCLAUDE_HERMES_SOCIAL_IP` | No | Override private/social runtime IPs (defaults `172.30.92.11` / `172.30.93.11`). The relay binds the authority of a turn to these addresses, so list the same ones in `TELCLAUDE_HERMES_LIVE_MCP_ALLOWED_PEERS` |
 | `TELCLAUDE_HERMES_RELAY_SUBNET` / `TELCLAUDE_HERMES_SOCIAL_RELAY_SUBNET` | No | Override the private/social internal network CIDRs (defaults `172.30.92.0/24` / `172.30.93.0/24`) |
 | `TELCLAUDE_HERMES_LIVE_MCP_ADDITIONAL_BINDS` | No | Extra relay live-MCP binds as `host@network` (default social bind `172.30.93.10@telclaude-hermes-social`) |
 

@@ -434,6 +434,31 @@ describe("HermesApiRuntimeAdapter", () => {
 		expect(calls.map((call) => call.url)).toContain("http://hermes.local/v1/runs/run-1/stop");
 	});
 
+	it("stops the Hermes run when its event stream breaks before the run ends", async () => {
+		const urls: string[] = [];
+		const adapter = new HermesApiRuntimeAdapter({
+			baseUrl: "http://hermes.local",
+			apiKey: "api-key",
+			fetch: async (url) => {
+				urls.push(url);
+				if (url.endsWith("/v1/runs")) return jsonResponse({ run_id: "run-1" }, 202);
+				if (url.endsWith("/events")) {
+					return streamingResponse([
+						() => {
+							throw new Error("connection reset");
+						},
+					]);
+				}
+				return jsonResponse({ stopped: true }, 200);
+			},
+		});
+
+		const events = await collect(adapter.run(baseRequest()));
+
+		expect(events.at(-1)).toMatchObject({ success: false, error: "connection reset" });
+		expect(urls).toContain("http://hermes.local/v1/runs/run-1/stop");
+	});
+
 	it("keeps concurrent runs isolated by run_id and session_id", async () => {
 		const startBodies: unknown[] = [];
 		const adapter = new HermesApiRuntimeAdapter({

@@ -30,6 +30,7 @@ import {
 } from "./whatsapp-inbound-cl1.js";
 import {
 	dispatchWhatsAppInboundToHermes,
+	WHATSAPP_INBOUND_TURN_NOT_STARTED,
 	type WhatsAppInboundDispatchInput,
 	type WhatsAppInboundDispatchResult,
 } from "./whatsapp-inbound-dispatcher.js";
@@ -61,6 +62,8 @@ const TURN_FAILED_NOTICE = {
 	household:
 		"הייתה תקלה ולא הצלחתי לסיים את הטיפול בהודעה. ייתכן שחלק מהבקשה כבר בוצע. כדאי לבדוק לפני ששולחים אותה שוב.",
 } as const;
+const TURN_NOT_STARTED_HOUSEHOLD_NOTICE =
+	"ההודעה הזאת לא טופלה ושום דבר לא בוצע. כדאי לשלוח אותה שוב בעוד כמה דקות.";
 const CONTENT_UNDELIVERED_NOTICE = {
 	private:
 		"I could not read what you sent, so this message was not handled. Files must be smaller than 22 MB. Please send it again, or write it as text.",
@@ -364,7 +367,14 @@ function scheduleWhatsAppInboundDispatch(
 			});
 			if (!dispatch.ok) {
 				logWhatsAppInboundRelayOutcome(logger, { kind: "failed", code: dispatch.code });
-				await sendTurnFailedNotice(input);
+				if (dispatch.code === WHATSAPP_INBOUND_TURN_NOT_STARTED) {
+					await sendNotice(input, {
+						private: dispatch.reason,
+						household: TURN_NOT_STARTED_HOUSEHOLD_NOTICE,
+					});
+				} else {
+					await sendTurnFailedNotice(input);
+				}
 				return;
 			}
 			logWhatsAppInboundRelayOutcome(logger, {

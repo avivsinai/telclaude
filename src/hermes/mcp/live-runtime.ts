@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import net from "node:net";
 import type { OutboundDeliveryDispatcher } from "../../relay/outbound-delivery-dispatcher.js";
 import type { WhatsAppHouseholdReplyBindingResolver } from "../../relay/whatsapp-household-bindings.js";
+import { DEFAULT_HERMES_CONTAINED_IP, DEFAULT_HERMES_SOCIAL_IP } from "../runtime-network.js";
 import type {
 	TelclaudeMcpAuthorityConnection,
 	TelclaudeMcpAuthorityRegistry,
@@ -53,6 +54,10 @@ export type TelclaudeLiveMcpRuntimeConfig = {
 	readonly networkName: string;
 	readonly additionalBinds?: readonly TelclaudeLiveMcpBindConfig[];
 	readonly allowedPeerAddresses?: readonly string[];
+	/** Address of the private Hermes container. */
+	readonly containedPeerAddress?: string;
+	/** Address of the social Hermes container. */
+	readonly socialPeerAddress?: string;
 	readonly runtimeTransportToken?: string;
 };
 
@@ -71,9 +76,7 @@ export type TelclaudeLiveMcpRuntime = {
 		input: TelclaudeLiveMcpRuntimeProbeTokenInput,
 	): TelclaudeLiveMcpProbeTokenBundle;
 	activateRuntimeAuthority(
-		input: Omit<TelclaudeLiveMcpRuntimeAuthorityActivationInput, "peerAddress"> & {
-			readonly peerAddress?: string;
-		},
+		input: Omit<TelclaudeLiveMcpRuntimeAuthorityActivationInput, "peerAddress">,
 	): TelclaudeLiveMcpRuntimeAuthorityActivation;
 	revokeRuntimeAuthority(id: string, reason?: string, nowMs?: number): boolean;
 	openCanaryWindow(input?: TelclaudeLiveMcpCanaryWindowInput): TelclaudeLiveMcpCanaryWindow;
@@ -208,6 +211,8 @@ export function readTelclaudeLiveMcpRuntimeConfig(
 		),
 		additionalBinds: parseAdditionalBinds(env.TELCLAUDE_HERMES_LIVE_MCP_ADDITIONAL_BINDS),
 		allowedPeerAddresses: parsePeerAllowlist(env.TELCLAUDE_HERMES_LIVE_MCP_ALLOWED_PEERS),
+		containedPeerAddress: env.TELCLAUDE_HERMES_CONTAINED_IP?.trim() || undefined,
+		socialPeerAddress: env.TELCLAUDE_HERMES_SOCIAL_IP?.trim() || undefined,
 		runtimeTransportToken: requiredLiveMcpRelayToken(env.TELCLAUDE_HERMES_MCP_RELAY_TOKEN),
 	};
 	assertLiveMcpRuntimeConfig(config);
@@ -337,7 +342,7 @@ export async function startTelclaudeLiveMcpRuntime(
 				connection,
 				nowMs,
 				ttlMs,
-				peerAddress: singleAllowedPeerAddress(options.config.allowedPeerAddresses),
+				peerAddress: runtimePeerAddress(authority.domain, options.config),
 			});
 			return {
 				activationId: activation.id,
@@ -387,10 +392,15 @@ export async function startTelclaudeLiveMcpRuntime(
 		issueProbeTokenBundle,
 		activateRuntimeAuthority(input) {
 			if (stopped) throw new Error("live MCP runtime is stopped");
+			const resolved = registry.resolve({
+				handle: input.authorityHandle,
+				connection: input.connection,
+				nowMs: input.nowMs ?? options.nowMs?.(),
+			});
+			if (!resolved.ok) throw new Error("live MCP runtime authority is not registered");
 			return resolver.activateRuntimeAuthority({
 				...input,
-				peerAddress:
-					input.peerAddress ?? singleAllowedPeerAddress(options.config.allowedPeerAddresses),
+				peerAddress: runtimePeerAddress(resolved.authority.domain, options.config),
 			});
 		},
 		revokeRuntimeAuthority(id, reason, nowMs) {
@@ -603,8 +613,25 @@ function normalizeHostAddress(host: string): string {
 	return normalizePeerAddress(host.trim().replace(/^\[(.*)\]$/, "$1"));
 }
 
-function singleAllowedPeerAddress(values: readonly string[] | undefined): string | undefined {
-	return values?.length === 1 ? values[0] : undefined;
+/** The container that runs the turns of a domain. Without an allowlist the server is loopback-only. */
+function runtimePeerAddress(
+	domain: TelclaudeMcpAuthority["domain"],
+	config: TelclaudeLiveMcpRuntimeConfig,
+): string | undefined {
+	const allowed = config.allowedPeerAddresses;
+	if (!allowed?.length) return undefined;
+	const social = normalizePeerAddress(config.socialPeerAddress ?? DEFAULT_HERMES_SOCIAL_IP);
+	const contained = normalizePeerAddress(
+		config.containedPeerAddress ??
+			(allowed.length === 1 ? allowed[0] : undefined) ??
+			DEFAULT_HERMES_CONTAINED_IP,
+	);
+	if (contained === social) {
+		throw new Error("live MCP runtime cannot tell the private and social Hermes containers apart");
+	}
+	if (domain === "social") return social;
+	if (domain === "private" || domain === "household") return contained;
+	throw new Error(`live MCP runtime has no Hermes container for the ${domain} domain`);
 }
 
 function normalizePeerAddress(value: string): string {
