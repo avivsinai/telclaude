@@ -346,7 +346,7 @@ lookup_addresses() {
     if [ ${#ADDRESSES[@]} -eq 0 ]; then
         ALL_RESOLVED=0
         while read -r last_name ip; do
-            if [ "$last_name" = "$name" ]; then
+            if [ "$last_name" = "$name" ] && [[ "$ip" =~ ^$IPV4_PATTERN$ ]]; then
                 ADDRESSES+=("$ip")
             fi
         done <<< "$LAST_ADDRESSES"

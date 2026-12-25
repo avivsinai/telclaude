@@ -150,7 +150,8 @@ describe("docker firewall scripts", { timeout: 20_000 }, () => {
 	it("retries soon after a start without DNS, then goes back to the hourly refresh", () => {
 		setDns([]);
 		setDomains(["api.telegram.org"]);
-		run("init-firewall.sh");
+		expect(run("init-firewall.sh").status).toBe(0);
+		expect(fs.existsSync(file("run/firewall-active"))).toBe(true);
 		fs.writeFileSync(file("sleeps"), "");
 		setDns(["telclaude 172.18.0.2", "api.telegram.org 149.154.166.110"], "dns-later");
 
