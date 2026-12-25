@@ -543,8 +543,9 @@ export async function openWhatsAppAuthState(options: {
 	}
 
 	// No database yet: either a migration that failed before the rename
-	// (legacy store still authoritative) or a fresh install. Both start on
-	// multi-file; the fresh case migrates on the next boot once creds exist.
+	// (legacy store still authoritative, starts on multi-file and retries
+	// the migration next boot) or a fresh install, which starts directly on
+	// SQLite.
 	if (decision.kind === "sqlite-fresh") {
 		const sqlite = await api.useSqliteAuthState({ dbPath: layout.dbPath });
 		hardenSqliteFilePermissions(layout);
