@@ -7,6 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- `hermes verify-live` fails the memory and provider checks when the tool call returned an error or no result. Before, a call was enough, so an expired provider login looked healthy.
 - Security: do not quote malformed vault JSON in client errors, request logs or decrypted-entry errors.
 - Daily usage caps hold for the whole UTC day: the 60-second cleanup no longer deletes the day counters.
 - Gmail drafts have the blank line between headers and body, so a body line can no longer be read as a header.
