@@ -14,6 +14,7 @@ import type {
 	WhatsAppIdentityResolution,
 	WhatsAppInboundBridgeEvent,
 } from "./whatsapp-inbound-cl1.js";
+import { WHATSAPP_INBOUND_TURN_NOT_STARTED } from "./whatsapp-inbound-dispatcher.js";
 
 const MEDIA_CHOICE_ATTEMPTS = new Set([
 	"1",
@@ -114,6 +115,15 @@ export function createWhatsAppMediaActionConfirmationInterceptor(options: {
 				config: options.config,
 				profile,
 			});
+			if (!dispatched.ok && dispatched.code === WHATSAPP_INBOUND_TURN_NOT_STARTED) {
+				// Its own delivery ref: a bridge retry during the wait already sent the receipt.
+				return sendTemplate(
+					options.sendControl,
+					identity,
+					"failed",
+					`${receipt.confirmationId}:not-started:${eventHash(event.eventId, event.messageId)}`,
+				);
+			}
 			if (!dispatched.ok) throw new Error("media confirmation action dispatch failed");
 		}
 		return sendTemplate(

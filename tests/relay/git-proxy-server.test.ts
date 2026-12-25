@@ -4,6 +4,7 @@ import type { AddressInfo } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { gzipSync } from "node:zlib";
 
+import { Agent } from "undici";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { mintGitProxyToken } from "../../src/relay/git-proxy-auth.js";
@@ -26,6 +27,23 @@ vi.mock("../../src/services/github-app.js", () => ({
 vi.mock("../../src/logging.js", () => ({
 	getChildLogger: () => loggerMock,
 }));
+
+// LFS actions pair undici 8's pinned-lookup Agent with undici's own fetch,
+// which vi.stubGlobal("fetch") does not intercept. Mock undici's fetch (keeping
+// the real Agent) and delegate to the currently stubbed global fetch so the
+// existing response queueing and call accounting also cover action calls.
+const undiciFetchSpy = vi.hoisted(() => vi.fn());
+
+vi.mock("undici", async (importOriginal) => {
+	const actual = (await importOriginal()) as typeof import("undici");
+	return {
+		...actual,
+		fetch: (...args: Parameters<typeof actual.fetch>) => {
+			undiciFetchSpy(...args);
+			return (globalThis.fetch as unknown as typeof actual.fetch)(...args);
+		},
+	};
+});
 
 const SECRET = "git-proxy-server-test-secret";
 const PEER = "127.0.0.1";
@@ -374,6 +392,7 @@ describe("git proxy server", () => {
 			}),
 		);
 		vi.stubGlobal("fetch", fetchMock);
+		undiciFetchSpy.mockClear();
 
 		server = startGitProxyServer({
 			port: 0,
@@ -853,6 +872,64 @@ describe("git proxy server", () => {
 				}),
 				dispatcher: expect.any(Object),
 			}),
+		);
+	});
+
+	it("pairs the pinned-lookup Agent with undici's fetch for LFS actions", async () => {
+		fetchMock
+			.mockResolvedValueOnce(
+				new Response(
+					JSON.stringify({
+						objects: [
+							{
+								oid: "a".repeat(64),
+								size: 12,
+								actions: {
+									download: {
+										href: "https://1.1.1.1/lfs/download/pairing",
+										expires_in: 900,
+									},
+								},
+							},
+						],
+					}),
+					{ status: 200, headers: { "Content-Type": "application/vnd.git-lfs+json" } },
+				),
+			)
+			.mockResolvedValueOnce(new Response("download-ok", { status: 200 }));
+
+		const token = scopedToken({ allowedRefs: ["refs/heads/codex/*"], deniedRefs: [] });
+		const batchResponse = await request(port, "/github.com/owner/repo.git/info/lfs/objects/batch", {
+			method: "POST",
+			token,
+			headers: { "Content-Type": "application/vnd.git-lfs+json" },
+			body: JSON.stringify({
+				operation: "download",
+				objects: [{ oid: "a".repeat(64), size: 12 }],
+			}),
+		});
+
+		const payload = JSON.parse(batchResponse.body) as {
+			objects: Array<{ actions: { download: { href: string } } }>;
+		};
+		const actionPath = new URL(payload.objects[0].actions.download.href).pathname;
+		const actionResponse = await request(port, actionPath, { method: "GET", token });
+
+		expect(actionResponse.status).toBe(200);
+		expect(actionResponse.body).toBe("download-ok");
+		// Node's bundled fetch speaks the legacy dispatch-handler API and rejects
+		// undici 8 dispatchers ("invalid onRequestStart method"), so the action
+		// must go through undici's own fetch. The batch keeps the global fetch.
+		expect(undiciFetchSpy).toHaveBeenCalledTimes(1);
+		const [actionUrl, actionInit] = undiciFetchSpy.mock.calls[0] as [
+			string,
+			{ dispatcher?: unknown },
+		];
+		expect(actionUrl).toBe("https://1.1.1.1/lfs/download/pairing");
+		expect(actionInit.dispatcher).toBeInstanceOf(Agent);
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+		expect(fetchMock.mock.calls[0]?.[0]).toBe(
+			"https://github.com/owner/repo.git/info/lfs/objects/batch",
 		);
 	});
 

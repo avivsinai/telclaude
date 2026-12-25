@@ -52,13 +52,56 @@ function findSplitPoint(text: string, maxLength: number): number {
 	return maxLength;
 }
 
+/** Longest code fence line that is repeated in the next message. */
+const MAX_REOPENED_FENCE_LENGTH = 64;
+
+/**
+ * Cut the first message off a long text at a natural boundary.
+ *
+ * When the cut is inside a fenced code block, `head` closes the block and `reopen`
+ * holds the fence line that must precede the rest of the text.
+ *
+ * @returns `cut` is an offset in `text`: the rest starts at `reopen + text.slice(cut)`
+ */
+export function cutMessage(
+	text: string,
+	maxLength: number,
+): { head: string; cut: number; reopen: string } {
+	const cut = findSplitPoint(text, maxLength);
+	const head = text.slice(0, cut);
+
+	let open: { indent: string; fence: string; language: string } | null = null;
+	for (const [, indent, fence, info] of head.matchAll(/^([ \t]*)(`{3,}|~{3,})(.*)$/gm)) {
+		if (!open) {
+			// A line like ```npm install``` is inline code, not an opening fence.
+			if (fence[0] === "`" && info.includes("`")) continue;
+			open = { indent, fence, language: info.trim().split(/\s/)[0] };
+		} else if (fence.startsWith(open.fence) && !info.trim()) {
+			open = null;
+		}
+	}
+	if (!open) return { head, cut, reopen: "" };
+
+	// Only the closing fence is left of the block: keep it in this message.
+	const closing = /^\s{0,8}(`{3,}|~{3,})[ \t]*(?:\n|$)/.exec(text.slice(cut));
+	if (closing?.[1].startsWith(open.fence)) {
+		const end = cut + closing[0].length;
+		return { head: text.slice(0, end), cut: end, reopen: "" };
+	}
+
+	const reopen = `${open.indent}${open.fence}${open.language}\n`;
+	if (reopen.length > MAX_REOPENED_FENCE_LENGTH) return { head, cut, reopen: "" };
+	return { head: `${head.trimEnd()}\n${open.indent}${open.fence}`, cut, reopen };
+}
+
 /**
  * Split a long message into multiple chunks for Telegram.
- * Tries to split at natural boundaries (paragraphs, lines, sentences, words).
+ * Tries to split at natural boundaries (paragraphs, lines, sentences, words) and
+ * keeps a code block that spans chunks fenced in each of them.
  *
  * @param text - Text to split
  * @param maxLength - Maximum length per chunk (default: 4000)
- * @returns Array of text chunks, each within maxLength
+ * @returns Array of text chunks, each within maxLength plus a closing code fence
  */
 export function splitMessage(text: string, maxLength: number = MAX_MESSAGE_CHUNK_LENGTH): string[] {
 	if (text.length <= maxLength) {
@@ -74,9 +117,10 @@ export function splitMessage(text: string, maxLength: number = MAX_MESSAGE_CHUNK
 			break;
 		}
 
-		const splitPoint = findSplitPoint(remaining, maxLength);
-		chunks.push(remaining.slice(0, splitPoint).trimEnd());
-		remaining = remaining.slice(splitPoint).trimStart();
+		const { head, cut, reopen } = cutMessage(remaining, maxLength);
+		const rest = remaining.slice(cut);
+		chunks.push(head.trimEnd());
+		remaining = reopen ? reopen + rest : rest.trimStart();
 	}
 
 	return chunks;
@@ -86,7 +130,7 @@ export function splitMessage(text: string, maxLength: number = MAX_MESSAGE_CHUNK
  * Remove dangerous characters from text.
  * Removes zero-width and RTL/LTR override characters that could hide content.
  */
-function removeDangerousChars(text: string): string {
+export function removeDangerousChars(text: string): string {
 	// Remove zero-width characters that could hide content
 	// Using alternation instead of character class due to ZWJ combining behavior
 	let sanitized = text.replace(/\u200B|\u200C|\u200D|\uFEFF/g, "");

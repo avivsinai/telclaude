@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { Api, Bot, Context } from "grammy";
-import { InputFile } from "grammy";
+import { autoRetry } from "@grammyjs/auto-retry";
+import { type Api, Bot, InputFile } from "grammy";
 import type { Message } from "grammy/types";
 import { convert as convertToTelegramMarkdown } from "telegram-markdown-v2";
 
@@ -15,9 +15,8 @@ import {
 	type SecretFilterConfig,
 } from "../security/output-filter.js";
 import { recordBotMessage } from "../storage/reactions.js";
-import { stringToChatId } from "../utils.js";
 import { TELEGRAM_CAPTION_CHAR_LIMIT } from "./constants.js";
-import { sanitizeAndSplitResponse } from "./sanitize.js";
+import { removeDangerousChars, sanitizeAndSplitResponse } from "./sanitize.js";
 import type { TelegramMediaPayload } from "./types.js";
 
 const logger = getChildLogger({ module: "telegram-outbound" });
@@ -75,20 +74,6 @@ export const SECRET_BLOCKED_MESSAGE =
 	"If you need to work with credentials, ensure they are not included " +
 	"in the response text.";
 
-export type SendMessageOptions = {
-	verbose?: boolean;
-	mediaPath?: string;
-	parseMode?: "Markdown" | "HTML" | "MarkdownV2";
-	replyToMessageId?: number;
-	messageThreadId?: number;
-	secretFilterConfig?: SecretFilterConfig;
-};
-
-export type SendResult = {
-	messageId: string;
-	chatId: number;
-};
-
 /**
  * Send a message with MarkdownV2, falling back to plain text on parse errors.
  *
@@ -124,121 +109,6 @@ async function sendWithMarkdownFallback(
 		}
 		throw err;
 	}
-}
-
-/**
- * Send a message to a Telegram chat.
- * Long messages are automatically split into multiple messages.
- *
- * SECURITY: All text is filtered for secrets before sending.
- */
-export async function sendMessageTelegram(
-	bot: Bot,
-	to: string | number,
-	body: string,
-	options: SendMessageOptions = {},
-): Promise<SendResult> {
-	const chatId = typeof to === "number" ? to : stringToChatId(to);
-
-	const threadId = options.messageThreadId;
-
-	// SECURITY: Filter output for secrets
-	try {
-		filterBeforeSend(body, options.secretFilterConfig);
-	} catch (err) {
-		if (err instanceof SecretExfiltrationBlockedError) {
-			// Send blocked notification instead
-			const result = await bot.api.sendMessage(chatId, SECRET_BLOCKED_MESSAGE, {
-				message_thread_id: threadId,
-			});
-			logger.warn(
-				{ chatId, messageId: result.message_id },
-				"sent blocked notification (secrets detected)",
-			);
-			return { messageId: String(result.message_id), chatId };
-		}
-		throw err;
-	}
-
-	// Send typing indicator
-	try {
-		await bot.api.sendChatAction(chatId, "typing", { message_thread_id: threadId });
-	} catch {
-		// Non-fatal
-	}
-
-	const effectiveParseMode = options.parseMode ?? "MarkdownV2";
-	// Convert to MarkdownV2 unless caller explicitly wants HTML or legacy Markdown.
-	// For those modes, caller is responsible for proper formatting/escaping.
-	const shouldConvertMarkdown = options.parseMode !== "HTML" && options.parseMode !== "Markdown";
-
-	// Split BEFORE markdown conversion to avoid breaking escape sequences mid-chunk.
-	// Each chunk is then converted independently to ensure valid MarkdownV2.
-	const rawChunks = sanitizeAndSplitResponse(body);
-	const formattedChunks = shouldConvertMarkdown
-		? rawChunks.map((chunk) => convertToTelegramMarkdown(chunk))
-		: rawChunks;
-
-	// Handle media — captions are limited to 1024 chars (vs 4096 for text)
-	const mediaSource = options.mediaPath;
-	if (mediaSource) {
-		// If caption exceeds Telegram's caption limit, send media without caption
-		// and follow up with the full text as separate messages.
-		const captionTooLong =
-			formattedChunks[0] && formattedChunks[0].length > TELEGRAM_CAPTION_CHAR_LIMIT;
-		const caption = captionTooLong ? undefined : formattedChunks[0];
-		const payload = inferMediaPayload(mediaSource, caption);
-
-		// Note: sendMediaToChat already calls recordBotMessage internally
-		const result = await sendMediaToChat(
-			bot.api,
-			chatId,
-			payload,
-			effectiveParseMode,
-			options.secretFilterConfig,
-			{ messageThreadId: threadId },
-		);
-
-		// Send text chunks as follow-up messages.
-		// If caption was too long, start from chunk 0; otherwise from chunk 1.
-		const startChunk = captionTooLong ? 0 : 1;
-		for (let i = startChunk; i < formattedChunks.length; i++) {
-			const followUp = await sendWithMarkdownFallback(
-				bot.api,
-				chatId,
-				formattedChunks[i],
-				rawChunks[i],
-				effectiveParseMode,
-				undefined,
-				threadId,
-			);
-			recordBotMessage(chatId, followUp.message_id);
-		}
-		logger.info({ chatId, messageId: result.message_id, hasMedia: true }, "sent message");
-		return { messageId: String(result.message_id), chatId };
-	}
-
-	// Send each chunk
-	let lastResult: { message_id: number } | undefined;
-	for (let i = 0; i < formattedChunks.length; i++) {
-		lastResult = await sendWithMarkdownFallback(
-			bot.api,
-			chatId,
-			formattedChunks[i],
-			rawChunks[i],
-			effectiveParseMode,
-			i === 0 ? options.replyToMessageId : undefined,
-			threadId,
-		);
-		// Track for reaction context
-		recordBotMessage(chatId, lastResult.message_id);
-	}
-
-	logger.info(
-		{ chatId, messageId: lastResult?.message_id, chunkCount: formattedChunks.length },
-		"sent message",
-	);
-	return { messageId: String(lastResult?.message_id ?? 0), chatId };
 }
 
 /**
@@ -418,7 +288,7 @@ async function scanFileForSecrets(
 			try {
 				await fs.promises.access(absolutePath, fs.constants.R_OK);
 			} catch {
-				return { safe: true }; // File doesn't exist or not readable, let Telegram handle the error
+				return { safe: true }; // Not readable: createInputFile refuses it
 			}
 
 			const stats = await fs.promises.stat(absolutePath);
@@ -459,8 +329,14 @@ async function scanFileForSecrets(
 			return { safe: true };
 		}
 
-		// Filter file content
-		const filterResult = filterWithOptionalConfig(content, secretFilterConfig);
+		let filterResult: FilterResult;
+		try {
+			filterResult = filterWithOptionalConfig(content, secretFilterConfig);
+		} catch (err) {
+			// Very long matches can overflow the stack of the regex engine.
+			logger.error({ error: String(err) }, "BLOCKED: secret scan failed on file content");
+			return { safe: false, reason: "File could not be scanned for secrets." };
+		}
 		if (filterResult.blocked) {
 			logger.error(
 				{
@@ -488,6 +364,7 @@ async function scanFileForSecrets(
  * Send media payload to a chat.
  *
  * SECURITY: All captions AND file contents are filtered for secret exfiltration before sending.
+ * `blocked` means that the chat got a notice instead of the file.
  */
 export async function sendMediaToChat(
 	api: Api,
@@ -496,7 +373,7 @@ export async function sendMediaToChat(
 	parseMode?: "Markdown" | "MarkdownV2" | "HTML",
 	secretFilterConfig?: SecretFilterConfig,
 	extra?: { messageThreadId?: number },
-): Promise<Message> {
+): Promise<{ messageId: number; blocked: boolean }> {
 	const threadId = extra?.messageThreadId;
 
 	// SECURITY: Scan file content for secrets before sending (async to avoid blocking)
@@ -507,7 +384,7 @@ export async function sendMediaToChat(
 			"BLOCKED: File failed security scan, not sending",
 		);
 		// Send a blocked notification instead of the file
-		return api.sendMessage(
+		const notice = await api.sendMessage(
 			chatId,
 			"⚠️ File blocked by security filter.\n\n" +
 				(fileScan.reason ??
@@ -515,6 +392,7 @@ export async function sendMediaToChat(
 						"This is a security measure to prevent accidental exposure of secrets."),
 			{ message_thread_id: threadId },
 		);
+		return { messageId: notice.message_id, blocked: true };
 	}
 
 	// SECURITY: Filter caption for secrets before sending
@@ -597,7 +475,7 @@ export async function sendMediaToChat(
 
 	// Track for reaction context
 	recordBotMessage(chatId, result.message_id);
-	return result;
+	return { messageId: result.message_id, blocked: false };
 }
 
 /**
@@ -613,15 +491,17 @@ export function createInputFile(source: string | Buffer): InputFile {
 		return new InputFile({ url: source });
 	}
 
-	// Local file path
-	const absolutePath = path.isAbsolute(source) ? source : path.resolve(source);
-	if (fs.existsSync(absolutePath)) {
-		return new InputFile(absolutePath);
+	// Checked here because grammY reports an unreadable file as a network fault, which gets retried.
+	const absolutePath = path.resolve(source);
+	fs.accessSync(absolutePath, fs.constants.R_OK);
+	if (fs.statSync(absolutePath).isDirectory()) {
+		throw new Error(`Cannot send a directory as media: ${absolutePath}`);
 	}
-
-	// Assume it's a file_id
-	return new InputFile(source);
+	return new InputFile(absolutePath);
 }
+
+/** Longest time for one sendTelegramMessage call, with all its retries. */
+const SEND_TIME_LIMIT_MS = 2 * 60_000;
 
 /**
  * Send a message using just a token (creates temporary bot instance).
@@ -640,41 +520,75 @@ export type SendTelegramMessageResult = {
 	success: boolean;
 	messageId?: number;
 	error?: string;
+	/** The secret filter refused the content, and the chat got a notice instead. */
+	blocked?: true;
+};
+
+const BLOCKED_RESULT: SendTelegramMessageResult = {
+	success: false,
+	blocked: true,
+	error: "the secret filter blocked the message",
 };
 
 export async function sendTelegramMessage(
 	options: SendTelegramMessageOptions,
 ): Promise<SendTelegramMessageResult> {
-	const { Bot } = await import("grammy");
+	const { chatId, messageThreadId, secretFilterConfig } = options;
 	const bot = new Bot(options.token);
+	const deadline = new AbortController();
+	const timer = setTimeout(() => deadline.abort(), SEND_TIME_LIMIT_MS);
+	let lastError: string | undefined;
+	bot.api.config.use((prev, method, payload) => {
+		const attempt: typeof prev = async (...args) => {
+			try {
+				const response = await prev(...args);
+				lastError = response.ok ? undefined : `${response.error_code}: ${response.description}`;
+				return response;
+			} catch (err) {
+				// Only the outer message: the inner error can hold the request URL with the bot token.
+				if (!deadline.signal.aborted) lastError = String(err);
+				throw err;
+			}
+		};
+		const retry = autoRetry({
+			maxRetryAttempts: 5,
+			maxDelaySeconds: 60,
+			// A media URL that cannot be fetched is an HttpError too, so only text is retried after one.
+			rethrowHttpErrors: method !== "sendMessage",
+		});
+		return retry(attempt, method, payload, deadline.signal as Parameters<typeof retry>[3]);
+	});
+
+	const sendText = async (text: string): Promise<number | undefined> => {
+		let messageId: number | undefined;
+		for (const chunk of sanitizeAndSplitResponse(text)) {
+			const message = await convertAndSendMessage(bot.api, chatId, chunk, {
+				messageThreadId,
+				secretFilterConfig,
+			});
+			messageId = message.message_id;
+		}
+		return messageId;
+	};
 
 	try {
-		// SECURITY: Filter BOTH text AND caption for secrets (not just one)
-		if (options.text) {
-			try {
-				filterBeforeSend(options.text, options.secretFilterConfig);
-			} catch (err) {
-				if (err instanceof SecretExfiltrationBlockedError) {
-					const result = await bot.api.sendMessage(options.chatId, SECRET_BLOCKED_MESSAGE, {
-						message_thread_id: options.messageThreadId,
-					});
-					return { success: true, messageId: result.message_id };
+		// SECURITY: Filter BOTH text AND caption before the first send, whole and as sent: a secret can
+		// be cut by the split, or appear when sanitizing removes hidden characters.
+		try {
+			for (const text of [options.text, options.caption]) {
+				if (!text) continue;
+				for (const part of [text, removeDangerousChars(text), ...sanitizeAndSplitResponse(text)]) {
+					filterBeforeSend(part, secretFilterConfig);
 				}
-				throw err;
 			}
-		}
-		if (options.caption) {
-			try {
-				filterBeforeSend(options.caption, options.secretFilterConfig);
-			} catch (err) {
-				if (err instanceof SecretExfiltrationBlockedError) {
-					const result = await bot.api.sendMessage(options.chatId, SECRET_BLOCKED_MESSAGE, {
-						message_thread_id: options.messageThreadId,
-					});
-					return { success: true, messageId: result.message_id };
-				}
-				throw err;
-			}
+		} catch (err) {
+			if (!(err instanceof SecretExfiltrationBlockedError)) throw err;
+			await bot.api
+				.sendMessage(chatId, SECRET_BLOCKED_MESSAGE, { message_thread_id: messageThreadId })
+				.catch((noticeErr) =>
+					logger.warn({ chatId, error: String(noticeErr) }, "blocked notice not delivered"),
+				);
+			return BLOCKED_RESULT;
 		}
 
 		if (options.mediaPath) {
@@ -684,118 +598,28 @@ export async function sendTelegramMessage(
 				options.mediaPath,
 				captionTooLong ? undefined : captionText,
 			);
-			const result = await sendMediaToChat(
-				bot.api,
-				options.chatId,
-				payload,
-				undefined,
-				options.secretFilterConfig,
-				{ messageThreadId: options.messageThreadId },
-			);
+			const media = await sendMediaToChat(bot.api, chatId, payload, undefined, secretFilterConfig, {
+				messageThreadId,
+			});
+			if (media.blocked) return BLOCKED_RESULT;
 			// If caption was too long, send the text as follow-up messages
-			if (captionTooLong && captionText) {
-				const chunks = sanitizeAndSplitResponse(captionText);
-				const convertedChunks = chunks.map((chunk) => convertToTelegramMarkdown(chunk));
-				for (const chunk of convertedChunks) {
-					await bot.api.sendMessage(options.chatId, chunk, {
-						parse_mode: "MarkdownV2",
-						message_thread_id: options.messageThreadId,
-					});
-				}
-			}
-			return { success: true, messageId: result.message_id };
+			if (captionTooLong) await sendText(captionText);
+			return { success: true, messageId: media.messageId };
 		}
 
 		if (options.text) {
-			// Split and convert long text to handle Telegram's message limit
-			const chunks = sanitizeAndSplitResponse(options.text);
-			const convertedChunks = chunks.map((chunk) => convertToTelegramMarkdown(chunk));
-
-			let lastResult: { message_id: number } | undefined;
-			for (const chunk of convertedChunks) {
-				lastResult = await bot.api.sendMessage(options.chatId, chunk, {
-					parse_mode: "MarkdownV2",
-					message_thread_id: options.messageThreadId,
-				});
-			}
-			return { success: true, messageId: lastResult?.message_id };
+			return { success: true, messageId: await sendText(options.text) };
 		}
 
 		return { success: false, error: "No text or media provided" };
 	} catch (err) {
-		return { success: false, error: String(err) };
+		const error = deadline.signal.aborted
+			? `No confirmation from Telegram within ${SEND_TIME_LIMIT_MS / 1000} s${lastError ? ` (last error: ${lastError})` : ""}`
+			: String(err);
+		return { success: false, error };
+	} finally {
+		clearTimeout(timer);
 	}
-}
-
-// ═══════════════════════════════════════════════════════════════════════════════
-// Secure Reply Layer
-// ═══════════════════════════════════════════════════════════════════════════════
-
-/**
- * Secure layer for ctx.reply() that filters output for secrets.
- * Long messages are automatically split into multiple messages.
- *
- * SECURITY: Use this instead of ctx.reply() to ensure all outbound
- * messages are filtered for secret exfiltration.
- *
- * @param ctx - grammY context
- * @param text - Message text to send
- * @param options - Optional reply parameters
- * @returns Last message result or blocked notification
- */
-export async function safeReply(
-	ctx: Context,
-	text: string,
-	options?: Parameters<Context["reply"]>[1],
-	secretFilterConfig?: SecretFilterConfig,
-): Promise<Message> {
-	// SECURITY: Filter output for secrets
-	try {
-		filterBeforeSend(text, secretFilterConfig);
-	} catch (err) {
-		if (err instanceof SecretExfiltrationBlockedError) {
-			logger.warn(
-				{
-					chatId: ctx.chat?.id,
-					patterns: err.filterResult.matches.map((m) => m.pattern),
-				},
-				"BLOCKED: Secret detected in reply, sending blocked notification",
-			);
-			return ctx.reply(SECRET_BLOCKED_MESSAGE);
-		}
-		throw err;
-	}
-
-	const parseMode = options?.parse_mode;
-	// Convert to MarkdownV2 unless caller explicitly wants HTML or legacy Markdown.
-	const shouldConvertMarkdown = parseMode !== "HTML" && parseMode !== "Markdown";
-	const effectiveParseMode = parseMode ?? ("MarkdownV2" as const);
-
-	// Split BEFORE markdown conversion to avoid breaking escape sequences mid-chunk.
-	// Each chunk is then converted independently to ensure valid MarkdownV2.
-	const rawChunks = sanitizeAndSplitResponse(text);
-	const chunks = shouldConvertMarkdown
-		? rawChunks.map((chunk) => convertToTelegramMarkdown(chunk))
-		: rawChunks;
-
-	// Send each chunk. Only set reply_to_message_id on first chunk to avoid
-	// all chunks being marked as replies (matching sendMessageTelegram behavior).
-	let lastResult: Message | undefined;
-	for (let i = 0; i < chunks.length; i++) {
-		const chunkOptions = {
-			...options,
-			parse_mode: effectiveParseMode,
-			// Only reply to original message on first chunk
-			reply_to_message_id: i === 0 ? options?.reply_to_message_id : undefined,
-		};
-		lastResult = await ctx.reply(chunks[i], chunkOptions);
-	}
-
-	// chunks is always non-empty, so lastResult is always set
-	if (!lastResult) {
-		throw new Error("No message chunks to send");
-	}
-	return lastResult;
 }
 
 export const __test = {

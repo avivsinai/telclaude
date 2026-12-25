@@ -213,6 +213,7 @@ pnpm dev memory context --chat-id <telegram-chat-id> --markdown
 
 ## Configuration
 - Default path: `~/.telclaude/telclaude.json` (override with `TELCLAUDE_CONFIG` or `--config`).
+- Commands refuse to run with a config that is not valid. `telclaude doctor` still runs and shows the file and the error.
 - Security profiles:
   - `simple` (default): sandbox + secret filter + rate limits + audit.
   - `strict`: adds Haiku observer, approval workflow, and tiered tool gates.
@@ -335,7 +336,7 @@ docker compose -f docker/docker-compose.yml -f docker/docker-compose.hermes.yml 
 
 **Steady-state proofs.** Hermes private-runtime operation is gated by signed evidence, not trust. The `telclaude hermes` command group generates and evaluates these artifacts:
 - **No-fork proof** — the pinned checkout is present, pinned, and byte-clean (no diff, no source replacement, no monkeypatch); re-run on every pin bump.
-- **Feature probes** — a per-surface matrix (headless execution, served-MCP containment and memory air-gap, model relay, edge adapters, providers, skills allowlist, workflows, browser/computer broker) backed by readable, attested evidence.
+- **Feature probes** — a per-surface matrix (headless execution, served-MCP containment and memory air-gap, model relay, edge adapters, providers, skills allowlist, browser/computer broker) backed by readable, attested evidence.
 - **Network probes** — proof that direct egress to providers, the vault, model providers, and DNS/metadata exfil is denied while the relay control path is allowed, under a `contained-internal` posture.
 - **Live canary** — `telclaude hermes verify-live` exercises the contained runtime, live MCP, and provider canaries end to end.
 
@@ -412,7 +413,6 @@ All commands live under the `telclaude hermes` group; most accept `--json`. Prob
 | `telclaude hermes network-probes [--allow-run] [--posture <posture>]` | Run gated network isolation probes and write signed evidence |
 | `telclaude hermes compat-lock --dry-run [--pin <pin>]` | Generate a Hermes compatibility lockfile draft |
 | `telclaude hermes verify-live` | Run the live canary across the contained runtime, live MCP, and providers |
-| `telclaude hermes private-runtime status` | Show the relay-observed private-runtime state |
 | `telclaude hermes live-mcp probe-tokens` | Issue served-MCP containment probe tokens through the relay admin socket |
 | `telclaude dev doctor` | Includes advisory Hermes connector readiness for Google, web fetch/search, and WhatsApp |
 

@@ -37,6 +37,7 @@ import { executeHermesQuery } from "../hermes/private-execute.js";
 import { buildHermesPrivateRuntimeProviderContext } from "../hermes/private-runtime-provider-context.js";
 import type { RelayConversationStore } from "../hermes/relay-conversation-store.js";
 import { clearHermesSessionMapping } from "../hermes/session-map.js";
+import { hermesTurnQueue, TURN_WAIT_LIMIT_MS, TurnNotStartedError } from "../hermes/turn-queue.js";
 import { getChildLogger } from "../logging.js";
 import { cleanupOldMedia } from "../media/store.js";
 import { getEntries, promoteEntryTrust } from "../memory/store.js";
@@ -94,6 +95,12 @@ import { initializeGitCredentials } from "../services/git-credentials.js";
 import { clearOpenAICache, initializeOpenAIKey } from "../services/openai-client.js";
 import { getEnabledSocialServices } from "../social/service-config.js";
 import { buildSoulPromptAppend } from "../soul.js";
+import {
+	endChatTurn,
+	setChatTurnPlaceholder,
+	startChatTurn,
+	takeInterruptedChatTurns,
+} from "../storage/chat-turns.js";
 import { cleanupExpired, getDb } from "../storage/db.js";
 import { formatReactionContext, getRecentReactions } from "../storage/reactions.js";
 import { sendSkillsMenuCard, sendSocialMenuCard, sendStatusCard } from "./cards/create-helpers.js";
@@ -149,7 +156,10 @@ import {
 import {
 	buildMemoryCaptureText,
 	buildMultimodalPrompt,
+	isTranscribable,
+	type MultimodalContext,
 	processMultimodalContext,
+	unusableMediaNotice,
 } from "./multimodal.js";
 import {
 	format2FASetupInstructions,
@@ -157,7 +167,7 @@ import {
 	sendPostAuthStatusCard,
 } from "./onboarding.js";
 import { computeBackoff, resolveReconnectPolicy, sleepWithAbort } from "./reconnect.js";
-import type { StreamingResponse } from "./streaming.js";
+import type { StreamDelivery, StreamingResponse } from "./streaming.js";
 import { buildSystemInfoContext } from "./system-context.js";
 import type { TelegramInboundMessage, TelegramMediaType } from "./types.js";
 import { createTypingControllerFromCallback } from "./typing.js";
@@ -245,15 +255,6 @@ function resolveExecutableModelForChat(
 		);
 	}
 	return route.effectiveModel;
-}
-
-/**
- * Generate a key for the recentlySent set.
- * Includes chatId to prevent cross-chat collisions where the same message
- * text in different chats could be incorrectly filtered.
- */
-function makeRecentSentKey(chatId: number, body: string): string {
-	return `${chatId}:${body}`;
 }
 
 const ATTACHMENT_REF_METADATA_KEYS = new Set([
@@ -374,98 +375,63 @@ function checkApproveCommandRateLimit(chatId: number): boolean {
 	}
 }
 
-// Session locks to prevent race conditions on rapid messages
-// Track both the promise and metadata for better diagnostics
-type SessionLockEntry = {
-	promise: Promise<void>;
-	acquiredAt: number;
-	requestId?: string;
-};
-const sessionLocks = new Map<string, SessionLockEntry>();
+/** Work under the session lock before the Hermes turn: transcription and the first message. */
+const SESSION_LOCK_OVERHEAD_MS = 2 * 60_000;
 
-// Maximum time to wait for an existing lock (prevents deadlocks)
-const SESSION_LOCK_TIMEOUT_MS = 120_000; // 2 minutes
-
-async function withSessionLock<T>(
+/**
+ * Runs `fn` when no other message of the session runs. The lock is never taken from a turn that
+ * still runs, so the wait limit is the longest time that one turn may hold it. `fn` releases the
+ * lock when its turn has ended, because the delivery of an answer can last as long as a network
+ * outage. At the limit, and at shutdown, the sender gets a notice and the result is false.
+ */
+async function withSessionLock(
+	msg: TelegramInboundMessage,
 	sessionKey: string,
-	fn: () => Promise<T>,
+	timeoutSeconds: number,
+	fn: (release: () => void) => Promise<void>,
 	requestId?: string,
-): Promise<T> {
-	// Wait for any existing operation on this session (with timeout)
-	// Use a loop to handle race conditions when multiple threads timeout simultaneously
-	const waitStartedAt = Date.now();
-	// eslint-disable-next-line no-constant-condition
-	while (true) {
-		const existingLock = sessionLocks.get(sessionKey);
-		if (!existingLock) {
-			// No lock exists, proceed to acquire
-			break;
-		}
-
-		const timeoutPromise = new Promise<"timeout">((resolve) =>
-			setTimeout(() => resolve("timeout"), SESSION_LOCK_TIMEOUT_MS),
-		);
-		const result = await Promise.race([
-			existingLock.promise.then(() => "done" as const),
-			timeoutPromise,
-		]);
-
-		if (result === "done") {
-			// Lock was released normally, loop to check if someone else grabbed it
-			continue;
-		}
-
-		// Timeout - attempt to steal the lock, but only if it's still the same one we waited on
-		// This prevents race conditions where two threads timeout and both try to delete
-		const currentLock = sessionLocks.get(sessionKey);
-		if (currentLock === existingLock) {
-			const lockHeldFor = Date.now() - existingLock.acquiredAt;
-			logger.warn(
-				{
-					sessionKey,
-					waitingRequestId: requestId,
-					holdingRequestId: existingLock.requestId,
-					lockHeldForMs: lockHeldFor,
-					timeoutMs: SESSION_LOCK_TIMEOUT_MS,
-				},
-				"session lock timeout - previous operation may be stuck, forcing release",
-			);
-			// Only delete if we're still looking at the same stuck lock
-			sessionLocks.delete(sessionKey);
-			break;
-		}
-		// Someone else already stole/released the lock, loop to wait on the new one
-	}
-
-	const totalWaitMs = Date.now() - waitStartedAt;
-	if (totalWaitMs > 5000) {
-		// Log if we had to wait more than 5 seconds
-		logger.info(
-			{ sessionKey, requestId, waitedMs: totalWaitMs },
-			"session lock acquired after waiting",
-		);
-	}
-
-	// Create a new lock for our operation
-	let resolve: (() => void) | undefined;
-	const lock = new Promise<void>((r) => {
-		resolve = r;
-	});
-	const lockEntry: SessionLockEntry = {
-		promise: lock,
-		acquiredAt: Date.now(),
-		requestId,
-	};
-	sessionLocks.set(sessionKey, lockEntry);
-
+): Promise<boolean> {
+	let release: () => void;
 	try {
-		return await fn();
+		release = await hermesTurnQueue.enter(`session:${sessionKey}`, {
+			waitLimitMs: TURN_WAIT_LIMIT_MS + timeoutSeconds * 1000 + SESSION_LOCK_OVERHEAD_MS,
+		});
+	} catch (error) {
+		if (!(error instanceof TurnNotStartedError)) throw error;
+		logger.warn({ sessionKey, requestId, error: error.message }, "message not processed");
+		await msg.reply(error.message);
+		return false;
+	}
+	startChatTurn(msg.chatId, msg.id);
+	try {
+		await fn(release);
+		return true;
 	} finally {
-		if (resolve) resolve();
-		// Only delete if we're still the current lock
-		if (sessionLocks.get(sessionKey) === lockEntry) {
-			sessionLocks.delete(sessionKey);
-		}
+		endChatTurn(msg.chatId, msg.id);
+		release();
+	}
+}
+
+const TURN_INTERRUPTED_NOTICE =
+	"I was restarted before I finished this request. Part of it may already be done, so please check, then send your message again.";
+
+/**
+ * Reports the turns that the previous relay process did not finish. They do not run again, because
+ * their side effects may have happened. The start does not wait for the notices.
+ */
+function reportInterruptedTurns(api: Api): void {
+	for (const { chatId, messageId, placeholderId } of takeInterruptedChatTurns()) {
+		const notice = placeholderId
+			? api.editMessageText(chatId, placeholderId, TURN_INTERRUPTED_NOTICE)
+			: api.sendMessage(chatId, TURN_INTERRUPTED_NOTICE, {
+					reply_parameters: {
+						message_id: Number(messageId),
+						allow_sending_without_reply: true,
+					},
+				});
+		notice.catch((err: unknown) =>
+			logger.warn({ chatId, messageId, error: String(err) }, "interrupted turn not reported"),
+		);
 	}
 }
 
@@ -547,7 +513,6 @@ type TelegramControlCommandContext = {
 	msg: TelegramInboundMessage;
 	cfg: TelclaudeConfig;
 	auditLogger: AuditLogger;
-	recentlySent: Set<string>;
 	requestId: string;
 	mcpConversationStore?: RelayConversationStore;
 };
@@ -844,7 +809,7 @@ async function dispatchTelegramControlCommand(
 	match: TelegramCommandMatch,
 	context: TelegramControlCommandContext,
 ): Promise<boolean> {
-	const { bot, msg, cfg, auditLogger, recentlySent, requestId, mcpConversationStore } = context;
+	const { bot, msg, cfg, auditLogger, requestId, mcpConversationStore } = context;
 
 	switch (match.command.id) {
 		// ── /help domain ───────────────────────────────────────────────
@@ -928,10 +893,7 @@ async function dispatchTelegramControlCommand(
 			return true;
 		// ── /update domain ─────────────────────────────────────────────
 		case "update":
-			await handleUpdateCommand(msg, { mode: "status", rawArgs: match.rawArgs });
-			return true;
-		case "update:deploy":
-			await handleUpdateCommand(msg, { mode: "deploy", rawArgs: match.rawArgs });
+			await handleUpdateCommand(msg);
 			return true;
 		// ── /profile domain ────────────────────────────────────────────
 		case "profile":
@@ -1325,7 +1287,6 @@ async function dispatchTelegramControlCommand(
 				match.args[0]?.trim(),
 				cfg,
 				auditLogger,
-				recentlySent,
 				mcpConversationStore,
 			);
 			return true;
@@ -1421,7 +1382,6 @@ type ExecutionContext = {
 	observerClassification: SecurityClassification;
 	observerConfidence: number;
 	requestId: string;
-	recentlySent: Set<string>;
 	auditLogger: AuditLogger;
 	mcpConversationStore?: RelayConversationStore;
 	turnConversationRef?: string;
@@ -1536,9 +1496,11 @@ async function executeAndReply(ctx: ExecutionContext): Promise<void> {
 	const activeProfile = resolveChatProfile(msg.chatId, config);
 
 	// Use session lock to prevent race conditions on rapid messages
-	await withSessionLock(
+	const started = await withSessionLock(
+		msg,
 		sessionKey,
-		async () => {
+		timeoutSeconds,
+		async (releaseSession) => {
 			await executeWithSession(ctx, sessionKey, {
 				userId,
 				providerActorId: identityLink?.localUserId,
@@ -1547,11 +1509,114 @@ async function executeAndReply(ctx: ExecutionContext): Promise<void> {
 				resetTriggers,
 				timeoutSeconds,
 				activeProfile,
+				releaseSession,
 			});
 		},
 		ctx.requestId,
 	);
+	if (started) return;
+	await ctx.auditLogger.log({
+		timestamp: new Date(),
+		requestId: ctx.requestId,
+		telegramUserId: userId,
+		telegramUsername: ctx.username,
+		chatId: msg.chatId,
+		messagePreview: msg.body.slice(0, 100),
+		observerClassification: ctx.observerClassification,
+		observerConfidence: ctx.observerConfidence,
+		permissionTier: ctx.tier,
+		executionTimeMs: Date.now() - startTime,
+		outcome: "error",
+		errorType: "turn_not_started",
+	});
 }
+
+type TurnInputSource = Pick<
+	ExecutionContext,
+	| "msg"
+	| "mediaPath"
+	| "mediaType"
+	| "username"
+	| "tier"
+	| "observerClassification"
+	| "observerConfidence"
+	| "requestId"
+	| "auditLogger"
+>;
+
+/**
+ * Turn the text and the media of a message into the prompt of a turn. Null when the message cannot
+ * start a turn; the user has then got the reason.
+ */
+async function prepareTurnInput(
+	source: TurnInputSource,
+	userId: string,
+): Promise<{ context: MultimodalContext; prompt: string } | null> {
+	const { msg, requestId, auditLogger } = source;
+	const audit = {
+		requestId,
+		telegramUserId: userId,
+		telegramUsername: source.username,
+		chatId: msg.chatId,
+		permissionTier: source.tier,
+		observerClassification: source.observerClassification,
+		observerConfidence: source.observerConfidence,
+	};
+
+	const context = await processMultimodalContext(
+		{
+			body: msg.body,
+			mediaPath: source.mediaPath,
+			mediaType: source.mediaType,
+			mimeType: msg.mimeType,
+		},
+		{ userId },
+	);
+	const notice = unusableMediaNotice(context);
+	if (notice) {
+		await msg.reply(notice);
+		await auditLogger.log({
+			...audit,
+			timestamp: new Date(),
+			messagePreview: msg.body.slice(0, 100),
+			outcome: "error",
+			errorType: "unusable_media",
+		});
+		return null;
+	}
+
+	const prompt = buildMultimodalPrompt(context);
+
+	// SECURITY: Run infrastructure secret checks on the final prompt (post-templating)
+	const infraPromptCheck = checkInfrastructureSecrets(prompt);
+	if (infraPromptCheck.blocked) {
+		logger.error(
+			{ userId, patterns: infraPromptCheck.patterns },
+			"BLOCKED: Infrastructure secrets detected in final prompt",
+		);
+		await msg.reply(
+			"Message blocked: Contains infrastructure secrets (bot tokens, API keys, or private keys).\n\n" +
+				"This is a security measure that CANNOT be overridden. These secrets must never be sent to the AI agent.\n\n" +
+				"If you need to work with credentials, store them in environment variables or config files instead of pasting them directly.",
+		);
+		await auditLogger.log({
+			...audit,
+			timestamp: new Date(),
+			messagePreview: "[REDACTED - infrastructure secrets]",
+			outcome: "blocked",
+			errorType: `infrastructure_secrets:${infraPromptCheck.patterns.join(",")}`,
+		});
+		return null;
+	}
+	return { context, prompt };
+}
+
+/** Audit result of a successful Hermes turn, by what the user got to see. */
+const DELIVERY_AUDIT = {
+	delivered: { outcome: "success" },
+	blocked: { outcome: "blocked", errorType: "output_secret_filter" },
+	failed: { outcome: "error", errorType: "telegram_delivery_failed" },
+} as const satisfies Record<StreamDelivery, { outcome: string; errorType?: string }>;
 
 /**
  * Internal session-locked execution.
@@ -1567,17 +1632,11 @@ async function executeWithSession(
 		resetTriggers: string[];
 		timeoutSeconds: number;
 		activeProfile: ResolvedChatProfile;
+		/** Lets the next message of the session start. Called when the turn has ended. */
+		releaseSession: () => void;
 	},
 ): Promise<void> {
-	const {
-		msg,
-		tier,
-		requestId,
-		observerClassification,
-		observerConfidence,
-		recentlySent,
-		auditLogger,
-	} = ctx;
+	const { msg, tier, requestId, observerClassification, observerConfidence, auditLogger } = ctx;
 	const {
 		userId,
 		providerActorId,
@@ -1586,6 +1645,7 @@ async function executeWithSession(
 		resetTriggers,
 		timeoutSeconds,
 		activeProfile,
+		releaseSession,
 	} = opts;
 	const existingSession = getSession(sessionKey);
 	const now = Date.now();
@@ -1633,47 +1693,9 @@ async function executeWithSession(
 	};
 
 	try {
-		// Process multimodal context (transcribes audio if available)
-		const processedContext = await processMultimodalContext(
-			{
-				body: msg.body,
-				mediaPath: ctx.mediaPath,
-				mediaType: ctx.mediaType,
-				mimeType: msg.mimeType,
-			},
-			{ userId },
-		);
-
-		// Build prompt with multimodal context (handles empty body + media + transcripts)
-		const queryPrompt = buildMultimodalPrompt(processedContext);
-
-		// SECURITY: Run infrastructure secret checks on the final prompt (post-templating)
-		const infraPromptCheck = checkInfrastructureSecrets(queryPrompt);
-		if (infraPromptCheck.blocked) {
-			logger.error(
-				{ userId, patterns: infraPromptCheck.patterns },
-				"BLOCKED: Infrastructure secrets detected in final prompt",
-			);
-			await msg.reply(
-				"Message blocked: Contains infrastructure secrets (bot tokens, API keys, or private keys).\n\n" +
-					"This is a security measure that CANNOT be overridden. These secrets must never be sent to the AI agent.\n\n" +
-					"If you need to work with credentials, store them in environment variables or config files instead of pasting them directly.",
-			);
-			await auditLogger.log({
-				timestamp: new Date(),
-				requestId,
-				telegramUserId: userId,
-				telegramUsername: ctx.username,
-				chatId: msg.chatId,
-				messagePreview: "[REDACTED - infrastructure secrets]",
-				permissionTier: tier,
-				observerClassification,
-				observerConfidence,
-				outcome: "blocked",
-				errorType: `infrastructure_secrets:${infraPromptCheck.patterns.join(",")}`,
-			});
-			return;
-		}
+		const turnInput = await prepareTurnInput(ctx, userId);
+		if (!turnInput) return;
+		const { context: processedContext, prompt: queryPrompt } = turnInput;
 		let responseText = "";
 
 		// Create streaming redactor for output secret filtering
@@ -1798,6 +1820,8 @@ async function executeWithSession(
 		if (streamingEnabled && msg.startStreaming) {
 			try {
 				streamer = await msg.startStreaming(streamingConfig);
+				const placeholderId = streamer?.getMessageId();
+				if (placeholderId) setChatTurnPlaceholder(msg.chatId, msg.id, placeholderId);
 			} catch (err) {
 				logger.warn(
 					{ error: String(err) },
@@ -1835,6 +1859,7 @@ async function executeWithSession(
 				reactions?.setTool(chunk.toolName);
 			} else if (chunk.type === "done") {
 				if (!chunk.result.success) {
+					releaseSession();
 					const errorMsg = formatHermesFailureForTelegram(chunk.result.error);
 
 					logger.warn({ requestId, error: chunk.result.error }, "Hermes query failed");
@@ -1875,7 +1900,7 @@ async function executeWithSession(
 				// Use accumulated response or fallback to chunk result
 				// If using fallback response, also run it through redactor
 				let finalResponse = responseText;
-				if (!finalResponse && chunk.result.response) {
+				if (!finalResponse.trim() && chunk.result.response) {
 					// Fallback response needs redaction too - use same config for consistency
 					const fallbackRedactor = createStreamingRedactor(
 						undefined,
@@ -1894,7 +1919,16 @@ async function executeWithSession(
 					);
 				}
 
-				if (finalResponse) {
+				if (finalResponse.trim()) {
+					// Update session in SQLite
+					sessionEntry.updatedAt = Date.now();
+					sessionEntry.systemSent = true;
+					setSession(sessionKey, sessionEntry);
+				}
+				releaseSession();
+
+				let delivery: StreamDelivery = "delivered";
+				if (finalResponse.trim()) {
 					// Auto-detect generated media in Claude's response.
 					// This enables skills like image-generator and text-to-speech to work:
 					// - Skill teaches Claude to generate media and include path in response
@@ -1915,24 +1949,19 @@ async function executeWithSession(
 						generatedMedia[0].type === "voice" &&
 						isGeneratedVoiceOnlyResponse(finalResponse, generatedMedia[0]);
 
-					// Add to recentlySent BEFORE sending to prevent echo race condition
-					const recentKey = makeRecentSentKey(msg.chatId, finalResponse);
-					recentlySent.add(recentKey);
-					setTimeout(() => recentlySent.delete(recentKey), 30000);
-
 					// Track if we need to fall back to text for voice-only responses
 					let voiceOnlySendFailed = false;
 
 					// Send text only if this is NOT a voice-only response
 					if (!isVoiceOnlyResponse) {
 						if (streamer) {
-							// Finish the streaming response with keyboard
-							// The streamer already has the content from append() calls
-							await streamer.finish();
+							delivery = await streamer.finish(finalResponse);
 						} else {
 							// Non-streaming fallback
 							await msg.reply(finalResponse);
 						}
+						// The user has the answer: a restart from here on must not replace it with a notice.
+						endChatTurn(msg.chatId, msg.id);
 					} else if (streamer) {
 						// Voice-only response but streaming was started - replace with voice indicator
 						// (the voice message will be sent below)
@@ -1970,26 +1999,30 @@ async function executeWithSession(
 						await msg.reply(finalResponse);
 					}
 
-					// Update session in SQLite
-					sessionEntry.updatedAt = Date.now();
-					sessionEntry.systemSent = true;
-					setSession(sessionKey, sessionEntry);
-
-					try {
-						captureTelegramTurnMemory({
-							chatId: String(msg.chatId),
-							sessionKey,
-							sessionId: sessionEntry.sessionId,
-							userText: buildMemoryCaptureText(processedContext),
-							assistantText: finalResponse,
-							profileId: activeProfile.profile.id,
-							createdAt: Date.now(),
-						});
-					} catch (memoryError) {
-						logger.warn(
-							{ error: String(memoryError), chatId: msg.chatId },
-							"failed to capture telegram turn memory",
-						);
+					if (delivery === "delivered") {
+						try {
+							captureTelegramTurnMemory({
+								chatId: String(msg.chatId),
+								sessionKey,
+								sessionId: sessionEntry.sessionId,
+								userText: buildMemoryCaptureText(processedContext),
+								assistantText: finalResponse,
+								profileId: activeProfile.profile.id,
+								createdAt: Date.now(),
+							});
+						} catch (memoryError) {
+							logger.warn(
+								{ error: String(memoryError), chatId: msg.chatId },
+								"failed to capture telegram turn memory",
+							);
+						}
+					}
+				} else {
+					const notice = "_(No response generated)_";
+					if (streamer) {
+						delivery = await streamer.finish(notice);
+					} else {
+						await msg.reply(notice);
 					}
 				}
 
@@ -2004,12 +2037,13 @@ async function executeWithSession(
 					observerConfidence,
 					permissionTier: tier,
 					executionTimeMs: chunk.result.durationMs,
-					outcome: "success",
+					...DELIVERY_AUDIT[delivery],
 					costUsd: chunk.result.costUsd,
 				});
 			}
 		}
 	} catch (err) {
+		releaseSession();
 		logger.error({ requestId, error: String(err) }, "reply failed");
 		await auditLogger.log({
 			timestamp: new Date(),
@@ -2034,6 +2068,7 @@ async function executeWithSession(
 		}
 	} finally {
 		typingController.stop();
+		streamer?.stopTypingIndicator();
 	}
 }
 
@@ -2208,8 +2243,12 @@ export async function monitorTelegramProvider(
 		}
 	}, MEDIA_CLEANUP_INTERVAL_MS);
 
-	const recentlySent = new Set<string>();
 	let startupNotificationSent = false;
+	let startupInterruptionsHandled = false;
+	const aborted = new Promise<void>((resolve) => {
+		if (abortSignal?.aborted) resolve();
+		abortSignal?.addEventListener("abort", () => resolve(), { once: true });
+	});
 
 	let reconnectAttempts = 0;
 
@@ -2233,12 +2272,17 @@ export async function monitorTelegramProvider(
 			const { startCardSweep } = await import("./cards/init.js");
 			startCardSweep(bot.api);
 
-			// Background job runner: flip leftover running jobs to interrupted,
-			// then start the poller with the bot Api so completion cards route here.
+			// Background job runner: flip running jobs left by a previous process to interrupted
+			// (not on a reconnect: those jobs are still running here), then start the poller
+			// with the bot Api so completion cards route here.
 			const { handleStartupInterruptions, startHostedBackgroundRunner } = await import(
 				"../background/index.js"
 			);
-			await handleStartupInterruptions(bot.api);
+			if (!startupInterruptionsHandled) {
+				await handleStartupInterruptions(bot.api);
+				startupInterruptionsHandled = true;
+				if (!dryRun) reportInterruptedTurns(bot.api);
+			}
 			const backgroundRunnerHandle = startHostedBackgroundRunner({
 				api: bot.api,
 				pollIntervalMs: 2_000,
@@ -2268,7 +2312,7 @@ export async function monitorTelegramProvider(
 				);
 			}
 
-			const { close, onClose } = await monitorTelegramInbox({
+			const { close } = await monitorTelegramInbox({
 				bot,
 				botInfo,
 				verbose,
@@ -2285,7 +2329,6 @@ export async function monitorTelegramProvider(
 						observer,
 						rateLimiter,
 						auditLogger,
-						recentlySent,
 						securityProfile,
 						botInfo.username,
 						mcpConversationStore,
@@ -2299,7 +2342,17 @@ export async function monitorTelegramProvider(
 					fetch: {
 						allowed_updates: ["message", "edited_message", "callback_query", "message_reaction"],
 					},
+					retryInterval: 5_000,
+					// SECURITY: the runner prints network errors with the request URL, which holds the bot token.
+					silent: true,
 				},
+			});
+			const connectedAt = Date.now();
+
+			// The task ends on a 401 or 409 from getUpdates, possibly while onReady is pending.
+			const runnerTask = runner.task();
+			runnerTask?.catch((err) => {
+				logger.error({ error: String(err) }, "runner task error");
 			});
 
 			if (onReady && !startupNotificationSent) {
@@ -2311,13 +2364,8 @@ export async function monitorTelegramProvider(
 				}
 			}
 
-			// Log runner errors
-			runner.task()?.catch((err) => {
-				logger.error({ error: String(err) }, "runner task error");
-			});
-
 			// Periodic cleanup of expired entries in SQLite
-			// cleanupExpired() handles approvals, linkCodes, rateLimits, totpSessions, adminClaims
+			// cleanupExpired() handles approvals, linkCodes, totpSessions, adminClaims
 			const cleanupInterval = setInterval(() => {
 				cleanupExpired();
 				runManagedSkillHousekeeping("periodic");
@@ -2325,25 +2373,20 @@ export async function monitorTelegramProvider(
 
 			logger.info("Listening for Telegram messages. Ctrl+C to stop.");
 
-			reconnectAttempts = 0;
+			try {
+				await Promise.race([runnerTask, aborted]);
+			} finally {
+				clearInterval(cleanupInterval);
+				runner.stop();
+				backgroundRunnerHandle.stop();
+				await close();
+				stopNudges?.();
+				stopNudges = null;
+				// A connection that ends at once (second poller on the same token) keeps backing off.
+				if (Date.now() - connectedAt >= reconnectPolicy.maxMs) reconnectAttempts = 0;
+			}
 
-			const closeReason = await Promise.race([
-				onClose,
-				abortSignal
-					? new Promise<"aborted">((resolve) =>
-							abortSignal.addEventListener("abort", () => resolve("aborted")),
-						)
-					: new Promise<never>(() => {}),
-			]);
-
-			clearInterval(cleanupInterval);
-			runner.stop();
-			backgroundRunnerHandle.stop();
-			await close();
-			stopNudges?.();
-			stopNudges = null;
-
-			if (closeReason === "aborted" || abortSignal?.aborted) {
+			if (abortSignal?.aborted) {
 				logger.info("monitor aborted by signal");
 				break;
 			}
@@ -2407,7 +2450,6 @@ async function handleInboundMessage(
 	observer: SecurityObserver,
 	rateLimiter: RateLimiter,
 	auditLogger: AuditLogger,
-	recentlySent: Set<string>,
 	securityProfile: "simple" | "strict" | "test",
 	botUsername?: string,
 	mcpConversationStore?: RelayConversationStore,
@@ -2539,7 +2581,6 @@ async function handleInboundMessage(
 					observer,
 					rateLimiter,
 					auditLogger,
-					recentlySent,
 					securityProfile,
 					botUsername,
 					mcpConversationStore,
@@ -2571,7 +2612,6 @@ async function handleInboundMessage(
 			msg,
 			cfg,
 			auditLogger,
-			recentlySent,
 			requestId,
 			mcpConversationStore,
 		});
@@ -2706,13 +2746,6 @@ async function handleInboundMessage(
 		}
 	}
 
-	const recentKey = makeRecentSentKey(msg.chatId, msg.body);
-	if (recentlySent.has(recentKey)) {
-		recentlySent.delete(recentKey);
-		logger.debug({ msgId: msg.id }, "echo detected, skipping");
-		return;
-	}
-
 	const tier = getUserPermissionTier(msg.chatId, cfg.security);
 
 	// TEST PROFILE: Skip rate limiting to allow unlimited testing
@@ -2726,6 +2759,26 @@ async function handleInboundMessage(
 			);
 			return;
 		}
+	}
+
+	// A file that nobody can read needs no observer, approval or turn. The rest is known only after
+	// the transcription (prepareTurnInput).
+	const mediaNotice =
+		msg.mediaPath && isTranscribable(msg.mediaType) ? null : unusableMediaNotice(msg);
+	if (mediaNotice) {
+		await msg.reply(mediaNotice);
+		await auditLogger.log({
+			timestamp: new Date(),
+			requestId,
+			telegramUserId: userId,
+			telegramUsername: msg.username,
+			chatId: msg.chatId,
+			messagePreview: msg.body.slice(0, 100),
+			permissionTier: tier,
+			outcome: "error",
+			errorType: "unusable_media",
+		});
+		return;
 	}
 
 	const observerResult = await observer.analyze(processingBody, {
@@ -2845,7 +2898,6 @@ async function handleInboundMessage(
 		observerClassification: observerResult.classification,
 		observerConfidence: observerResult.confidence,
 		requestId,
-		recentlySent,
 		auditLogger,
 		mcpConversationStore,
 	});
@@ -2918,7 +2970,6 @@ async function handleApproveCommand(
 	nonce: string | undefined,
 	cfg: TelclaudeConfig,
 	auditLogger: AuditLogger,
-	recentlySent: Set<string>,
 	mcpConversationStore?: RelayConversationStore,
 ): Promise<void> {
 	if (!nonce) {
@@ -2982,7 +3033,10 @@ async function handleApproveCommand(
 	});
 	if (sideEffectApproval.handled) {
 		if (sideEffectApproval.ok) {
-			await msg.reply("Hermes side-effect approved. The prepared action can execute now.");
+			await msg.reply(
+				sideEffectApproval.execution?.message ??
+					"Hermes side-effect approved. The prepared action can execute now.",
+			);
 		} else {
 			await msg.reply(sideEffectApproval.reason);
 		}
@@ -2993,14 +3047,7 @@ async function handleApproveCommand(
 	const planResult = consumePlanApproval(nonce, msg.chatId);
 	if (planResult.success) {
 		await msg.reply("Plan approved. Executing...");
-		await executeApprovedPlanPhase(
-			msg,
-			cfg,
-			planResult.data,
-			auditLogger,
-			recentlySent,
-			mcpConversationStore,
-		);
+		await executeApprovedPlanPhase(msg, cfg, planResult.data, auditLogger, mcpConversationStore);
 		return;
 	}
 
@@ -3062,14 +3109,7 @@ async function handleApproveCommand(
 		messageThreadId: approval.messageThreadId,
 	};
 
-	await executeApprovedRequest(
-		approvedMsg,
-		cfg,
-		approval,
-		auditLogger,
-		recentlySent,
-		mcpConversationStore,
-	);
+	await executeApprovedRequest(approvedMsg, cfg, approval, auditLogger, mcpConversationStore);
 }
 
 function sideEffectApprovalStepUpForChat(chatId: number): StepUpVerificationMetadata | undefined {
@@ -3259,13 +3299,21 @@ async function executePlanPhase(
 
 	await msg.sendComposing();
 
+	const turnInput = await prepareTurnInput(
+		{ ...approval, msg: { ...msg, body: approval.body }, auditLogger },
+		userId,
+	);
+	if (!turnInput) return;
+
 	// Execute planning query at READ_ONLY tier within session lock
 	let planText = "";
 	let planTurnConversationRef = approval.turnConversationRef;
 	const planRedactor = createStreamingRedactor(undefined, cfg.security?.secretFilter);
 
-	await withSessionLock(
+	const started = await withSessionLock(
+		msg,
 		sessionKey,
+		timeoutSeconds,
 		async () => {
 			const existingSession = getSession(sessionKey);
 			const now = Date.now();
@@ -3284,12 +3332,12 @@ async function executePlanPhase(
 				isNewSession = false;
 			}
 
-			const queryPrompt = `${approval.body}\n\n(Planning mode: describe what you would do, do not execute.)`;
+			const queryPrompt = `${turnInput.prompt}\n\n(Planning mode: describe what you would do, do not execute.)`;
 			const activeProfile = resolveChatProfile(msg.chatId, cfg);
 			const memoryBundle = buildTelegramMemoryBundle({
 				chatId: String(msg.chatId),
 				profileId: activeProfile.profile.id,
-				query: approval.body,
+				query: turnInput.prompt,
 				includeRecentHistory: isNewSession,
 			});
 			const soulAppend = buildSoulPromptAppend(activeProfile.profile, {
@@ -3384,6 +3432,7 @@ async function executePlanPhase(
 		},
 		approval.requestId,
 	);
+	if (!started) return;
 
 	if (!planText) {
 		await msg.reply("Failed to generate execution plan (empty response). Please try again.");
@@ -3490,7 +3539,6 @@ async function executeApprovedPlanPhase(
 	cfg: TelclaudeConfig,
 	planApproval: PlanApproval,
 	auditLogger: AuditLogger,
-	recentlySent: Set<string>,
 	mcpConversationStore?: RelayConversationStore,
 ): Promise<void> {
 	// Freshness check — use plan-specific TTL from config (expiresAt is the source of truth,
@@ -3556,7 +3604,6 @@ async function executeApprovedPlanPhase(
 		observerClassification: planApproval.observerClassification,
 		observerConfidence: planApproval.observerConfidence,
 		requestId: planApproval.requestId,
-		recentlySent,
 		auditLogger,
 		extraSystemPromptAppend: planAppend,
 		mcpConversationStore,
@@ -3569,7 +3616,6 @@ async function executeApprovedRequest(
 	cfg: TelclaudeConfig,
 	approval: PendingApproval,
 	auditLogger: AuditLogger,
-	recentlySent: Set<string>,
 	mcpConversationStore?: RelayConversationStore,
 ): Promise<void> {
 	// SECURITY: Freshness check at execution time
@@ -3637,7 +3683,6 @@ async function executeApprovedRequest(
 		observerClassification: approval.observerClassification,
 		observerConfidence: approval.observerConfidence,
 		requestId: approval.requestId,
-		recentlySent,
 		auditLogger,
 		mcpConversationStore,
 		turnConversationRef: approval.turnConversationRef,

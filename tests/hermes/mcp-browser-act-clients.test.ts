@@ -5,7 +5,6 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type {
 	TelclaudeMcpAuthorityStamp,
 	TelclaudeMcpBrowserActPrepareRequest,
-	TelclaudeMcpBrowserActRequest,
 } from "../../src/hermes/mcp/bridge.js";
 import {
 	createTelclaudeLiveMcpRelayClients,
@@ -48,37 +47,8 @@ describe("Telclaude live MCP browser-act clients", () => {
 		restoreEnv("TELCLAUDE_CONFIG", ORIGINAL_CONFIG);
 	});
 
-	it("refuses inline browser acts before returning any page view", async () => {
-		const surface = recordingSurface();
-		const auditEntries: TelclaudeLiveMcpAuditEntry[] = [];
-		const clients = makeClients({ surface, auditEntries });
-
-		await expect(
-			clients.browseAct(actRequest({ verb: "fill", target: "#qty", submittedValues: "2" })),
-		).rejects.toMatchObject({ code: "browser_act_inline_disabled" });
-
-		// The client still stamps authority before reaching the surface, but no audit success
-		// entry or page view is produced.
-		expect(surface.actCalls).toEqual([
-			expect.objectContaining({
-				actor: "operator",
-				profileId: "ops",
-				mcpDomain: "private",
-				sessionRef: "endpoint-private",
-				url: "https://shop.example.com/cart",
-				verb: "fill",
-				target: "#qty",
-				submittedValues: "2",
-			}),
-		]);
-		expect(auditEntries).toEqual([]);
-	});
-
 	it("fails closed when no browser-act surface is configured", async () => {
 		const clients = makeClients({});
-		await expect(clients.browseAct(actRequest())).rejects.toMatchObject({
-			code: "mcp_tool_not_configured",
-		});
 		await expect(clients.browseActPrepare(prepareRequest())).rejects.toMatchObject({
 			code: "mcp_tool_not_configured",
 		});
@@ -90,9 +60,9 @@ describe("Telclaude live MCP browser-act clients", () => {
 		// Canonical AWS docs example key — never a live credential. gitleaks:allow
 		const fakeKey = ["AKIA", "IOSFODNN7EXAMPLE"].join("");
 		await expect(
-			clients.browseAct(actRequest({ url: `https://shop.example.com/?token=${fakeKey}` })),
+			clients.browseActPrepare(prepareRequest({ url: `https://shop.example.com/?token=${fakeKey}` })),
 		).rejects.toMatchObject({ code: "mcp_outbound_secret_blocked" });
-		expect(surface.actCalls).toEqual([]);
+		expect(surface.prepareCalls).toEqual([]);
 	});
 
 	it("preflights the goto DESTINATION (submittedValues), not just the entry url", async () => {
@@ -103,8 +73,8 @@ describe("Telclaude live MCP browser-act clients", () => {
 		// A clean entry url but a secret-shaped goto destination must fail closed
 		// BEFORE the surface is reached.
 		await expect(
-			clients.browseAct(
-				actRequest({
+			clients.browseActPrepare(
+				prepareRequest({
 					verb: "goto",
 					submittedValues: `https://shop.example.com/go?token=${fakeKey}`,
 				}),
@@ -112,13 +82,13 @@ describe("Telclaude live MCP browser-act clients", () => {
 		).rejects.toMatchObject({ code: "mcp_outbound_secret_blocked" });
 		// A non-http(s) goto destination is rejected (typed) before any browser work.
 		await expect(
-			clients.browseAct(actRequest({ verb: "goto", submittedValues: "file:///etc/passwd" })),
+			clients.browseActPrepare(prepareRequest({ verb: "goto", submittedValues: "file:///etc/passwd" })),
 		).rejects.toMatchObject({ code: "browser_act_goto_destination_invalid" });
 		// A non-string goto destination is rejected too.
 		await expect(
-			clients.browseAct(actRequest({ verb: "goto", submittedValues: { not: "a-string" } })),
+			clients.browseActPrepare(prepareRequest({ verb: "goto", submittedValues: { not: "a-string" } })),
 		).rejects.toMatchObject({ code: "browser_act_goto_destination_invalid" });
-		expect(surface.actCalls).toEqual([]);
+		expect(surface.prepareCalls).toEqual([]);
 
 		// The same preflight runs on the prepare path.
 		await expect(
@@ -260,21 +230,11 @@ function makeApprovalIds(): () => string {
 
 /** A fake act surface that records calls and returns deterministic evidence/binding. */
 function recordingSurface(): BrowserActExecutorSurface & {
-	readonly actCalls: BrowserActSurfaceRequest[];
 	readonly prepareCalls: (BrowserActSurfaceRequest & { readonly actionRef: string })[];
 } {
-	const actCalls: BrowserActSurfaceRequest[] = [];
 	const prepareCalls: (BrowserActSurfaceRequest & { readonly actionRef: string })[] = [];
 	return {
-		actCalls,
 		prepareCalls,
-		async act(request) {
-			actCalls.push(request);
-			return {
-				committing: false,
-				evidence: fakeEvidence(),
-			};
-		},
 		async prepareIntent(request) {
 			prepareCalls.push(request);
 			return {
@@ -285,25 +245,6 @@ function recordingSurface(): BrowserActExecutorSurface & {
 		},
 		async validatePreparedSession() {
 			return { ok: true };
-		},
-	};
-}
-
-function fakeEvidence() {
-	return {
-		schemaVersion: "telclaude.browser.act-evidence.v1" as const,
-		evidenceNonce: "nonce-1",
-		urlHash: "hmac-sha256:url",
-		urlOrigin: "https://shop.example.com",
-		domDigest: "sha256:dom",
-		screenshotHash: `sha256:${"b".repeat(64)}`,
-		screenshotRef: "/relay/media/approval-screenshot.png",
-		revision: "hmac-sha256:fake-revision",
-		submittedValuesHash: "hmac-sha256:values",
-		commitSignal: {
-			forceConfirm: false,
-			reasons: [],
-			observed: { navigation: false, formSubmit: false, mutatingRequest: false },
 		},
 	};
 }
@@ -348,17 +289,6 @@ function stamp(): TelclaudeMcpAuthorityStamp {
 		writableNamespace: "private:ops",
 		endpointId: "endpoint-private",
 		networkNamespace: "netns-private",
-	};
-}
-
-function actRequest(
-	overrides: Partial<TelclaudeMcpBrowserActRequest> = {},
-): TelclaudeMcpBrowserActRequest {
-	return {
-		...stamp(),
-		url: "https://shop.example.com/cart",
-		verb: "fill",
-		...overrides,
 	};
 }
 

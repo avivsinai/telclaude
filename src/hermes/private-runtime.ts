@@ -22,6 +22,7 @@ import {
 } from "../relay/openai-codex-relay-proof.js";
 import type { StreamChunk } from "../runtime/stream.js";
 import { filterOutput, redactSecrets } from "../security/output-filter.js";
+import { StreamingRedactor } from "../security/streaming-redactor.js";
 import {
 	isRelayActionRef,
 	isRelayApprovalRequestId,
@@ -110,7 +111,7 @@ export type HermesRuntimeMcpAuthorityActivation = {
 		readonly connection: TelclaudeMcpAuthorityConnection;
 		readonly nowMs?: number;
 		readonly ttlMs?: number;
-	}): { readonly id: string; readonly expiresAtMs: number };
+	}): { readonly id: string; readonly expiresAtMs: number } | undefined;
 	revoke(id: string, reason?: string, nowMs?: number): boolean;
 };
 
@@ -140,6 +141,8 @@ export type HermesRuntimeEvent =
 			response?: string;
 			success?: boolean;
 			error?: string;
+			/** Proof that the runtime never received the run. */
+			neverStarted?: true;
 			costUsd?: number;
 			numTurns?: number;
 			durationMs?: number;
@@ -388,6 +391,9 @@ export async function* executeHermesPrivateRuntime(input: {
 
 	let response = "";
 	let sawDone = false;
+	// The only redaction of streamed text on this path. Adapters must pass raw
+	// deltas: a redacted delta hides the prefix that identifies the rest of a key.
+	const textRedactor = new StreamingRedactor();
 
 	try {
 		for await (const event of input.runtime.run(runtimeRequest)) {
@@ -402,7 +408,8 @@ export async function* executeHermesPrivateRuntime(input: {
 					break;
 				case "text_delta":
 					response += event.text;
-					yield { type: "text", content: redactHermesRuntimeText(event.text) };
+					// Yield also when all text is held back: consumers use the event as progress.
+					yield { type: "text", content: textRedactor.processChunk(event.text) };
 					break;
 				case "tool_use":
 					yield {
@@ -420,12 +427,14 @@ export async function* executeHermesPrivateRuntime(input: {
 					break;
 				case "done":
 					sawDone = true;
+					if (textRedactor.hasPending()) yield { type: "text", content: textRedactor.flush() };
 					yield {
 						type: "done",
 						result: {
 							response: redactHermesRuntimeText(event.response ?? response),
 							success: event.success ?? true,
 							...(event.error ? { error: redactHermesRuntimeText(event.error) } : {}),
+							...(event.neverStarted ? { neverStarted: true } : {}),
 							costUsd: event.costUsd ?? 0,
 							numTurns: event.numTurns ?? 1,
 							durationMs: event.durationMs ?? Math.max(0, now() - startedAt),
@@ -435,6 +444,7 @@ export async function* executeHermesPrivateRuntime(input: {
 			}
 		}
 		if (!sawDone) {
+			if (textRedactor.hasPending()) yield { type: "text", content: textRedactor.flush() };
 			yield {
 				type: "done",
 				result: {
@@ -448,6 +458,7 @@ export async function* executeHermesPrivateRuntime(input: {
 		}
 	} catch (error) {
 		const message = redactHermesRuntimeText(error instanceof Error ? error.message : String(error));
+		if (textRedactor.hasPending()) yield { type: "text", content: textRedactor.flush() };
 		yield {
 			type: "done",
 			result: {

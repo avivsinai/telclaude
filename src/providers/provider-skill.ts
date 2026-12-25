@@ -88,7 +88,7 @@ function normalizeActions(value: unknown): ActionDoc[] {
 	if (Array.isArray(value)) {
 		return value
 			.map((entry) => {
-				if (typeof entry === "string") return parseActionDocString(entry);
+				if (typeof entry === "string") return parseActionDocString(sanitizePromptData(entry));
 				if (entry && typeof entry === "object") {
 					const record = entry as Record<string, unknown>;
 					const id =
@@ -133,7 +133,7 @@ function normalizeActions(value: unknown): ActionDoc[] {
 					? (record.params as ActionDoc["params"])
 					: undefined;
 			return {
-				id: key,
+				id: sanitizePromptData(key),
 				description,
 				method: record
 					? (coerceDescription(record.method) ?? coerceDescription(record.httpMethod))
@@ -195,7 +195,9 @@ function extractServiceDocs(schema: unknown): ServiceDoc[] {
 			];
 			const credentialFields = normalizeCredentialFields(service.credentialFields);
 			const credentials = Array.isArray(service.credentials)
-				? service.credentials.filter((item): item is string => typeof item === "string")
+				? service.credentials
+						.filter((item): item is string => typeof item === "string")
+						.map(sanitizePromptData)
 				: undefined;
 			const actions = actionCandidates.find((list) => list.length > 0) ?? [];
 			services.push({
@@ -209,7 +211,8 @@ function extractServiceDocs(schema: unknown): ServiceDoc[] {
 			});
 		}
 	} else if (typeof container === "object") {
-		for (const [id, entry] of Object.entries(container as Record<string, unknown>)) {
+		for (const [key, entry] of Object.entries(container as Record<string, unknown>)) {
+			const id = sanitizePromptData(key);
 			if (!entry || typeof entry !== "object") {
 				services.push({ id, actions: [] });
 				continue;
@@ -224,7 +227,9 @@ function extractServiceDocs(schema: unknown): ServiceDoc[] {
 			];
 			const credentialFields = normalizeCredentialFields(service.credentialFields);
 			const credentials = Array.isArray(service.credentials)
-				? service.credentials.filter((item): item is string => typeof item === "string")
+				? service.credentials
+						.filter((item): item is string => typeof item === "string")
+						.map(sanitizePromptData)
 				: undefined;
 			const actions = actionCandidates.find((list) => list.length > 0) ?? [];
 			services.push({

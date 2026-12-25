@@ -529,8 +529,16 @@ async function processLine(
 	clientId: string,
 	acl?: VaultSocketAcl,
 ): Promise<VaultResponse> {
+	let parsed: unknown;
 	try {
-		const parsed = JSON.parse(line);
+		parsed = JSON.parse(line);
+	} catch {
+		// SECURITY: JSON parse errors can quote the request, including credentials.
+		logger.warn({ clientId, error: "malformed JSON", lineLength: line.length }, "invalid request");
+		return { type: "error", error: "Invalid request" };
+	}
+
+	try {
 		const request = VaultRequestSchema.parse(parsed);
 		return await handleRequest(request, clientId, acl);
 	} catch (err) {

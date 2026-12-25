@@ -60,7 +60,8 @@ describe("BrowserCookieStore", () => {
 		store.putSession(record());
 		const raw = readFileSync(filePath, "utf8");
 		expect(raw).not.toContain("secret-cookie-value");
-		expect(raw).not.toContain("SID");
+		// Quoted: the bare name "SID" can occur by chance inside base64 ciphertext.
+		expect(raw).not.toContain('"SID"');
 	});
 
 	it("lists metadata only (never storageState), newest first", () => {

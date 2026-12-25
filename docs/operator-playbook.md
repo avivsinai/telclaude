@@ -86,6 +86,13 @@ Cron actions cover `--private`, `--social [serviceId]`, `--curator-scan`, and `-
 
 Cron jobs and the interval heartbeat are mutually exclusive per target — pick one or the other.
 
+What happens when a run goes wrong:
+
+- `cron run <id>` before the time of an `--at` job is an extra run; the scheduled run stays.
+- A one-shot `--prompt` job starts again (after 1 and 5 minutes) only when the agent runtime could not be reached at all. Any other failure ends the job, because the prompt may already have acted. A job with a preprocess command is not started again.
+- When the relay restarts during a prompt or heartbeat run, the result is unknown. The run is recorded as an error and is not repeated; a recurring job continues at its next time.
+- A failed one-shot job and an interrupted run send an alert to the chat of the job, or to the admin chats when the job has no chat or that chat cannot be reached. An alert that cannot be sent is tried again every 10 minutes for 24 hours. Alerts need the scheduler (`cron.enabled`).
+
 ### Level 4 — Cron, signed webhooks, and a Codex peer
 
 External systems trigger cron jobs over a localhost-only signed webhook receiver (`src/webhooks/server.ts`). Operators register a webhook against a preconfigured cron job, with HMAC, CIDR allowlist, and per-webhook rate limit:
@@ -101,7 +108,7 @@ echo -n "$WEBHOOK_SECRET" | pnpm dev maintenance webhooks add \
 pnpm dev maintenance webhooks list
 ```
 
-The receiver requires a loopback `Host`, valid signature in the `X-Webhook-Signature` header, and the target cron job to be enabled; otherwise it fails closed (`src/webhooks/auth.ts`, `src/webhooks/policy.ts`, `src/webhooks/server.ts`).
+The receiver requires a loopback `Host`, valid signature in the `X-Webhook-Signature` header, and the target cron job to be enabled; otherwise it fails closed (`src/webhooks/auth.ts`, `src/webhooks/policy.ts`, `src/webhooks/server.ts`). A trigger that arrives while the target job runs stays queued and runs after it.
 
 Codex is the delegated work-unit peer (`src/agent-runtime/codex-work-unit.ts`, `.claude/skills/codex-work-unit/SKILL.md`). From Telegram:
 
@@ -111,13 +118,9 @@ Codex is the delegated work-unit peer (`src/agent-runtime/codex-work-unit.ts`, `
 
 Defaults: read-only sandbox, no `--write` without FULL_ACCESS, blocked entirely for SOCIAL chats, `--cwd` confined to the workspace, model must be in `CODEX_EXECUTABLE_MODELS`. Results land as background-job cards; treat them as untrusted data per the skill instructions.
 
-### Update and deploy from Telegram
+### Update status from Telegram
 
-Use `/update` to compare the running relay version and revision with GitHub `main`. Use `/update deploy` as an admin to mint a short confirmation token, then resend the exact confirmation command to dispatch the existing `ci.yml` workflow on `main`.
-
-The workflow still runs Verify before Deploy, keeps production deploy concurrency non-cancelling, and finishes with the live Hermes runtime gates. The relay may restart during Deploy; the startup banner is the source of truth for the active post-deploy revision.
-
-Operator setup: the GitHub App used by telclaude must have `Actions: write` on this repository. If dispatch is denied, run `gh workflow run ci.yml --ref main` from the control room as the manual fallback.
+Use `/update` to compare the running relay version and revision with GitHub `main`. `main` deploys by itself after its checks pass; there is no deploy command. The relay restarts during a deploy, and the startup banner is the source of truth for the active revision.
 
 At this level the operator stops starting most tasks manually — cron and webhooks push work into the chat, Codex absorbs bounded delegations, and Telegram is mostly a review surface.
 
@@ -134,7 +137,7 @@ Two distinct surfaces. Don't conflate them.
 
 **Runtime** — `~/.telclaude/` on host (or the mounted data dir inside Docker, see `src/utils.ts:CONFIG_DIR`):
 
-- SQLite stores: cards, cron jobs, webhooks, curator queue, sessions, audit logs, skill telemetry, JTI replay table.
+- SQLite stores: cards, cron jobs, webhooks, curator queue, sessions, audit logs, JTI replay table.
 - Snapshots from `skill-manage` operations (`.telclaude-managed.json` metadata + tarball snapshots).
 - Vault encrypted credential file, vault Unix socket.
 - Generated `MEMORY.md` materialised into Claude's project memory path immediately before each query.
@@ -209,7 +212,7 @@ Three ways telclaude receives work:
 2. **`/profile switch <id>`.** Rebinds the chat. Subsequent messages, including async cards landing in the chat, use the new profile.
 3. **Cron + webhooks.** Asynchronous delivery. Results show up as cards in the configured `--delivery` target. The card lifecycle (revision counter, callback ACK, liveness re-check) is the source of truth, not in-flight memory — see `docs/architecture.md`'s "Telegram Cards" section.
 
-The curator inbox (`/curator`, `src/commands/curator.ts`) sits across all three: it collects local suggestions (unused skills, cron hardening, background attention, memory queue) and lets the operator accept or reject them. Signed producer items from peer agents (`claude-code`, `codex`) flow through `curator sign-producer` and `curator submit-signed`.
+The curator inbox (`/curator`, `src/commands/curator.ts`) sits across all three: it collects local suggestions (cron hardening, background attention, memory queue) and lets the operator accept or reject them. Signed producer items from peer agents (`claude-code`, `codex`) flow through `curator sign-producer` and `curator submit-signed`.
 
 ## Workflow recipes
 
@@ -291,7 +294,7 @@ pnpm dev hermes network-probes --allow-run
 pnpm dev hermes verify-live
 ```
 
-Treat `doctor` + `probes` + `verify-live` as the **Hermes runtime** readiness gate: doctor fails closed unless the pinned feature-probe matrix and compatibility lockfile are present and green, `prove --upstream-clean` proves the checkout is unmodified upstream, and `verify-live` exercises the live contained runtime end to end. These commands are not a prerequisite for Clalit pills or secretless Grok reads.
+Treat `doctor` + `probes` + `verify-live` as the **Hermes runtime** readiness gate: doctor fails closed unless the recorded feature-probe matrix and compatibility lockfile are present, green and consistent (it runs no probe, and only warns when the lockfile is older than the source), `prove --upstream-clean` proves the checkout is unmodified upstream, and `verify-live` exercises the live contained runtime end to end. These commands are not a prerequisite for Clalit pills or secretless Grok reads.
 
 ### Clalit / Grok product canaries
 
@@ -308,7 +311,7 @@ Do not run `pnpm dev hermes prove --upstream-clean` or `pnpm dev hermes verify-l
 Personal/family usability needs more than a contained runtime. The operational baseline is:
 
 - **Google provider:** `providers[].id="google"` with `gmail`, `calendar`, `drive`, and `contacts`, plus a matching `security.network.privateEndpoints` entry for `google-services:3002`. Hermes gets this only through relay-issued authority (`hermes.privateRuntime.providerScopes` or the bound profile's `providerScopes`). An unscoped authority still denies provider reads and writes.
-- **Provider writes:** Gmail draft creation, calendar mutations, Drive writes, and future write-capable providers must stay on the two-phase path: `tc_provider_prepare_write` -> human approval/TOTP -> `tc_provider_execute_write`. Do not add inline write shortcuts to connector setup.
+- **Provider writes:** Gmail draft creation, calendar mutations, Drive writes, and future write-capable providers must stay on the two-phase path: `tc_provider_prepare_write` -> human approval/TOTP -> execute (the relay runs the write on `/approve` and replies with the result; the agent can also call `tc_provider_execute_write` in the same turn). Do not add inline write shortcuts to connector setup.
 - **Web:** `web.fetch` is relay-served; arbitrary public browsing needs `TELCLAUDE_NETWORK_MODE=permissive` while metadata and RFC1918 destinations remain blocked. `web.search` additionally needs `TELCLAUDE_BRAVE_SEARCH_API_KEY` or the Brave key in the host keychain.
 - **Edge channels:** Telegram is the primary inbound operator surface. WhatsApp is the live edge transport through `whatsapp-bridge`; outbound sends require `TELCLAUDE_WHATSAPP_BRIDGE_SECRET` plus `TELCLAUDE_WHATSAPP_ALLOWED_RECIPIENTS`, and inbound bridge events require `TELCLAUDE_WHATSAPP_INBOUND_SECRET` plus `TELCLAUDE_WHATSAPP_INBOUND_OPERATOR_ADDRESSES`. Keep real phone numbers in local `.env` / private deployment secrets only. Gmail/email access is the Google provider, not a standalone edge email connector.
 
@@ -366,7 +369,7 @@ policy, and is covered by the steady-state Hermes proofs.
 The cutover completed; Hermes is the only runtime. What remains is the recurring proof loop, run after every Hermes pin bump or containment change:
 
 - **`prove --upstream-clean`** — the pinned Hermes checkout is byte-identical to upstream: no diff, no patch, no monkeypatch, no runtime source replacement.
-- **`probes` / `probe <surface> --allow-run`** — regenerate the feature-probe matrix from observed evidence (headless execution, API-server and served-MCP containment, served-MCP memory air-gap, skills allowlist, model relay, edge adapters, providers, workflows, side-effect ledger).
+- **`probes` / `probe <surface> --allow-run`** — regenerate the feature-probe matrix from observed evidence (headless execution, API-server and served-MCP containment, served-MCP memory air-gap, skills allowlist, model relay, edge adapters, providers, side-effect ledger).
 - **`network-probes --allow-run`** — gated egress isolation: the relay/control URL stays reachable while direct calls to providers, the vault, the model provider, and DNS exfil targets are all denied. `--posture` is `agent-iptables` or `contained-internal`. Use `--defer-attestation` only to capture an unsigned diagnostic run report; `--from-report` promotes already-attested reports into canonical artifacts.
 - **`doctor --probes --compat-lock`** — fails closed unless the matrix and the pin-bound compatibility lockfile are present, schema-valid, and green.
 - **`verify-live`** — the live canary: exercises the contained runtime, live MCP, and provider canaries end to end.

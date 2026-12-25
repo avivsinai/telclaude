@@ -388,32 +388,42 @@ function scanFile(filePath: string, relativeToSkill: string): ScanFinding[] {
 	const findings: ScanFinding[] = [];
 	const ext = path.extname(filePath).toLowerCase();
 
-	// Check file size
-	let stat: fs.Stats;
+	// Open once and stat, sniff and read through the descriptor, so all checks see
+	// the same file. O_NOFOLLOW refuses a file that was swapped for a symlink after
+	// collectFiles listed it as a regular file, and O_NONBLOCK keeps a file swapped
+	// for a FIFO from blocking the open (fstat + isFile then rejects it).
+	let fd: number;
 	try {
-		stat = fs.statSync(filePath);
+		fd = fs.openSync(
+			filePath,
+			fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0),
+		);
 	} catch {
 		return findings;
 	}
 
-	if (stat.size > MAX_SCAN_FILE_SIZE) {
-		findings.push({
-			rule: "oversized-file",
-			message: `File is ${(stat.size / 1024).toFixed(0)}KB — unusually large for a skill`,
-			severity: "medium",
-			file: relativeToSkill,
-		});
-		return findings; // Don't scan oversized files
-	}
+	let content: string;
+	try {
+		const stat = fs.fstatSync(fd);
+		if (!stat.isFile()) {
+			return findings;
+		}
 
-	if (!SCANNABLE_EXTENSIONS.has(ext)) {
-		// Check if it's a binary file
-		if (stat.size > 0) {
-			try {
+		if (stat.size > MAX_SCAN_FILE_SIZE) {
+			findings.push({
+				rule: "oversized-file",
+				message: `File is ${(stat.size / 1024).toFixed(0)}KB — unusually large for a skill`,
+				severity: "medium",
+				file: relativeToSkill,
+			});
+			return findings; // Don't scan oversized files
+		}
+
+		if (!SCANNABLE_EXTENSIONS.has(ext)) {
+			// Check if it's a binary file
+			if (stat.size > 0) {
 				const head = Buffer.alloc(512);
-				const fd = fs.openSync(filePath, "r");
 				fs.readSync(fd, head, 0, 512, 0);
-				fs.closeSync(fd);
 				if (head.includes(0)) {
 					findings.push({
 						rule: "binary-file",
@@ -422,18 +432,15 @@ function scanFile(filePath: string, relativeToSkill: string): ScanFinding[] {
 						file: relativeToSkill,
 					});
 				}
-			} catch {
-				// Ignore read errors
 			}
+			return findings;
 		}
-		return findings;
-	}
 
-	let content: string;
-	try {
-		content = fs.readFileSync(filePath, "utf-8");
+		content = fs.readFileSync(fd, "utf-8");
 	} catch {
 		return findings;
+	} finally {
+		fs.closeSync(fd);
 	}
 
 	// Path-level checks on the relative path itself

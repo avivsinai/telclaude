@@ -167,6 +167,9 @@ export function createTelclaudeLiveMcpConnectionResolver(
 			if (peerAddress && allowedPeers && !allowedPeers.has(peerAddress)) {
 				throw new Error("live MCP runtime peerAddress is not in allowedPeerAddresses");
 			}
+			if (!peerAddress && allowedPeers && allowedPeers.size > 1) {
+				throw new Error("live MCP runtime peerAddress is required when several peers are allowed");
+			}
 			const record: RuntimeAuthorityActivationRecord = {
 				id: token,
 				authorityHandle,

@@ -31,7 +31,7 @@ import {
 import type { HouseholdReminder } from "../../household-reminders/types.js";
 import { getChildLogger } from "../../logging.js";
 import type { MemorySnapshotRequest } from "../../memory/rpc.js";
-import { handleMemoryPropose, handleMemorySnapshot } from "../../memory/rpc.js";
+import { handleMemoryPropose, handleMemorySnapshot, MAX_QUERY_LIMIT } from "../../memory/rpc.js";
 import {
 	isHouseholdMemorySource,
 	isSocialMemorySource,
@@ -116,7 +116,6 @@ import type {
 	TelclaudeMcpBridgeDependencies,
 	TelclaudeMcpBrowseRequest,
 	TelclaudeMcpBrowserActPrepareRequest,
-	TelclaudeMcpBrowserActRequest,
 	TelclaudeMcpDomain,
 	TelclaudeMcpGithubGetTreeRequest,
 	TelclaudeMcpGithubListRefsRequest,
@@ -222,9 +221,9 @@ export type CreateTelclaudeLiveMcpRelayClientsOptions = {
 	 */
 	readonly browser?: BrowseExecutor;
 	/**
-	 * Relay-owned interactive browser-act surface backing tc_browse_act /
-	 * tc_browse_act_prepare. Omitted until a live tc-browser endpoint is wired —
-	 * the act tools then fail closed with a typed not-configured error. The
+	 * Relay-owned interactive browser-act surface backing tc_browse_act_prepare.
+	 * Omitted until a live tc-browser endpoint is wired — the tool then fails
+	 * closed with a typed not-configured error. The
 	 * committing-act EXECUTE path is served separately by the ledger's
 	 * browser-write committer (injected at the live MCP server), not here.
 	 */
@@ -362,7 +361,6 @@ export type TelclaudeMcpCapabilityClients = Pick<
 	| "webFetch"
 	| "webSearch"
 	| "browse"
-	| "browseAct"
 	| "browseActPrepare"
 	| "browseActExecute"
 	| "imageGenerate"
@@ -394,9 +392,6 @@ export function createNotConfiguredTelclaudeMcpCapabilityClients(): TelclaudeMcp
 		},
 		async browse() {
 			throw new TelclaudeLiveMcpToolNotConfiguredError("tc_browse");
-		},
-		async browseAct() {
-			throw new TelclaudeLiveMcpToolNotConfiguredError("tc_browse_act");
 		},
 		async browseActPrepare() {
 			throw new TelclaudeLiveMcpToolNotConfiguredError("tc_browse_act_prepare");
@@ -622,7 +617,6 @@ export function createTelclaudeLiveMcpRelayClients(
 				...(request.turnConversationRef
 					? { turnConversationRef: request.turnConversationRef }
 					: {}),
-				...(request.idempotencyKey ? { idempotencyKey: request.idempotencyKey } : {}),
 			});
 			await requestHumanApproval(options.ledger, record, options.requestSideEffectApproval);
 			const bindingKey =
@@ -641,12 +635,14 @@ export function createTelclaudeLiveMcpRelayClients(
 			const result = handleMemorySnapshot({
 				...filters,
 				sources: [request.memorySource],
-				limit: request.limit,
+				limit: MAX_QUERY_LIMIT,
 			});
 			if (!result.ok) throw new Error(result.error);
 			const query = request.query.trim().toLowerCase();
 			return {
-				entries: result.value.entries.filter((entry) => memoryEntryMatches(entry, query)),
+				entries: result.value.entries
+					.filter((entry) => memoryEntryMatches(entry, query))
+					.slice(0, request.limit),
 			};
 		},
 
@@ -663,6 +659,7 @@ export function createTelclaudeLiveMcpRelayClients(
 						},
 					],
 					userId: request.actorId,
+					chatId: telegramChatIdForTurn(conversationStore, request),
 				},
 				{ source: request.memorySource, userId: request.actorId },
 			);
@@ -967,29 +964,6 @@ export function createTelclaudeLiveMcpRelayClients(
 				truncated: result.truncated,
 			});
 			return result;
-		},
-
-		async browseAct(request: TelclaudeMcpBrowserActRequest) {
-			assertAuthorityMemoryBoundary(request);
-			enforceRateLimit("web_browse", request.actorId, webRateLimit());
-			// Same egress preflight as a browse: refuse a secret-shaped entry URL
-			// before any browser work. For a `goto` the real navigation target is the
-			// submittedValues string (NOT request.url), so preflight that destination
-			// too — secret-shaped or non-http(s) destinations fail closed here. (goto is
-			// committing, so the executor below also refuses it inline; this guards the
-			// destination before any browser/executor work regardless.)
-			assertSafeWebEgress(request.url, "url");
-			assertSafeBrowserGotoDestination(request.verb, request.submittedValues);
-			if (!options.browserAct) {
-				throw new TelclaudeLiveMcpToolNotConfiguredError("tc_browse_act");
-			}
-			consumeRateLimit("web_browse", request.actorId);
-			// Inline browser mutation is intentionally disabled at the relay surface;
-			// the typed fail-closed error tells the runtime to prepare + approve.
-			await options.browserAct.act(
-				browserActSurfaceRequest(request, request.verb, request.target, request.submittedValues),
-			);
-			throw new BrowserActInlineDisabledError();
 		},
 
 		async browseActPrepare(request: TelclaudeMcpBrowserActPrepareRequest) {
@@ -1765,6 +1739,24 @@ function resolveOutboundTurnAuthority(
 	return turn;
 }
 
+/** The prompt memory of a Telegram turn is read per chat, so a fact must carry the chat of its turn. */
+function telegramChatIdForTurn(
+	store: RelayConversationStore,
+	request: TelclaudeMcpAuthorityStamp,
+): string | undefined {
+	if (request.domain !== "private" || !request.turnConversationRef) return undefined;
+	const turn = store.resolveInboundTurn(request.turnConversationRef);
+	if (
+		!turn ||
+		turn.profileId !== request.profileId ||
+		turn.mcpDomain !== request.domain ||
+		turn.senderActorId !== request.actorId
+	) {
+		throw new Error("memory turn authority unavailable or unauthorized");
+	}
+	return /^telegram:(-?\d+)$/.exec(turn.conversationId)?.[1];
+}
+
 function outboundAutoGrantProvenance(
 	conversation: RelayConversation,
 	actorId: string,
@@ -2092,14 +2084,6 @@ class BrowserGotoDestinationError extends Error {
 	constructor() {
 		super("browser act goto destination must be an http(s) URL string");
 		this.name = "BrowserGotoDestinationError";
-	}
-}
-
-class BrowserActInlineDisabledError extends Error {
-	readonly code = "browser_act_inline_disabled";
-	constructor() {
-		super("inline browser acts are disabled; use prepare + approval + execute");
-		this.name = "BrowserActInlineDisabledError";
 	}
 }
 

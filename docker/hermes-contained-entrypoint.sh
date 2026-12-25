@@ -466,7 +466,6 @@ mcp_servers:
         - tc_schedule_cancel
         - tc_schedule_update
         - tc_browse
-        - tc_browse_act
         - tc_browse_act_prepare
         - tc_browse_act_execute
         - tc_github_list_repos
