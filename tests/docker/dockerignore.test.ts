@@ -35,6 +35,7 @@ describe("Docker build context", () => {
 			".env",
 			".env.production",
 			"prod.env",
+			"prod.env.local",
 			"telclaude.json",
 			"telclaude-private.json",
 			"telclaude.runtime.json",

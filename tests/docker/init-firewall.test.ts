@@ -74,7 +74,8 @@ describe("docker firewall scripts", { timeout: 20_000 }, () => {
 	}
 
 	beforeEach(() => {
-		dir = fs.mkdtempSync(path.join(os.tmpdir(), "telclaude-firewall-"));
+		// Not "telclaude-firewall-": on Linux the path would match the /tmp replacement below.
+		dir = fs.mkdtempSync(path.join(os.tmpdir(), "tc-fw-test-"));
 		fs.mkdirSync(file("bin"));
 		for (const [name, body] of Object.entries(STUBS)) {
 			fs.writeFileSync(path.join(file("bin"), name), `#!/bin/bash\n${body}\n`, { mode: 0o755 });

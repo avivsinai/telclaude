@@ -27,8 +27,8 @@ dist/
 
 # Environment files and private config, at every depth (pass them at run time)
 **/.env
-**/.env.*
 **/*.env
+**/*.env.*
 !**/.env.example
 **/telclaude.json
 **/telclaude-private.json

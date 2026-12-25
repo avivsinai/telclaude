@@ -341,7 +341,7 @@ provider actions; provider writes still use prepare -> approval/TOTP -> execute.
 
 2. **Start your sidecar** - it should expose `/v1/{service}/{action}` endpoints.
 
-3. **The firewall allows** the hosts and ports in `security.network.privateEndpoints` of the mounted `telclaude.json` (read at start and at each refresh). A provider that you add with `telclaude providers` or from Telegram is stored in `telclaude.runtime.json`, which the firewall does not read: add its host to `TELCLAUDE_INTERNAL_HOSTS` (keep the hosts that are already there) and recreate the relay container.
+3. **The firewall allows** the hosts of `providers[]` and the hosts and ports in `security.network.privateEndpoints` of the mounted `telclaude.json` (read at start and at each refresh). A provider that you add with `telclaude providers` or from Telegram is stored in `telclaude.runtime.json`, which the firewall does not read: add its host to `TELCLAUDE_INTERNAL_HOSTS` (keep the hosts that are already there) and recreate the relay container.
 
 **OTP flow:** When a provider returns `challenge_pending`, the user completes verification via Telegram:
 ```
