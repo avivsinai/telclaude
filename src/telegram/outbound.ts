@@ -329,8 +329,14 @@ async function scanFileForSecrets(
 			return { safe: true };
 		}
 
-		// Filter file content
-		const filterResult = filterWithOptionalConfig(content, secretFilterConfig);
+		let filterResult: FilterResult;
+		try {
+			filterResult = filterWithOptionalConfig(content, secretFilterConfig);
+		} catch (err) {
+			// Very long matches can overflow the stack of the regex engine.
+			logger.error({ error: String(err) }, "BLOCKED: secret scan failed on file content");
+			return { safe: false, reason: "File could not be scanned for secrets." };
+		}
 		if (filterResult.blocked) {
 			logger.error(
 				{

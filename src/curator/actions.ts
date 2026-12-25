@@ -1,22 +1,13 @@
-import { collectCronHardeningItems, collectUnusedSkillItems } from "./collectors.js";
+import { collectCronHardeningItems } from "./collectors.js";
 import { listCuratorItems, upsertCuratorItem } from "./store.js";
 import type { CuratorScanResult } from "./types.js";
 
 export function runCuratorScan(options?: {
 	producerKind?: "system" | "claude-code" | "codex";
 	producerId?: string;
-	cwd?: string;
 	nowMs?: number;
-	unusedSkillStaleAfterMs?: number;
 }): CuratorScanResult {
-	const items = [
-		...collectCronHardeningItems(),
-		...collectUnusedSkillItems({
-			cwd: options?.cwd,
-			nowMs: options?.nowMs,
-			staleAfterMs: options?.unusedSkillStaleAfterMs,
-		}),
-	];
+	const items = collectCronHardeningItems();
 	for (const item of items) {
 		upsertCuratorItem(
 			{

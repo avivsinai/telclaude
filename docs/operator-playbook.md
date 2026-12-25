@@ -137,7 +137,7 @@ Two distinct surfaces. Don't conflate them.
 
 **Runtime** — `~/.telclaude/` on host (or the mounted data dir inside Docker, see `src/utils.ts:CONFIG_DIR`):
 
-- SQLite stores: cards, cron jobs, webhooks, curator queue, sessions, audit logs, skill telemetry, JTI replay table.
+- SQLite stores: cards, cron jobs, webhooks, curator queue, sessions, audit logs, JTI replay table.
 - Snapshots from `skill-manage` operations (`.telclaude-managed.json` metadata + tarball snapshots).
 - Vault encrypted credential file, vault Unix socket.
 - Generated `MEMORY.md` materialised into Claude's project memory path immediately before each query.
@@ -212,7 +212,7 @@ Three ways telclaude receives work:
 2. **`/profile switch <id>`.** Rebinds the chat. Subsequent messages, including async cards landing in the chat, use the new profile.
 3. **Cron + webhooks.** Asynchronous delivery. Results show up as cards in the configured `--delivery` target. The card lifecycle (revision counter, callback ACK, liveness re-check) is the source of truth, not in-flight memory — see `docs/architecture.md`'s "Telegram Cards" section.
 
-The curator inbox (`/curator`, `src/commands/curator.ts`) sits across all three: it collects local suggestions (unused skills, cron hardening, background attention, memory queue) and lets the operator accept or reject them. Signed producer items from peer agents (`claude-code`, `codex`) flow through `curator sign-producer` and `curator submit-signed`.
+The curator inbox (`/curator`, `src/commands/curator.ts`) sits across all three: it collects local suggestions (cron hardening, background attention, memory queue) and lets the operator accept or reject them. Signed producer items from peer agents (`claude-code`, `codex`) flow through `curator sign-producer` and `curator submit-signed`.
 
 ## Workflow recipes
 
@@ -294,7 +294,7 @@ pnpm dev hermes network-probes --allow-run
 pnpm dev hermes verify-live
 ```
 
-Treat `doctor` + `probes` + `verify-live` as the **Hermes runtime** readiness gate: doctor fails closed unless the pinned feature-probe matrix and compatibility lockfile are present and green, `prove --upstream-clean` proves the checkout is unmodified upstream, and `verify-live` exercises the live contained runtime end to end. These commands are not a prerequisite for Clalit pills or secretless Grok reads.
+Treat `doctor` + `probes` + `verify-live` as the **Hermes runtime** readiness gate: doctor fails closed unless the recorded feature-probe matrix and compatibility lockfile are present, green and consistent (it runs no probe, and only warns when the lockfile is older than the source), `prove --upstream-clean` proves the checkout is unmodified upstream, and `verify-live` exercises the live contained runtime end to end. These commands are not a prerequisite for Clalit pills or secretless Grok reads.
 
 ### Clalit / Grok product canaries
 
@@ -369,7 +369,7 @@ policy, and is covered by the steady-state Hermes proofs.
 The cutover completed; Hermes is the only runtime. What remains is the recurring proof loop, run after every Hermes pin bump or containment change:
 
 - **`prove --upstream-clean`** — the pinned Hermes checkout is byte-identical to upstream: no diff, no patch, no monkeypatch, no runtime source replacement.
-- **`probes` / `probe <surface> --allow-run`** — regenerate the feature-probe matrix from observed evidence (headless execution, API-server and served-MCP containment, served-MCP memory air-gap, skills allowlist, model relay, edge adapters, providers, workflows, side-effect ledger).
+- **`probes` / `probe <surface> --allow-run`** — regenerate the feature-probe matrix from observed evidence (headless execution, API-server and served-MCP containment, served-MCP memory air-gap, skills allowlist, model relay, edge adapters, providers, side-effect ledger).
 - **`network-probes --allow-run`** — gated egress isolation: the relay/control URL stays reachable while direct calls to providers, the vault, the model provider, and DNS exfil targets are all denied. `--posture` is `agent-iptables` or `contained-internal`. Use `--defer-attestation` only to capture an unsigned diagnostic run report; `--from-report` promotes already-attested reports into canonical artifacts.
 - **`doctor --probes --compat-lock`** — fails closed unless the matrix and the pin-bound compatibility lockfile are present, schema-valid, and green.
 - **`verify-live`** — the live canary: exercises the contained runtime, live MCP, and provider canaries end to end.

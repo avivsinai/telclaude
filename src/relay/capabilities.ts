@@ -19,9 +19,7 @@ import { resolveConfigPath, resolveRuntimeConfigPath } from "../config/path.js";
 import { getOperatorProfile } from "../config/profiles.js";
 import { getChatActiveProfileId } from "../config/sessions.js";
 import { readEnv } from "../env.js";
-import { readHermesPrivateRuntimeEffectiveState } from "../hermes/private-runtime-control.js";
 import {
-	buildInternalResponseProof,
 	type InternalAuthScope,
 	isInternalAuthScope,
 	verifyInternalAuth,
@@ -533,26 +531,6 @@ function handleGitProxyTokenMint(
 	});
 
 	writeJson(res, 200, { token, expiresInMs: ttlMs, policy });
-}
-
-function writeRelayProvenJson(
-	req: http.IncomingMessage,
-	res: http.ServerResponse,
-	status: number,
-	requestPath: string,
-	requestBody: string,
-	payload: Record<string, unknown>,
-	scope: InternalAuthScope,
-): void {
-	const unsignedBody = JSON.stringify(payload);
-	const relayProof = buildInternalResponseProof(
-		req.method ?? "POST",
-		requestPath,
-		requestBody,
-		unsignedBody,
-		{ scope },
-	);
-	writeJson(res, status, { ...payload, relayProof });
 }
 
 function parseBody(req: http.IncomingMessage, maxBytes: number): Promise<string> {
@@ -1136,7 +1114,6 @@ export function startCapabilityServer(options: CapabilityServerOptions = {}): ht
 					allowedPaths.add("/v1/config.providers.refresh");
 					allowedPaths.add("/v1/config.providers.upsert");
 					allowedPaths.add("/v1/config.providers.remove");
-					allowedPaths.add("/v1/hermes.private-runtime.status");
 				}
 				if (!allowedPaths.has(requestPath)) {
 					writeJson(res, 403, { error: "Forbidden." });
@@ -1272,23 +1249,6 @@ export function startCapabilityServer(options: CapabilityServerOptions = {}): ht
 					removedProvider: result.removedProvider,
 					removedPrivateEndpoint: result.removedPrivateEndpoint,
 				});
-				return;
-			}
-
-			if (requestPath === "/v1/hermes.private-runtime.status") {
-				if (!isOperatorScope(authResult.scope)) {
-					writeJson(res, 403, { error: "Forbidden." });
-					return;
-				}
-				writeRelayProvenJson(
-					req,
-					res,
-					200,
-					requestPath,
-					body,
-					readHermesPrivateRuntimeEffectiveState() as unknown as Record<string, unknown>,
-					authResult.scope,
-				);
 				return;
 			}
 

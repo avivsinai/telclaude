@@ -56,6 +56,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Telegram: when a restart interrupts a turn, the chat gets one notice that asks to check and to send the message again. Before, "Thinking..." stayed for ever.
 - Telegram: a message with the same text as the last answer of the bot, for example "Yes", is no longer dropped without a reply.
 - WhatsApp: a reply that falls in a reconnect waits up to 15 seconds for the connection and is then sent. Before, it was refused and it restarted the connection attempt. The bridge also connects again after a failed connection attempt.
+- Social: each notification is answered or ignored once. Before, every heartbeat asked the model again about the same mentions and could reply again.
+- Social: a post, quote or reply is sent once. After a timeout or a connection reset the outcome is unknown, so it is not sent again; for a post or quote the operator gets an alert. A post or quote idea stays queued when the connection was never made. A thread is not tried again after any such error, and the operator gets an alert.
+- Curator: the "skill looks unused" suggestion is gone. Nothing recorded skill use, so it named every agent skill older than 30 days.
+- Removed `hermes private-runtime status`: it always returned the same constant. Use `hermes verify-live` to check the runtime.
+- Removed the `workflow.cron` and `workflow.longrun` probes and the social posting, public-social and raw-attachment probe cases that tested code nothing else used. The live checks for these denials are unchanged.
+- `hermes doctor --probes --compat-lock` warns with the number of lockfile digests that no longer match the source. The exit code is unchanged.
+- Security: a text file is not sent to Telegram when its secret scan fails. Before, a very long match crashed the scan and the file was sent. Some text files of several MB with one very long unbroken run of characters are now refused.
+- `hermes verify-live` fails the memory and provider checks when the tool call returned an error or no result. Before, a call was enough, so an expired provider login looked healthy.
 
 ## [0.11.0] - 2026-12-21
 ### Changed

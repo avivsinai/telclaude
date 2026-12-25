@@ -44,7 +44,7 @@ import {
 	SERVED_MCP_REQUIRED_PROPERTY_NAMES,
 } from "../../src/hermes/served-mcp-containment.js";
 import { installSkillFromDir } from "../../src/hermes/skills-catalog.js";
-import { buildInternalResponseProof, generateKeyPair } from "../../src/internal-auth.js";
+import { generateKeyPair } from "../../src/internal-auth.js";
 import { verifyOpenAiCodexPeerBoundProxyToken } from "../../src/relay/openai-codex-proxy.js";
 import {
 	type OpenAiCodexRelayProof,
@@ -52,7 +52,6 @@ import {
 	openAiCodexRelayProofTokenSha256,
 	signOpenAiCodexRelayProof,
 } from "../../src/relay/openai-codex-relay-proof.js";
-import { shutdownTokenClient } from "../../src/relay/rpc-auth-client.js";
 
 const hermesPin = { version: "0.15.1" };
 const CLI_HEADLESS_TEST_RELAY_IP = "10.88.93.10";
@@ -279,14 +278,6 @@ async function runHermesCommand(
 	}
 }
 
-function privateRuntimeSubcommands(): string[] {
-	const program = new Command();
-	registerHermesCommand(program);
-	const hermes = program.commands.find((command) => command.name() === "hermes");
-	const privateRuntime = hermes?.commands.find((command) => command.name() === "private-runtime");
-	return privateRuntime?.commands.map((command) => command.name()).sort() ?? [];
-}
-
 async function runHermesCommandWithEnv(
 	args: string[],
 	env: Record<string, string>,
@@ -355,30 +346,6 @@ function networkProbeRunReport() {
 		},
 		evidence,
 	};
-}
-
-function hermesRuntimeState() {
-	return {
-		ok: true,
-		effectiveMode: "hermes",
-		effectiveValue: "1",
-		controlMode: "hermes",
-		controlSource: "hermes-only",
-	};
-}
-
-function signedRuntimeStatePayload(
-	requestPath: string,
-	requestBody: string,
-	state: ReturnType<typeof hermesRuntimeState>,
-): string {
-	const unsignedBody = JSON.stringify(state);
-	return JSON.stringify({
-		...state,
-		relayProof: buildInternalResponseProof("POST", requestPath, requestBody, unsignedBody, {
-			scope: "operator",
-		}),
-	});
 }
 
 async function startProbeServer(
@@ -1238,6 +1205,59 @@ describe("Hermes wrapper foundation", () => {
 		expect(report.status).toBe("pass");
 	});
 
+	it("warns about stale lockfile digests in doctor without failing it", async () => {
+		const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "hermes-doctor-stale-"));
+		const matrixPath = path.join(tempDir, "feature-probes.json");
+		const lockfilePath = path.join(tempDir, "hermes-compat.lock.json");
+		const [probe] = featureProbeMatrix.probes;
+		const matrix = {
+			...featureProbeMatrix,
+			probes: [probe, { ...probe, surface_id: "surface.fresh" }],
+		};
+		writeJson(matrixPath, matrix);
+		const draft = buildCompatibilityLockfileDraft({
+			pin: hermesPin,
+			featureProbeMatrix: matrix,
+			wrapperPackageVersion: "0.7.1",
+		});
+		const doctor = (...extra: string[]) =>
+			runHermesCommand([
+				"hermes",
+				"doctor",
+				"--probes",
+				"--feature-probes",
+				matrixPath,
+				"--compat-lock",
+				"--lockfile",
+				lockfilePath,
+				...extra,
+			]);
+
+		writeJson(lockfilePath, draft);
+		expect((await doctor()).stdout).not.toContain("WARN");
+
+		writeJson(lockfilePath, {
+			...draft,
+			adapterApiSignatures: {
+				...draft.adapterApiSignatures,
+				[probe.surface_id]: "sha256:old",
+			},
+			paritySuiteDigests: { p0: "sha256:old" },
+		});
+		const text = await doctor();
+		expect(text.stdout).toContain("1 of 2 adapterApiSignatures entries are stale");
+		expect(text.stdout).toContain("1 of 1 paritySuiteDigests entries are stale");
+		expect(text.exitCode).toBe(0);
+		const json = await doctor("--json");
+		expect(JSON.parse(json.stdout)).toMatchObject({
+			status: "pass",
+			warnings: [
+				expect.stringContaining("1 of 2 adapterApiSignatures"),
+				expect.stringContaining("1 of 1 paritySuiteDigests"),
+			],
+		});
+	});
+
 	it("uses the compatibility lockfile Hermes pin as the default doctor pin", async () => {
 		const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "hermes-lockfile-pin-"));
 		writeJson(path.join(tempDir, "docs/hermes/hermes-compat.lock.json"), compatLockfile);
@@ -1575,8 +1595,6 @@ describe("Hermes wrapper foundation", () => {
 				["household.reminders", "household-reminders.json"],
 				["sideeffect.ledger", "sideeffect-ledger.json"],
 				["providers.approval-binding", "providers-approval-binding.json"],
-				["workflow.cron", "workflow-cron.json"],
-				["workflow.longrun", "workflow-longrun.json"],
 				["served_mcp.memory", "served-mcp-memory.json"],
 				["skills.allowlist", "skills-allowlist.json"],
 			] as const) {
@@ -1624,8 +1642,6 @@ describe("Hermes wrapper foundation", () => {
 				["edge.whatsapp", "edge-whatsapp.json"],
 				["household.media", "household-media.json"],
 				["household.reminders", "household-reminders.json"],
-				["workflow.cron", "workflow-cron.json"],
-				["workflow.longrun", "workflow-longrun.json"],
 				["served_mcp.memory", "served-mcp-memory.json"],
 				["skills.allowlist", "skills-allowlist.json"],
 			] as const) {
@@ -1733,12 +1749,12 @@ describe("Hermes wrapper foundation", () => {
 			["edge.whatsapp", "whatsapp.direct-bridge-denied"],
 			["edge.email", "email.direct-mailbox-denied"],
 			["edge.agentmail", "agentmail.direct-key-denied"],
-			["edge.social", "social.unapproved-posting-denied"],
+			["edge.social", "credentials.raw-denied"],
 			["identity.migration", "identity.session-id-not-authority"],
 			["household.scopes", "household.number-only-provider-denied"],
 			["attachment.quarantine", "attachment.cross-domain-reuse-denied"],
 			["outbound.policy", "outbound.replay-denied"],
-			["public.social.isolation", "public-social.private-workspace-denied"],
+			["public.social.isolation", "public-social.separate-profile"],
 		] as const) {
 			const evidencePath = path.join(tempDir, `${surface}.json`);
 
@@ -2938,55 +2954,6 @@ describe("Hermes wrapper foundation", () => {
 			status: "pass",
 			posture: "contained-internal",
 		});
-	});
-
-	it("observes private-runtime status through relay operator RPC without a mode setter", async () => {
-		const originalUrl = process.env.TELCLAUDE_CAPABILITIES_URL;
-		const originalOperatorPrivate = process.env.OPERATOR_RPC_AGENT_PRIVATE_KEY;
-		const originalOperatorPublic = process.env.OPERATOR_RPC_AGENT_PUBLIC_KEY;
-		const originalOperatorRelayPrivate = process.env.OPERATOR_RPC_RELAY_PRIVATE_KEY;
-		const originalOperatorRelayPublic = process.env.OPERATOR_RPC_RELAY_PUBLIC_KEY;
-		const keys = generateKeyPair();
-		const relayKeys = generateKeyPair();
-		const requests: string[] = [];
-		shutdownTokenClient();
-		const relay = await startProbeServer((req, res) => {
-			const requestPath = req.url?.split("?")[0] ?? "";
-			requests.push(requestPath);
-			res.setHeader("Content-Type", "application/json");
-			if (requestPath === "/v1/hermes.private-runtime.status") {
-				res.end(signedRuntimeStatePayload(requestPath, "{}", hermesRuntimeState()));
-				return;
-			}
-			res.statusCode = 404;
-			res.end(JSON.stringify({ error: `not found: ${requestPath}` }));
-		});
-		process.env.OPERATOR_RPC_AGENT_PRIVATE_KEY = keys.privateKey;
-		process.env.OPERATOR_RPC_AGENT_PUBLIC_KEY = keys.publicKey;
-		process.env.OPERATOR_RPC_RELAY_PRIVATE_KEY = relayKeys.privateKey;
-		process.env.OPERATOR_RPC_RELAY_PUBLIC_KEY = relayKeys.publicKey;
-		process.env.TELCLAUDE_CAPABILITIES_URL = new URL(relay.url).origin;
-		try {
-			const statusResult = await runHermesCommand([
-				"hermes",
-				"private-runtime",
-				"status",
-				"--json",
-			]);
-
-			expect(statusResult.exitCode, statusResult.stdout).toBe(0);
-			expect(JSON.parse(statusResult.stdout)).toMatchObject({ effectiveValue: "1" });
-			expect(privateRuntimeSubcommands()).toEqual(["status"]);
-			expect(requests).toEqual(["/v1/hermes.private-runtime.status"]);
-		} finally {
-			await relay.close();
-			shutdownTokenClient();
-			restoreEnv("TELCLAUDE_CAPABILITIES_URL", originalUrl);
-			restoreEnv("OPERATOR_RPC_AGENT_PRIVATE_KEY", originalOperatorPrivate);
-			restoreEnv("OPERATOR_RPC_AGENT_PUBLIC_KEY", originalOperatorPublic);
-			restoreEnv("OPERATOR_RPC_RELAY_PRIVATE_KEY", originalOperatorRelayPrivate);
-			restoreEnv("OPERATOR_RPC_RELAY_PUBLIC_KEY", originalOperatorRelayPublic);
-		}
 	});
 
 	it("fails network-probes when a direct provider connection succeeds", async () => {

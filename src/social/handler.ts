@@ -1,9 +1,9 @@
 import crypto from "node:crypto";
 import type { SocialServiceConfig } from "../config/config.js";
 import { executeHermesQuery } from "../hermes/private-execute.js";
-import { isTransientNetworkError } from "../infra/network-errors.js";
+import { isConnectionNeverOpenedError, isTransientNetworkError } from "../infra/network-errors.js";
 import { retryAsync } from "../infra/retry.js";
-import { TimeoutError, withTimeout } from "../infra/timeout.js";
+import { withTimeout } from "../infra/timeout.js";
 import { getChildLogger } from "../logging.js";
 import { isTelegramMemorySource } from "../memory/source.js";
 import { createEntries, getEntries, markEntryPosted } from "../memory/store.js";
@@ -20,6 +20,12 @@ import {
 } from "../telegram/notification-sanitizer.js";
 import type { SocialServiceClient } from "./client.js";
 import { formatSocialContextForPrompt } from "./context.js";
+import {
+	markNotificationHandled,
+	pruneHandledNotifications,
+	unmarkNotificationHandled,
+	wasNotificationHandled,
+} from "./handled-notifications.js";
 import { buildSocialIdentityPreamble } from "./identity.js";
 import {
 	getSocialDraft,
@@ -384,22 +390,6 @@ async function runSocialQuery(
 	return result.text;
 }
 
-async function postReplyWithRetry(
-	client: SocialServiceClient,
-	postId: string,
-	body: string,
-	serviceId: string,
-): Promise<SocialReplyResult> {
-	return retryAsync(() => withTimeout(client.postReply(postId, body), 30_000, "post-reply"), {
-		maxAttempts: 2,
-		baseDelayMs: 2000,
-		shouldRetry: (err) => isTransientNetworkError(err),
-		onRetry: (err, info) =>
-			logger.warn({ error: String(err), attempt: info.attempt, serviceId }, "retrying post reply"),
-		label: "post-reply",
-	});
-}
-
 /**
  * Run a query for proactive posting with enhanced isolation.
  *
@@ -506,6 +496,7 @@ async function runHeartbeatPhases(
 	let notificationsProcessed = 0;
 	for (const notification of notifications) {
 		try {
+			if (wasNotificationHandled(serviceId, notification.id)) continue;
 			await handleSocialNotification(notification, serviceId, client);
 			notificationsProcessed++;
 		} catch (err) {
@@ -516,6 +507,7 @@ async function runHeartbeatPhases(
 			);
 		}
 	}
+	if (notifications.length > 0) pruneHandledNotifications(serviceId);
 
 	// Fetch timeline once for phases 2 + 3 (avoids duplicate API calls)
 	const timeline = await fetchTimelineSafe(client, serviceId);
@@ -645,6 +637,7 @@ export async function handleSocialNotification(
 			{ notificationId: notification.id, serviceId },
 			"empty notification decision; ignoring",
 		);
+		markNotificationHandled(serviceId, notification.id);
 		return { ok: true, message: "ignored" };
 	}
 
@@ -654,6 +647,7 @@ export async function handleSocialNotification(
 			{ notificationId: notification.id, serviceId, textLength: trimmed.length },
 			"invalid notification decision output; ignoring",
 		);
+		markNotificationHandled(serviceId, notification.id);
 		return { ok: true, message: "ignored" };
 	}
 
@@ -662,16 +656,34 @@ export async function handleSocialNotification(
 			{ notificationId: notification.id, serviceId, rationale: parsed.rationale },
 			"notification ignored",
 		);
+		markNotificationHandled(serviceId, notification.id);
 		return { ok: true, message: "ignored" };
 	}
 
-	const replyResult = await postReplyWithRetry(client, postId, parsed.body, serviceId);
+	// Mark before the send: a lost reply is better than a second public reply.
+	markNotificationHandled(serviceId, notification.id);
+	let replyResult: SocialReplyResult;
+	try {
+		replyResult = await withTimeout(client.postReply(postId, parsed.body), 30_000, "post-reply");
+	} catch (err) {
+		if (isConnectionNeverOpenedError(err)) {
+			unmarkNotificationHandled(serviceId, notification.id);
+		} else {
+			logger.error(
+				{ notificationId: notification.id, postId, error: String(err), serviceId },
+				"social reply outcome unknown; it will not be sent again",
+			);
+		}
+		throw err;
+	}
 	if (!replyResult.ok) {
+		if (replyResult.rateLimited) unmarkNotificationHandled(serviceId, notification.id);
 		logger.warn(
 			{
 				notificationId: notification.id,
 				status: replyResult.status,
 				error: replyResult.error,
+				willRetry: replyResult.rateLimited === true,
 				serviceId,
 			},
 			"failed to post social reply",
@@ -1294,6 +1306,40 @@ async function retireFailedProactiveIdea(params: {
 }
 
 /**
+ * The publish call threw. When the request was never sent, rethrow: the idea
+ * stays queued. Otherwise the post may be public, or may still be on its way
+ * (withTimeout does not cancel), so mark the idea posted and alert the operator.
+ */
+async function settleThrownPublish(params: {
+	ideaId: string;
+	serviceId: string;
+	kind: "post" | "quote" | "thread";
+	err: unknown;
+}): Promise<{ posted: true; message: string }> {
+	const { ideaId, serviceId, kind, err } = params;
+	// A thread is many requests: a refused connection can follow a published tweet.
+	if (kind !== "thread" && isConnectionNeverOpenedError(err)) throw err;
+	try {
+		markEntryPosted(ideaId);
+	} catch (markErr) {
+		logger.warn(
+			{ ideaId, error: String(markErr), serviceId },
+			"markEntryPosted threw; may repost on next heartbeat",
+		);
+	}
+	logger.error(
+		{ ideaId, kind, error: String(err), serviceId },
+		"publish outcome unknown; marked as posted to prevent a duplicate",
+	);
+	await sendAdminAlert({
+		level: "warn",
+		title: `${serviceId} ${kind} outcome unknown`,
+		message: `The ${kind} for idea ${ideaId} may or may not be public: ${sanitizeNotificationText(String(err))}. It is marked as posted to prevent a duplicate. Check the account.`,
+	}).catch(() => {});
+	return { posted: true, message: `${kind} outcome unknown ${ideaId}` };
+}
+
+/**
  * Handle proactive posting during heartbeat.
  */
 async function handleProactivePosting(
@@ -1336,21 +1382,16 @@ async function handleProactivePosting(
 				continue;
 			}
 
-			const quoteResult = await retryAsync(
-				() =>
-					withTimeout(quotePost(quoteMetadata.targetPostId, idea.content), 30_000, "quote-post"),
-				{
-					maxAttempts: 2,
-					baseDelayMs: 2000,
-					shouldRetry: (err) => isTransientNetworkError(err),
-					onRetry: (err, info) =>
-						logger.warn(
-							{ error: String(err), attempt: info.attempt, serviceId },
-							"retrying quote post",
-						),
-					label: "quote-post",
-				},
-			);
+			let quoteResult: SocialPostResult;
+			try {
+				quoteResult = await withTimeout(
+					quotePost(quoteMetadata.targetPostId, idea.content),
+					30_000,
+					"quote-post",
+				);
+			} catch (err) {
+				return settleThrownPublish({ ideaId: idea.id, serviceId, kind: "quote", err });
+			}
 
 			if (!quoteResult.ok) {
 				if (quoteResult.rateLimited) {
@@ -1467,28 +1508,7 @@ async function handleProactivePosting(
 			try {
 				postResult = await postThread(client, tweets, serviceId);
 			} catch (err) {
-				// withTimeout rejects but does NOT cancel createThread; the thread may
-				// still be posting in the background. Treat a timeout as an uncertain
-				// (likely partial/complete) post: mark posted + alert, never let it
-				// throw, otherwise the idea re-posts the full thread next heartbeat.
-				if (err instanceof TimeoutError) {
-					try {
-						markEntryPosted(idea.id);
-					} catch {
-						// best effort
-					}
-					logger.error(
-						{ ideaId: idea.id, serviceId, timeoutMs: err.timeoutMs },
-						"thread post timed out; marked as posted (createThread may still be running)",
-					);
-					await sendAdminAlert({
-						level: "warn",
-						title: `${serviceId} thread post timed out`,
-						message: `Thread for idea ${idea.id} timed out after ${err.timeoutMs}ms. The thread may be partially or fully posted in the background; marked as posted to prevent a duplicate next heartbeat.`,
-					}).catch(() => {});
-					return { posted: true, message: `thread timed out ${idea.id}` };
-				}
-				throw err;
+				return settleThrownPublish({ ideaId: idea.id, serviceId, kind: "thread", err });
 			}
 			if (!postResult.ok) {
 				// If any tweets were posted (partial failure), mark as posted to prevent
@@ -1582,20 +1602,12 @@ async function handleProactivePosting(
 			continue;
 		}
 
-		const postResult = await retryAsync(
-			() => withTimeout(client.createPost(postContent), 30_000, "create-post"),
-			{
-				maxAttempts: 2,
-				baseDelayMs: 2000,
-				shouldRetry: (err) => isTransientNetworkError(err),
-				onRetry: (err, info) =>
-					logger.warn(
-						{ error: String(err), attempt: info.attempt, serviceId },
-						"retrying create post",
-					),
-				label: "create-post",
-			},
-		);
+		let postResult: SocialPostResult;
+		try {
+			postResult = await withTimeout(client.createPost(postContent), 30_000, "create-post");
+		} catch (err) {
+			return settleThrownPublish({ ideaId: idea.id, serviceId, kind: "post", err });
+		}
 
 		if (!postResult.ok) {
 			if (postResult.rateLimited) {
@@ -1863,7 +1875,18 @@ async function handleAutonomousActivity(
 		return { acted: false, summary: "" };
 	}
 
-	const replyResult = await postReplyWithRetry(client, target.id, actionWithTarget.body, serviceId);
+	let replyResult: SocialReplyResult;
+	try {
+		replyResult = await withTimeout(
+			client.postReply(target.id, actionWithTarget.body),
+			30_000,
+			"post-reply",
+		);
+	} catch (err) {
+		// The reply may be public: spend the budget so that this post is not answered again.
+		if (!isConnectionNeverOpenedError(err)) consumeAutonomousReplyBudgets(serviceId, target.id);
+		throw err;
+	}
 	if (!replyResult.ok) {
 		logger.warn(
 			{
