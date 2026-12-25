@@ -125,16 +125,17 @@ export type WhatsAppAuthStoreDecision =
 	/** No usable database and no legacy creds: start a fresh SQLite store. */
 	| { readonly kind: "sqlite-fresh" }
 	/**
-	 * Legacy creds exist but SQLite is not usable: run on multi-file. The
-	 * legacy store stays authoritative, so this never re-pairs.
+	 * No database yet and legacy creds exist (parsable or not): the legacy
+	 * store stays authoritative for this boot, so this never re-pairs. A
+	 * parsable store is migrated on this or a later boot.
 	 */
 	| { readonly kind: "multi-file" }
 	/**
-	 * The database exists but cannot be opened and there are no legacy creds
-	 * to fall back to (the legacy folder was already archived after a
-	 * successful migration). Fail closed: a silent fresh multi-file store
-	 * would re-pair over a lost login. The caller must surface the newest
-	 * `auth.migrated-*` archive instead of opening anything.
+	 * The database exists but cannot be opened. Fail closed: multi-file is
+	 * never an option once the database exists — falling back would rewind
+	 * the login to a stale legacy store or create an empty `auth/` and
+	 * silently re-pair. The caller must surface the newest `auth.migrated-*`
+	 * archive instead of opening anything.
 	 */
 	| { readonly kind: "fail-closed" };
 
@@ -156,15 +157,11 @@ export function decideWhatsAppAuthStore(options: {
 	}
 	if (options.dbPresent) {
 		if (options.dbOpenable) return { kind: "sqlite" };
-		// Database present but unusable: only a legacy creds.json may fall
-		// back to multi-file; with no legacy creds there is nothing to
-		// preserve and nothing to fall back to, so fail closed.
-		return options.legacyCredsFilePresent ? { kind: "multi-file" } : { kind: "fail-closed" };
-	}
-	if (options.legacyCredsFilePresent) {
-		// creds.json present, database openable but empty or unusable:
-		// the legacy store stays authoritative; never re-pair over it.
-		return { kind: "multi-file" };
+		// The database exists but cannot be opened: fail closed. Multi-file
+		// is never an option once the database exists — falling back would
+		// rewind the login to a stale legacy store or create an empty `auth/`
+		// and silently re-pair. The caller surfaces the newest archive.
+		return { kind: "fail-closed" };
 	}
 	if (options.legacyDirExists) {
 		// Legacy folder without creds.json: nothing to preserve, start clean.
@@ -425,39 +422,21 @@ function describeNewestArchive(dataDir: string): string {
 }
 
 /**
- * Fail closed when the SQLite store is unusable and no legacy creds.json
- * exists to fall back to: never open a fresh multi-file store (that would
- * silently re-pair over a lost login). The error names the newest
- * `auth.migrated-*` archive when one exists, so an operator can restore the
- * login from it.
- */
-function failClosedWhatsAppAuthStore(layout: WhatsAppAuthLayout): WhatsAppAuthStoreUnusableError {
-	const archiveDir = newestMigratedArchive(layout.dataDir);
-	return new WhatsAppAuthStoreUnusableError(
-		`WhatsApp auth database at ${layout.dbPath} is unusable and no legacy auth/creds.json exists to fall back to; refusing to start a fresh store that would silently re-pair. ${describeNewestArchive(layout.dataDir)}`,
-		archiveDir,
-	);
-}
-
-/**
  * Open the bridge's WhatsApp auth state.
  *
  * - Steady state: the SQLite store at `<dataDir>/auth.sqlite3`.
  * - First boot after this change: a legacy `<dataDir>/auth` folder with a
  *   parsable creds.json is migrated once (see
  *   {@link migrateLegacyAuthStateToSqlite}) and archived.
- * - After the rename the database is the truth: a failed archive is a warning
- *   (the boot continues on SQLite; the archive is retried on the next boot),
- *   and a failed reopen of the renamed database is a hard error — never a
- *   fall back to multi-file, which would create an empty `auth/` and silently
- *   re-pair.
- * - Fallback: when the SQLite store cannot be opened or the migration cannot
- *   be verified *before* any rename, the multi-file store is used for this run
- *   and the failure is logged loudly; the next boot retries the migration.
- * - Fail closed: when the database exists but is unusable and no legacy
- *   creds.json exists (the legacy folder was already archived), a
- *   {@link WhatsAppAuthStoreUnusableError} naming the newest
- *   `auth.migrated-*` archive is thrown instead of silently re-pairing.
+ * - When the database exists it is the truth: it is opened first, and only
+ *   after it opens is a leftover legacy folder archived (a failed archive is
+ *   a warning, retried on the next boot). A failed open is a hard
+ *   {@link WhatsAppAuthStoreUnusableError} that touches nothing — never a
+ *   fall back to multi-file, which would rewind the login to the stale
+ *   legacy store or create an empty `auth/` and silently re-pair.
+ * - Multi-file remains only for a migration that failed or could not verify
+ *   *before* the rename: the legacy store is still authoritative, the
+ *   failure is logged loudly, and the next boot retries the migration.
  */
 export async function openWhatsAppAuthState(options: {
 	readonly dataDir: string;
@@ -480,13 +459,12 @@ export async function openWhatsAppAuthState(options: {
 		legacyCredsParsable: legacy.credsParsable,
 		dbPresent,
 		// Openability is not probed here: the SQLite open below catches a
-		// corrupt database and re-derives the decision (fail-closed when no
-		// legacy creds exist to fall back to).
+		// corrupt database and throws a hard error (the database is the
+		// truth; multi-file is never an option once it exists).
 		dbOpenable: true,
 	});
 
 	if (decision.kind === "migrate") {
-		let renamed = false;
 		try {
 			const outcome = await migrateLegacyAuthStateToSqlite({
 				layout,
@@ -494,38 +472,23 @@ export async function openWhatsAppAuthState(options: {
 				logger,
 				...(options.now ? { now: options.now } : {}),
 			});
-			// The rename is the point of no return: from here the database is
-			// the truth, so a failed reopen is a hard error (a multi-file
-			// fall back would open an empty store and silently re-pair).
-			renamed = outcome.kind !== "not-verified";
-			if (renamed) {
-				try {
-					const sqlite = await api.useSqliteAuthState({ dbPath: layout.dbPath });
-					hardenSqliteFilePermissions(layout);
-					return {
-						kind: "sqlite",
-						state: sqlite.state,
-						saveCreds: sqlite.saveCreds,
-						close: sqlite.close,
-					};
-				} catch (err) {
-					throw new WhatsAppAuthStoreUnusableError(
-						`WhatsApp auth database was migrated to ${layout.dbPath} but cannot be opened (${
-							err instanceof Error ? err.message : String(err)
-						}); the legacy folder was already migrated, so refusing to start a fresh store that would silently re-pair. ${describeNewestArchive(layout.dataDir)}`,
-						newestMigratedArchive(layout.dataDir),
-					);
-				}
+			if (outcome.kind === "not-verified") {
+				// The partial database was removed: the multi-file store stays
+				// authoritative and the next boot retries the migration.
+				logger?.warn(
+					{ warnings: outcome.result.warnings },
+					"WhatsApp auth migration unverified; running on the multi-file auth store for this boot",
+				);
 			}
-			// Unverified: drop the partial database so the multi-file store
-			// stays authoritative and the next boot retries.
-			logger?.warn(
-				{ warnings: outcome.result.warnings },
-				"WhatsApp auth migration unverified; running on the multi-file auth store for this boot",
-			);
+			// "migrated" / "archive-pending": the rename completed. The
+			// database is the truth — the block below opens it, archives any
+			// leftover legacy folder (a warning on failure), and hard-errors
+			// on a failed open instead of falling back to multi-file.
 		} catch (err) {
-			if (err instanceof WhatsAppAuthStoreUnusableError) throw err;
-			if (renamed) throw err;
+			// The migration failed before the rename (the archive runs after
+			// it and cannot throw out of here): the legacy store is still
+			// authoritative, so this boot runs on multi-file and the next
+			// boot retries.
 			logger?.warn(
 				{ err: err instanceof Error ? err.message : String(err) },
 				"WhatsApp auth migration failed; running on the multi-file auth store for this boot",
@@ -533,59 +496,64 @@ export async function openWhatsAppAuthState(options: {
 		}
 	}
 
-	// Database and legacy folder coexist: the rename completed but the
-	// archive did not (a failed archive, or a kill between the rename and
-	// the archive). The database is the truth — retry the archive best-effort
-	// and continue on SQLite either way.
-	if (dbPresent && legacy.dirExists) {
+	// A successful migration renamed the database into place after the
+	// initial probe, so re-check existence here: the database is the truth
+	// whenever `auth.sqlite3` is on disk, including right after a rename.
+	const dbOnDisk = fs.existsSync(layout.dbPath);
+	if (dbOnDisk) {
+		let sqlite: WhatsAppSqliteAuthState;
 		try {
-			const archiveDir = archiveLegacyDir(
-				layout.legacyDir,
-				options.now ? options.now() : new Date(),
-			);
-			logger?.info(
-				{ archiveDir },
-				"WhatsApp auth legacy folder from an interrupted migration archived; continuing on SQLite",
-			);
+			sqlite = await api.useSqliteAuthState({ dbPath: layout.dbPath });
 		} catch (err) {
-			logger?.warn(
-				{ err: err instanceof Error ? err.message : String(err) },
-				"WhatsApp auth database is present next to an un-archived legacy folder; continuing on SQLite, archive will be retried on the next boot",
+			throw new WhatsAppAuthStoreUnusableError(
+				`WhatsApp auth database at ${layout.dbPath} cannot be opened (${
+					err instanceof Error ? err.message : String(err)
+				}); refusing to start any other store that would silently re-pair or rewind the login. To restore the previous login: move the newest auth.migrated-* archive back to auth/ AND move auth.sqlite3 (with its -wal and -shm sidecars) aside, then boot again. ${describeNewestArchive(layout.dataDir)}`,
+				newestMigratedArchive(layout.dataDir),
 			);
 		}
+		hardenSqliteFilePermissions(layout);
+		// The legacy folder can still be on disk here (archive-pending after
+		// the rename, or a kill between rename and archive). Probe it fresh:
+		// after a successful migration the folder is already archived, and a
+		// stale probe would emit a bogus re-archive warning.
+		if (fs.existsSync(layout.legacyDir)) {
+			try {
+				const archiveDir = archiveLegacyDir(
+					layout.legacyDir,
+					options.now ? options.now() : new Date(),
+				);
+				logger?.info(
+					{ archiveDir },
+					"WhatsApp auth legacy folder from an interrupted migration archived; continuing on SQLite",
+				);
+			} catch (err) {
+				logger?.warn(
+					{ err: err instanceof Error ? err.message : String(err) },
+					"WhatsApp auth database is present next to an un-archived legacy folder; continuing on SQLite, archive will be retried on the next boot",
+				);
+			}
+		}
+		return {
+			kind: "sqlite",
+			state: sqlite.state,
+			saveCreds: sqlite.saveCreds,
+			close: sqlite.close,
+		};
 	}
 
-	if (decision.kind === "sqlite" || decision.kind === "sqlite-fresh") {
-		try {
-			const sqlite = await api.useSqliteAuthState({ dbPath: layout.dbPath });
-			hardenSqliteFilePermissions(layout);
-			return {
-				kind: "sqlite",
-				state: sqlite.state,
-				saveCreds: sqlite.saveCreds,
-				close: sqlite.close,
-			};
-		} catch (err) {
-			if (decision.kind === "sqlite-fresh") throw err;
-			// The database exists but cannot be opened. Re-derive the decision
-			// with the openability probe result: only a legacy creds.json may
-			// fall back to multi-file; with no legacy creds there is nothing
-			// to preserve, so fail closed instead of silently re-pairing.
-			const afterFailure = decideWhatsAppAuthStore({
-				legacyDirExists: legacy.dirExists,
-				legacyCredsFilePresent: legacy.credsFilePresent,
-				legacyCredsParsable: legacy.credsParsable,
-				dbPresent: true,
-				dbOpenable: false,
-			});
-			if (afterFailure.kind === "fail-closed") {
-				throw failClosedWhatsAppAuthStore(layout);
-			}
-			logger?.warn(
-				{ err: err instanceof Error ? err.message : String(err) },
-				"WhatsApp SQLite auth store unavailable; falling back to the multi-file auth store",
-			);
-		}
+	// No database yet: either a migration that failed before the rename
+	// (legacy store still authoritative) or a fresh install. Both start on
+	// multi-file; the fresh case migrates on the next boot once creds exist.
+	if (decision.kind === "sqlite-fresh") {
+		const sqlite = await api.useSqliteAuthState({ dbPath: layout.dbPath });
+		hardenSqliteFilePermissions(layout);
+		return {
+			kind: "sqlite",
+			state: sqlite.state,
+			saveCreds: sqlite.saveCreds,
+			close: sqlite.close,
+		};
 	}
 
 	const multiFile = await api.useMultiFileAuthState(layout.legacyDir);
