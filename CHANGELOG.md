@@ -57,7 +57,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Telegram: a message with the same text as the last answer of the bot, for example "Yes", is no longer dropped without a reply.
 - WhatsApp: a reply that falls in a reconnect waits up to 15 seconds for the connection and is then sent. Before, it was refused and it restarted the connection attempt. The bridge also connects again after a failed connection attempt.
 - Social: each notification is answered or ignored once. Before, every heartbeat asked the model again about the same mentions and could reply again.
-- Social: a post, quote or reply is sent once. After a timeout or a connection reset the outcome is unknown, so it is not sent again; for a post or quote the operator gets an alert. An idea stays queued when the connection was never made.
+- Social: a post, quote or reply is sent once. After a timeout or a connection reset the outcome is unknown, so it is not sent again; for a post or quote the operator gets an alert. A post or quote idea stays queued when the connection was never made. A thread is not tried again after any such error, and the operator gets an alert.
 - Curator: the "skill looks unused" suggestion is gone. Nothing recorded skill use, so it named every agent skill older than 30 days.
 - Removed `hermes private-runtime status`: it always returned the same constant. Use `hermes verify-live` to check the runtime.
 - Removed the `workflow.cron` and `workflow.longrun` probes and the social posting, public-social and raw-attachment probe cases that tested code nothing else used. The live checks for these denials are unchanged.
