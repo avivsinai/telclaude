@@ -52,6 +52,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `/approve` runs a provider write that was prepared in a chat turn at once, exactly once, and the reply says whether it is done, was refused, or has an unknown result. Before, only the agent could run it, in the turn that prepared it, so an approval after that turn did nothing. Outbound sends, browser writes and writes prepared by a scheduled job still need the agent. For every action type, a second execute while the first one runs now answers `effect_execution_in_flight`.
 - A provider write whose result is not known (for example a timeout) ends as failed with `provider_result_unknown`, and that prepared action is never sent again; check the provider before you ask for it again. Before, it went back to prepared. The `idempotencyKey` argument of `tc_provider_prepare_write` is removed: it did not stop a duplicate.
 - The tool `tc_browse_act`, which always refused, is removed. Use `tc_browse_act_prepare` and `tc_browse_act_execute`.
+- Cancel stops the work of a background job within about 2 seconds, and a program that ignores the stop signal is killed 5 seconds later. Cancel, a timeout and the end of the relay now reach every program that a command or a Codex job started. Before, they went on after the job was reported as cancelled or failed.
+- Telegram: when a restart interrupts a turn, the chat gets one notice that asks to check and to send the message again. Before, "Thinking..." stayed for ever.
+- Telegram: a message with the same text as the last answer of the bot, for example "Yes", is no longer dropped without a reply.
+- WhatsApp: a reply that falls in a reconnect waits up to 15 seconds for the connection and is then sent. Before, it was refused and it restarted the connection attempt. The bridge also connects again after a failed connection attempt.
 
 ## [0.11.0] - 2026-12-21
 ### Changed
