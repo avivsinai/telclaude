@@ -1,10 +1,17 @@
-import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import pino from "pino";
 import qrcode from "qrcode-terminal";
 import { createWhatsAppAuthWriteTracker, type WhatsAppAuthWriteSnapshot } from "./auth-observe.js";
+import {
+	openWhatsAppAuthState,
+	type WhatsAppAuthStateLike,
+	type WhatsAppAuthStore,
+	type WhatsAppMigrateAuthStateResult,
+	type WhatsAppMultiFileAuthState,
+	type WhatsAppSqliteAuthState,
+} from "./auth-store.js";
 import {
 	digestWhatsAppBridgeSendRequest,
 	isWhatsAppGroupJid,
@@ -88,9 +95,15 @@ type BaileysApi = {
 	readonly isLidUser: (jid: string | undefined) => boolean | undefined;
 	readonly isPnUser: (jid: string | undefined) => boolean | undefined;
 	readonly makeCacheableSignalKeyStore: (keys: unknown, logger: unknown) => unknown;
-	readonly useMultiFileAuthState: (
-		folder: string,
-	) => Promise<{ readonly state: unknown; readonly saveCreds: () => Promise<void> }>;
+	readonly useMultiFileAuthState: (folder: string) => Promise<WhatsAppMultiFileAuthState>;
+	readonly useSqliteAuthState: (options: {
+		readonly dbPath: string;
+	}) => Promise<WhatsAppSqliteAuthState>;
+	readonly migrateAuthState: (options: {
+		readonly from: WhatsAppAuthStateLike;
+		readonly to: WhatsAppAuthStateLike;
+		readonly logger?: unknown;
+	}) => Promise<WhatsAppMigrateAuthStateResult>;
 	readonly downloadMediaMessage?: (
 		message: unknown,
 		type: "buffer",
@@ -119,7 +132,8 @@ class WhatsAppBridgeRuntime {
 	private generation = 0;
 	private reconnectAttempt = 0;
 	private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-	private readonly authDir: string;
+	private readonly dataDir: string;
+	private authStore: WhatsAppAuthStore | null = null;
 	private readonly authWriteTracker = createWhatsAppAuthWriteTracker();
 	private readonly idempotencyJournal: WhatsAppBridgeIdempotencyJournal;
 	private readonly recentMessages = createRecentInboundMessageStore();
@@ -134,7 +148,7 @@ class WhatsAppBridgeRuntime {
 	};
 
 	constructor(dataDir: string) {
-		this.authDir = path.join(dataDir, "auth");
+		this.dataDir = dataDir;
 		this.idempotencyJournal = new WhatsAppBridgeIdempotencyJournal({ dataDir });
 	}
 
@@ -217,11 +231,15 @@ class WhatsAppBridgeRuntime {
 		this.endSocket(this.socket);
 		this.socket = null;
 
-		fs.mkdirSync(this.authDir, { recursive: true });
 		const api = (await import("@whiskeysockets/baileys")) as unknown as BaileysApi;
 		if (this.stopping || isStaleWhatsAppBridgeGeneration(generation, this.generation)) return;
-		const { state, saveCreds } = await api.useMultiFileAuthState(this.authDir);
-		if (this.stopping || isStaleWhatsAppBridgeGeneration(generation, this.generation)) return;
+		const authStore = await openWhatsAppAuthState({ dataDir: this.dataDir, api, logger });
+		if (this.stopping || isStaleWhatsAppBridgeGeneration(generation, this.generation)) {
+			authStore.close();
+			return;
+		}
+		this.authStore = authStore;
+		const { state, saveCreds } = authStore;
 		if (!isRecord(state) || !("creds" in state) || !("keys" in state)) {
 			throw new Error("WhatsApp auth state is missing creds or keys");
 		}
@@ -292,6 +310,8 @@ class WhatsAppBridgeRuntime {
 		this.shutdownPromise = (async () => {
 			await starting?.catch(() => undefined);
 			await this.authWriteTracker.drain();
+			this.authStore?.close();
+			this.authStore = null;
 		})();
 		return this.shutdownPromise;
 	}
