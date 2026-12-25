@@ -288,7 +288,7 @@ async function scanFileForSecrets(
 			try {
 				await fs.promises.access(absolutePath, fs.constants.R_OK);
 			} catch {
-				return { safe: true }; // File doesn't exist or not readable, let Telegram handle the error
+				return { safe: true }; // Not readable: createInputFile refuses it
 			}
 
 			const stats = await fs.promises.stat(absolutePath);
@@ -485,14 +485,13 @@ export function createInputFile(source: string | Buffer): InputFile {
 		return new InputFile({ url: source });
 	}
 
-	// Local file path
-	const absolutePath = path.isAbsolute(source) ? source : path.resolve(source);
-	if (fs.existsSync(absolutePath)) {
-		return new InputFile(absolutePath);
+	// Checked here because grammY reports an unreadable file as a network fault, which gets retried.
+	const absolutePath = path.resolve(source);
+	fs.accessSync(absolutePath, fs.constants.R_OK);
+	if (fs.statSync(absolutePath).isDirectory()) {
+		throw new Error(`Cannot send a directory as media: ${absolutePath}`);
 	}
-
-	// Assume it's a file_id
-	return new InputFile(source);
+	return new InputFile(absolutePath);
 }
 
 /** Longest time for one sendTelegramMessage call, with all its retries. */
@@ -532,9 +531,27 @@ export async function sendTelegramMessage(
 	const bot = new Bot(options.token);
 	const deadline = new AbortController();
 	const timer = setTimeout(() => deadline.abort(), SEND_TIME_LIMIT_MS);
-	const retry = autoRetry({ maxRetryAttempts: 5, maxDelaySeconds: 60 });
-	const signal = deadline.signal as Parameters<typeof retry>[3];
-	bot.api.config.use((prev, method, payload) => retry(prev, method, payload, signal));
+	let lastError: string | undefined;
+	bot.api.config.use((prev, method, payload) => {
+		const attempt: typeof prev = async (...args) => {
+			try {
+				const response = await prev(...args);
+				lastError = response.ok ? undefined : `${response.error_code}: ${response.description}`;
+				return response;
+			} catch (err) {
+				// Only the outer message: the inner error can hold the request URL with the bot token.
+				if (!deadline.signal.aborted) lastError = String(err);
+				throw err;
+			}
+		};
+		const retry = autoRetry({
+			maxRetryAttempts: 5,
+			maxDelaySeconds: 60,
+			// A media URL that cannot be fetched is an HttpError too, so only text is retried after one.
+			rethrowHttpErrors: method !== "sendMessage",
+		});
+		return retry(attempt, method, payload, deadline.signal as Parameters<typeof retry>[3]);
+	});
 
 	const sendText = async (text: string): Promise<number | undefined> => {
 		let messageId: number | undefined;
@@ -591,7 +608,7 @@ export async function sendTelegramMessage(
 		return { success: false, error: "No text or media provided" };
 	} catch (err) {
 		const error = deadline.signal.aborted
-			? `Telegram did not accept the message within ${SEND_TIME_LIMIT_MS / 1000} s`
+			? `No confirmation from Telegram within ${SEND_TIME_LIMIT_MS / 1000} s${lastError ? ` (last error: ${lastError})` : ""}`
 			: String(err);
 		return { success: false, error };
 	} finally {

@@ -70,10 +70,30 @@ describe("sendTelegramMessage", () => {
 		const result = send({ text: "the result" });
 		await vi.advanceTimersByTimeAsync(120_000);
 
-		expect(await result).toEqual({ success: false, error: expect.stringMatching(/120 s/) });
+		expect(await result).toEqual({
+			success: false,
+			error: expect.stringMatching(/120 s.*429: Too Many Requests/),
+		});
 		const requests = api.sent.length;
 		await vi.advanceTimersByTimeAsync(600_000);
 		expect(api.sent).toHaveLength(requests);
+	});
+
+	it("fails at once when the media source cannot be read", async () => {
+		for (const mediaPath of ["/nonexistent/typo.png", os.tmpdir()]) {
+			const result = await send({ mediaPath });
+			expect(result).toEqual({ success: false, error: expect.stringContaining(mediaPath) });
+		}
+		expect(api.sent).toEqual([]);
+
+		// grammY reports a media URL that it cannot fetch as a failed request.
+		api.answer = () => {
+			throw new Error("Download failed");
+		};
+		const result = send({ mediaPath: "https://media.invalid/typo.png" });
+		await vi.advanceTimersByTimeAsync(120_000);
+		expect(api.sent).toHaveLength(1);
+		expect(await result).toEqual({ success: false, error: expect.stringMatching(/sendPhoto/) });
 	});
 
 	it("reports text and files that the secret filter blocked as not sent", async () => {
