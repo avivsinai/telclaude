@@ -71,7 +71,6 @@ export type TelclaudeMcpProviderPrepareWriteRequest = TelclaudeMcpAuthorityStamp
 	service: string;
 	action: string;
 	params: Record<string, unknown>;
-	idempotencyKey?: string;
 };
 
 export type TelclaudeMcpProviderExecuteWriteRequest = TelclaudeMcpAuthorityStamp & {
@@ -313,7 +312,6 @@ const ProviderPrepareWriteInputSchema = z
 		service: NonEmptyString,
 		action: NonEmptyString,
 		params: JsonObjectSchema.optional(),
-		idempotencyKey: NonEmptyString.max(128).optional(),
 	})
 	.strip();
 
@@ -629,7 +627,6 @@ export function createTelclaudeMcpBridge(
 			return dependencies.providerPrepareWrite({
 				...stamp,
 				...operation,
-				...(parsed.idempotencyKey ? { idempotencyKey: parsed.idempotencyKey } : {}),
 			});
 		},
 

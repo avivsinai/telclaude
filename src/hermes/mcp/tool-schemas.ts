@@ -47,11 +47,6 @@ export const TELCLAUDE_MCP_TOOL_DEFINITIONS: readonly TelclaudeMcpToolDefinition
 				service: NonEmptyStringSchema,
 				action: NonEmptyStringSchema,
 				params: JsonObjectSchema,
-				idempotencyKey: {
-					type: "string",
-					minLength: 1,
-					maxLength: 128,
-				},
 			},
 			["service", "action"],
 		),

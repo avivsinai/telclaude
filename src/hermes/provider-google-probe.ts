@@ -204,7 +204,6 @@ export async function runTelclaudeGoogleProviderProbe(input: {
 			service: "google",
 			action: "gmail.create_draft",
 			params: { to: "family@example.com", subject: "Clinic follow-up", body: "Booked." },
-			idempotencyKey: "google-provider-probe",
 		})) as { actionRef?: string; approvalRequestId?: string };
 		const record = harness.ledger.get(prepared.actionRef ?? "");
 		const providerRecord = isGoogleProviderRecord(record) ? record : undefined;

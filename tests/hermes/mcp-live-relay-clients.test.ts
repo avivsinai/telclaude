@@ -269,7 +269,6 @@ describe("Telclaude live MCP relay-client adapters", () => {
 				action: "transfer.execute",
 				params: { amount: 100, currency: "ILS" },
 				subjectUserId: "admin",
-				idempotencyKey: "idem-provider",
 			}),
 		)) as { actionRef: string; approvalRequestId: string };
 		expect(providerProxyCalled).toBe(false);
@@ -285,7 +284,6 @@ describe("Telclaude live MCP relay-client adapters", () => {
 			action: "transfer.execute",
 			params: { amount: 100, currency: "ILS" },
 			subjectUserId: "admin",
-			idempotencyKey: "idem-provider",
 		});
 
 		const { token } = mintWhatsappConversation("dinner", { humanPairingProvenance: true });

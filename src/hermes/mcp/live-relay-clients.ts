@@ -622,7 +622,6 @@ export function createTelclaudeLiveMcpRelayClients(
 				...(request.turnConversationRef
 					? { turnConversationRef: request.turnConversationRef }
 					: {}),
-				...(request.idempotencyKey ? { idempotencyKey: request.idempotencyKey } : {}),
 			});
 			await requestHumanApproval(options.ledger, record, options.requestSideEffectApproval);
 			const bindingKey =
