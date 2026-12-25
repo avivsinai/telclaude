@@ -303,6 +303,77 @@ describe("WhatsApp inbound HTTP bridge", () => {
 		});
 	});
 
+	it("tells the sender when the turn waited too long and did not run", async () => {
+		const {
+			executeHermesQuery,
+			setHermesPrivateRuntimeAdapterForTest,
+			setHermesPrivateRuntimeMcpAuthorityActivation,
+		} = await import("../../src/hermes/private-execute.js");
+		const { createAttachmentQuarantineStore } = await import(
+			"../../src/relay/attachment-quarantine-store.js"
+		);
+		const { createRelayConversationStore } = await import(
+			"../../src/hermes/relay-conversation-store.js"
+		);
+		const { handleWhatsAppInboundBridgePost, whatsappInboundBridgeBody } = await import(
+			"../../src/relay/whatsapp-inbound-http.js"
+		);
+		const { signWhatsAppInboundBridgeEvent } = await import(
+			"../../src/relay/whatsapp-inbound-cl1.js"
+		);
+		setHermesPrivateRuntimeMcpAuthorityActivation({
+			activate: ({ authorityHandle }) => ({ id: authorityHandle, expiresAtMs: 0 }),
+			revoke: () => true,
+		});
+		setHermesPrivateRuntimeAdapterForTest({
+			run: async function* (request) {
+				if (request.prompt === "long chat turn") {
+					await new Promise((resolve) => setTimeout(resolve, 20 * 60_000));
+				}
+				yield { type: "done", response: "answer" };
+			},
+		});
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		try {
+			const longTurn = executeHermesQuery("long chat turn", {
+				cwd: "/repo",
+				tier: "WRITE_LOCAL",
+				poolKey: "tg:1",
+				telclaudeSessionId: "session-1",
+				profileId: "default",
+				enableSkills: false,
+				timeoutMs: 30 * 60_000,
+			}).next();
+			const replies: string[] = [];
+			const event = whatsappEvent();
+			await handleWhatsAppInboundBridgePost({
+				body: whatsappInboundBridgeBody(event),
+				signatureHeader: signWhatsAppInboundBridgeEvent(event, SECRET),
+				options: {
+					signatureSecret: SECRET,
+					operatorAddressRefs: [OPERATOR_PHONE],
+					profile,
+					config,
+					conversationStore: createRelayConversationStore({ nowMs: () => NOW }),
+					quarantineStore: createAttachmentQuarantineStore({ now: () => NOW }),
+					nowMs: () => NOW,
+					replySender: async ({ body }) => {
+						replies.push(body);
+						return sentReceipt("wa-refused");
+					},
+				},
+			});
+			await vi.advanceTimersByTimeAsync(20 * 60_000);
+			await longTurn;
+
+			expect(replies).toEqual([
+				"Another task is still running, so this message was not processed. Please send it again later.",
+			]);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it("sends Hermes final text after prepare-only outbound tools", async () => {
 		const { createAttachmentQuarantineStore } = await import(
 			"../../src/relay/attachment-quarantine-store.js"

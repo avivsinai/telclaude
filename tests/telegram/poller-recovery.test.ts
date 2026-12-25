@@ -190,3 +190,19 @@ it("backs off while a second poller keeps the token", async () => {
 	// 0, 1, 3, 7, 15, 31 and 63 s
 	expect(api.polls).toBe(7);
 });
+
+it("delivers a waiting answer within a minute of the end of a long network outage", async () => {
+	monitor = Promise.resolve(); // no poller here
+	const { createTelegramBot } = await import("../../src/telegram/client.js");
+	const { bot } = await createTelegramBot({ token: TOKEN });
+	api.down = true;
+	const answer = bot.api.sendMessage(42, "answer");
+	await vi.advanceTimersByTimeAsync(60 * 60_000);
+	expect(api.sentTo).toEqual([]);
+	api.down = false;
+
+	await vi.advanceTimersByTimeAsync(60_000);
+
+	expect(api.sentTo, "chats that got the answer").toEqual([42]);
+	await answer;
+});
