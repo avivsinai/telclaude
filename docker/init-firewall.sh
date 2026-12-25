@@ -24,6 +24,9 @@ NETWORK_MODE="${TELCLAUDE_NETWORK_MODE:-restricted}"
 #   - permissive: allow all public egress (WebFetch can reach any URL)
 #   - open: alias for permissive
 # In all modes, metadata endpoints are ALWAYS blocked (SSRF protection)
+is_permissive() {
+    [ "$NETWORK_MODE" = "permissive" ] || [ "$NETWORK_MODE" = "open" ]
+}
 
 # ─────────────────────────────────────────────────────────────────────────────────
 # Whitelisted Domains
@@ -306,28 +309,166 @@ resolve_internal_hosts_with_retry() {
     return 1
 }
 
-# Add firewall rules for internal hosts (used by both setup and refresh)
-add_internal_host_rules() {
-    local updated=0
+# ─────────────────────────────────────────────────────────────────────────────────
+# TELCLAUDE_ALLOW chain (used by both setup and refresh)
+# ─────────────────────────────────────────────────────────────────────────────────
+
+# The addresses of the last commit, as "name ip" lines. They become ACCEPT rules
+# when a name stops resolving, so only root may write them. /run/telclaude is not
+# safe for that: the Hermes overlay gives it to the relay user.
+LAST_ADDRESSES_DIR="/tmp/telclaude-firewall"
+
+IPV4_OCTET='(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])'
+IPV4_PATTERN="$IPV4_OCTET\\.$IPV4_OCTET\\.$IPV4_OCTET\\.$IPV4_OCTET"
+
+owns_last_addresses_dir() {
+    [ ! -L "$LAST_ADDRESSES_DIR" ] && [ -O "$LAST_ADDRESSES_DIR" ]
+}
+
+# has_line <newline-terminated text> <line>
+has_line() {
+    case $'\n'"$1" in
+        *$'\n'"$2"$'\n'*) return 0 ;;
+    esac
+    return 1
+}
+
+# Set ADDRESSES to the IPv4 addresses of a name. A name that does not resolve now
+# keeps the addresses that the same name had at the last commit.
+lookup_addresses() {
+    local name="$1" last_name ip
+    ADDRESSES=()
+    for ip in $(getent ahostsv4 "$name" 2>/dev/null | awk '{print $1}' | sort -u); do
+        if [[ "$ip" =~ ^$IPV4_PATTERN$ ]]; then
+            ADDRESSES+=("$ip")
+        fi
+    done
+    if [ ${#ADDRESSES[@]} -eq 0 ]; then
+        ALL_RESOLVED=0
+        while read -r last_name ip; do
+            if [ "$last_name" = "$name" ]; then
+                ADDRESSES+=("$ip")
+            fi
+        done <<< "$LAST_ADDRESSES"
+        echo "[firewall] warning: could not resolve $name${ADDRESSES[0]:+, keeping its known addresses}"
+    fi
+    for ip in "${ADDRESSES[@]}"; do
+        if ! has_line "$NEW_ADDRESSES" "$name $ip"; then
+            NEW_ADDRESSES+="$name $ip"$'\n'
+        fi
+    done
+}
+
+# allow_addresses <name> <log label> [port]: add a rule for each of ADDRESSES.
+allow_addresses() {
+    local name="$1" label="$2" port="$3" ip
+    for ip in "${ADDRESSES[@]}"; do
+        ALLOW_RULES+="-A TELCLAUDE_ALLOW -d $ip${port:+ -p tcp --dport $port} -j ACCEPT"$'\n'
+        if ! has_line "$LAST_ADDRESSES" "$name $ip"; then
+            echo "[firewall] allowed$label: $name ($ip${port:+:$port})"
+        fi
+    done
+}
+
+# Resolve every name first, then replace the whole chain in one commit. The old
+# rules stay active until then, and also when the commit fails (returns 1).
+# Sets NAMES_WITHOUT_RULE and ALL_RESOLVED.
+rebuild_allow_chain() {
+    local host target ports port port_arr domain ip public_ips
+    ALLOW_RULES=""
+    NEW_ADDRESSES=""
+    LAST_ADDRESSES=""
+    NAMES_WITHOUT_RULE=()
+    ALL_RESOLVED=1
+    if owns_last_addresses_dir; then
+        LAST_ADDRESSES="$(cat "$LAST_ADDRESSES_DIR/addresses" 2>/dev/null)"$'\n'
+    fi
+
+    # Internal hosts (Docker bridge IPs, needed in ALL modes including permissive)
     for host in "${INTERNAL_HOSTS[@]}"; do
         if [ -z "$host" ]; then
             continue
         fi
-        local ips=$(getent ahostsv4 "$host" 2>/dev/null | awk '{print $1}' | sort -u)
-        if [ -n "$ips" ]; then
-            for ip in $ips; do
-                # Check if rule already exists before adding
-                if ! iptables -C TELCLAUDE_ALLOW -d "$ip" -j ACCEPT 2>/dev/null; then
-                    iptables -A TELCLAUDE_ALLOW -d "$ip" -j ACCEPT 2>/dev/null || true
-                    echo "[firewall] allowed internal: $host ($ip)"
-                    ((updated++)) || true
-                fi
-            done
-        else
-            echo "[firewall] warning: could not resolve internal host $host"
+        lookup_addresses "$host"
+        allow_addresses "$host" " internal"
+        if [ ${#ADDRESSES[@]} -eq 0 ]; then
+            NAMES_WITHOUT_RULE+=("$host")
         fi
     done
-    return 0
+
+    # Private endpoints (security.network.privateEndpoints). One bad line would
+    # reject the whole commit, so every target and port is checked here.
+    while IFS='|' read -r target ports; do
+        if [ -z "$target" ]; then
+            continue
+        fi
+        if [[ "$target" =~ ^$IPV4_PATTERN/([0-9]|[12][0-9]|3[0-2])$ ]]; then
+            ADDRESSES=("$target")
+        elif [[ "$target" == */* ]]; then
+            echo "[firewall] WARNING: skipping private endpoint $target (not an IPv4 CIDR)"
+            continue
+        else
+            lookup_addresses "$target"
+            if [ ${#ADDRESSES[@]} -eq 0 ]; then
+                NAMES_WITHOUT_RULE+=("$target")
+            fi
+        fi
+        IFS=',' read -r -a port_arr <<< "$ports"
+        for port in "${port_arr[@]}"; do
+            if [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$port" -le 65535 ]; then
+                allow_addresses "$target" " private endpoint" "$port"
+            else
+                echo "[firewall] WARNING: skipping port $port of private endpoint $target"
+            fi
+        done
+    done <<< "$PRIVATE_ENDPOINTS_RAW"
+
+    # Allowed domains (restricted mode only: permissive has no domain allowlist)
+    if ! is_permissive; then
+        for domain in "${ALLOWED_DOMAINS[@]}"; do
+            lookup_addresses "$domain"
+            public_ips=()
+            for ip in "${ADDRESSES[@]}"; do
+                if is_public_ip "$ip"; then
+                    public_ips+=("$ip")
+                else
+                    echo "[firewall] WARNING: $domain resolved to private IP $ip, skipping"
+                fi
+            done
+            ADDRESSES=("${public_ips[@]}")
+            allow_addresses "$domain" ""
+            if [ ${#ADDRESSES[@]} -eq 0 ]; then
+                ALL_RESOLVED=0
+                NAMES_WITHOUT_RULE+=("$domain")
+            fi
+        done
+    fi
+
+    # With --noflush, declaring the chain empties only this chain, in the same commit.
+    if ! printf '*filter\n:TELCLAUDE_ALLOW - [0:0]\n%sCOMMIT\n' "$ALLOW_RULES" | iptables-restore --noflush; then
+        echo "[firewall] ERROR: could not replace the TELCLAUDE_ALLOW chain"
+        return 1
+    fi
+    if owns_last_addresses_dir; then
+        printf '%s' "$NEW_ADDRESSES" > "$LAST_ADDRESSES_DIR/addresses"
+    fi
+    echo "[firewall] TELCLAUDE_ALLOW replaced: $(printf '%s' "$ALLOW_RULES" | grep -c '^-A') rules"
+    if [ ${#NAMES_WITHOUT_RULE[@]} -gt 0 ]; then
+        echo "[firewall] WARNING: no allow rule for: ${NAMES_WITHOUT_RULE[*]}"
+    fi
+}
+
+# The sentinel says that the default-deny rules are applied; the relay does not
+# start without it. Names that have no allow rule yet are listed in it.
+write_sentinel() {
+    local sentinel="/run/telclaude/firewall-active"
+    mkdir -p "${sentinel%/*}" 2>/dev/null || true
+    {
+        echo "$(date -Iseconds)$1"
+        if [ ${#NAMES_WITHOUT_RULE[@]} -gt 0 ]; then
+            echo "no allow rule for: ${NAMES_WITHOUT_RULE[*]}"
+        fi
+    } > "$sentinel" || echo "[firewall] ERROR: could not write $sentinel"
 }
 
 # ─────────────────────────────────────────────────────────────────────────────────
@@ -410,76 +551,25 @@ setup_firewall() {
     iptables -A OUTPUT -p tcp --dport 853 -j DROP
     iptables -A OUTPUT -p udp --dport 853 -j DROP
 
-    # ═══════════════════════════════════════════════════════════════════════════
-    # TELCLAUDE_ALLOW: Internal hosts (needed by ALL modes including permissive)
-    # Must be populated BEFORE the permissive ACCEPT or default DENY,
-    # because RFC1918 DROPs above catch Docker bridge IPs.
-    # ═══════════════════════════════════════════════════════════════════════════
-
-    # Add internal hosts (Docker bridge IPs — must be allowed before RFC1918 drop)
-    if [ ${#INTERNAL_HOSTS[@]} -gt 0 ]; then
-        resolve_internal_hosts_with_retry
-        add_internal_host_rules
-    fi
-
-    # Add private endpoint rules (from security.network.privateEndpoints config)
-    if [ -n "$PRIVATE_ENDPOINTS_RAW" ]; then
-        echo "[firewall] adding private endpoint rules..."
-        while IFS='|' read -r target ports; do
-            [ -z "$target" ] && continue
-            if [ -n "$ports" ]; then
-                IFS=',' read -r -a port_arr <<< "$ports"
-                for port in "${port_arr[@]}"; do
-                    iptables -A TELCLAUDE_ALLOW -d "$target" -p tcp --dport "$port" -j ACCEPT 2>/dev/null || true
-                    echo "[firewall] allowed private endpoint: $target:$port"
-                done
-            else
-                # Defensive fallback — serializer should always emit ports (default 80,443)
-                echo "[firewall] WARNING: private endpoint $target has no ports, applying default 80,443"
-                iptables -A TELCLAUDE_ALLOW -d "$target" -p tcp --dport 80 -j ACCEPT 2>/dev/null || true
-                iptables -A TELCLAUDE_ALLOW -d "$target" -p tcp --dport 443 -j ACCEPT 2>/dev/null || true
-            fi
-        done <<< "$PRIVATE_ENDPOINTS_RAW"
-    fi
-
-    # ═══════════════════════════════════════════════════════════════════════════
-    # Network Mode: permissive/open allows all public egress
-    # ═══════════════════════════════════════════════════════════════════════════
-    if [ "$NETWORK_MODE" = "permissive" ] || [ "$NETWORK_MODE" = "open" ]; then
+    # Final OUTPUT rule, in place before the (slow) lookups below
+    if is_permissive; then
         # In permissive/open mode, allow all outbound traffic (except metadata/RFC1918)
         # WebFetch can reach any public URL; protection is at application level
         iptables -A OUTPUT -j ACCEPT
-        echo "[firewall] IPv4 firewall configured with PERMISSIVE policy"
-        echo "[firewall] blocked: metadata endpoints, RFC1918 private networks"
-        echo "[firewall] allowed: ALL public internet egress + ${#INTERNAL_HOSTS[@]} internal hosts (TELCLAUDE_NETWORK_MODE=$NETWORK_MODE)"
-        return 0
+        echo "[firewall] IPv4 firewall configured with PERMISSIVE policy: all public egress (TELCLAUDE_NETWORK_MODE=$NETWORK_MODE)"
+    else
+        # DEFAULT DENY (must be last in OUTPUT)
+        iptables -A OUTPUT -j DROP
+        echo "[firewall] IPv4 firewall configured with default-deny policy"
     fi
 
-    # DEFAULT DENY (must be last in OUTPUT)
-    iptables -A OUTPUT -j DROP
+    # Start with no known addresses. This runs before any non-root process exists.
+    rm -rf "$LAST_ADDRESSES_DIR"
+    mkdir -m 700 "$LAST_ADDRESSES_DIR" || \
+        echo "[firewall] WARNING: cannot keep known addresses; a DNS fault will remove allow rules"
 
-    # Add whitelisted domains (restricted mode only)
-    for domain in "${ALLOWED_DOMAINS[@]}"; do
-        # Resolve domain to IPv4 addresses only (iptables doesn't handle IPv6)
-        ips=$(getent ahostsv4 "$domain" 2>/dev/null | awk '{print $1}' | sort -u)
-
-        if [ -n "$ips" ]; then
-            for ip in $ips; do
-                if is_public_ip "$ip"; then
-                    iptables -A TELCLAUDE_ALLOW -d "$ip" -j ACCEPT
-                    echo "[firewall] allowed: $domain ($ip)"
-                else
-                    echo "[firewall] WARNING: $domain resolved to private IP $ip, skipping"
-                fi
-            done
-        else
-            echo "[firewall] warning: could not resolve $domain"
-        fi
-    done
-
-    echo "[firewall] IPv4 firewall configured with default-deny policy"
-    echo "[firewall] blocked: metadata endpoints, RFC1918 private networks"
-    echo "[firewall] allowed: ${#ALLOWED_DOMAINS[@]} domains + ${#INTERNAL_HOSTS[@]} internal hosts + DNS"
+    resolve_internal_hosts_with_retry
+    rebuild_allow_chain
 }
 
 # ─────────────────────────────────────────────────────────────────────────────────
@@ -618,16 +708,11 @@ setup_all_firewalls() {
         return 1
     fi
 
-    # Write sentinel file to indicate firewall is actually applied
-    # Agent checks for this file to verify firewall is working
-    local sentinel_dir="/run/telclaude"
-    mkdir -p "$sentinel_dir" 2>/dev/null || true
-    echo "$(date -Iseconds)" > "$sentinel_dir/firewall-active"
-    echo "[firewall] sentinel written to $sentinel_dir/firewall-active"
+    write_sentinel ""
 }
 
 # ─────────────────────────────────────────────────────────────────────────────────
-# Refresh firewall rules (updates IP addresses for allowed domains)
+# Refresh firewall rules (updates IP addresses). Returns 1 if a name did not resolve.
 # ─────────────────────────────────────────────────────────────────────────────────
 
 refresh_firewall() {
@@ -641,99 +726,11 @@ refresh_firewall() {
         return 1
     fi
 
-    echo "[firewall-refresh] refreshing TELCLAUDE_ALLOW chain..."
+    rebuild_allow_chain || return 1
+    write_sentinel " (refreshed)"
 
-    local updated=0
-    local failed=0
-
-    # Flush and rebuild the entire TELCLAUDE_ALLOW chain.
-    # This is clean and atomic — no risk of rules landing above
-    # metadata/RFC1918 DROPs in the OUTPUT chain.
-    iptables -F TELCLAUDE_ALLOW 2>/dev/null || true
-
-    # ═══════════════════════════════════════════════════════════════════════════
-    # Re-add internal host rules (handles IP changes after container restarts)
-    # ═══════════════════════════════════════════════════════════════════════════
-    echo "[firewall-refresh] checking internal hosts..."
-    for host in "${INTERNAL_HOSTS[@]}"; do
-        if [ -z "$host" ]; then
-            continue
-        fi
-        local new_ips=$(getent ahostsv4 "$host" 2>/dev/null | awk '{print $1}' | sort -u)
-
-        if [ -z "$new_ips" ]; then
-            echo "[firewall-refresh] warning: could not resolve internal host $host"
-            ((failed++)) || true
-            continue
-        fi
-
-        for ip in $new_ips; do
-            iptables -A TELCLAUDE_ALLOW -d "$ip" -j ACCEPT 2>/dev/null || true
-            ((updated++)) || true
-        done
-        echo "[firewall-refresh] allowed internal: $host"
-    done
-
-    # Re-add private endpoint rules
-    if [ -n "$PRIVATE_ENDPOINTS_RAW" ]; then
-        while IFS='|' read -r target ports; do
-            [ -z "$target" ] && continue
-            if [ -n "$ports" ]; then
-                IFS=',' read -r -a port_arr <<< "$ports"
-                for port in "${port_arr[@]}"; do
-                    iptables -A TELCLAUDE_ALLOW -d "$target" -p tcp --dport "$port" -j ACCEPT 2>/dev/null || true
-                done
-            else
-                # Defensive fallback — serializer should always emit ports
-                iptables -A TELCLAUDE_ALLOW -d "$target" -p tcp --dport 80 -j ACCEPT 2>/dev/null || true
-                iptables -A TELCLAUDE_ALLOW -d "$target" -p tcp --dport 443 -j ACCEPT 2>/dev/null || true
-            fi
-            ((updated++)) || true
-        done <<< "$PRIVATE_ENDPOINTS_RAW"
-        echo "[firewall-refresh] re-added private endpoint rules"
-    fi
-
-    # In permissive/open mode there is no public-domain allowlist to refresh,
-    # but internal hosts and private endpoints above are still required because
-    # RFC1918/metadata blocks remain active in every mode.
-    if [ "$NETWORK_MODE" = "permissive" ] || [ "$NETWORK_MODE" = "open" ]; then
-        echo "[firewall-refresh] skipped domain allowlist refresh (TELCLAUDE_NETWORK_MODE=$NETWORK_MODE)"
-    else
-        # ═══════════════════════════════════════════════════════════════════════
-        # Re-add allowed domain rules (handles DNS changes)
-        # ═══════════════════════════════════════════════════════════════════════
-        echo "[firewall-refresh] checking allowed domains..."
-        for domain in "${ALLOWED_DOMAINS[@]}"; do
-            local new_ips=$(getent ahostsv4 "$domain" 2>/dev/null | awk '{print $1}' | sort -u)
-
-            if [ -z "$new_ips" ]; then
-                echo "[firewall-refresh] warning: could not resolve $domain"
-                ((failed++)) || true
-                continue
-            fi
-
-            for ip in $new_ips; do
-                if is_public_ip "$ip"; then
-                    iptables -A TELCLAUDE_ALLOW -d "$ip" -j ACCEPT 2>/dev/null || true
-                else
-                    echo "[firewall-refresh] WARNING: $domain resolved to private IP $ip, skipping"
-                fi
-            done
-            ((updated++)) || true
-        done
-    fi
-
-    echo "[firewall-refresh] rebuilt TELCLAUDE_ALLOW chain ($updated entries)"
-
-    if [ $failed -gt 0 ]; then
-        echo "[firewall-refresh] warning: $failed entries failed to resolve"
-    fi
-
-    # Update sentinel timestamp
-    local sentinel_dir="/run/telclaude"
-    if [ -d "$sentinel_dir" ]; then
-        echo "$(date -Iseconds) (refreshed)" > "$sentinel_dir/firewall-active"
-    fi
+    # Not all names resolved: the refresh daemon tries again soon
+    [ $ALL_RESOLVED -eq 1 ]
 }
 
 # ─────────────────────────────────────────────────────────────────────────────────
@@ -744,7 +741,7 @@ main() {
     # Check for --refresh-only mode (used by firewall-refresh.sh daemon)
     if [ "$1" = "--refresh-only" ]; then
         if [ "${TELCLAUDE_FIREWALL:-0}" = "1" ]; then
-            refresh_firewall
+            refresh_firewall || exit 1
         fi
         exit 0
     fi

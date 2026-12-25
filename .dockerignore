@@ -25,10 +25,15 @@ dist/
 *.swo
 *~
 
-# Environment files (secrets should be passed via environment variables)
-.env
-.env.*
-!.env.example
+# Environment files and private config, at every depth (pass them at run time)
+**/.env
+**/.env.*
+**/*.env
+!**/.env.example
+**/telclaude.json
+**/telclaude-private.json
+**/telclaude.runtime.json
+**/docker-compose.override.yml
 
 # Test files
 *.test.ts
