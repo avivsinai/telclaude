@@ -3,8 +3,6 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const getOctokitMock = vi.hoisted(() => vi.fn());
 const getCommitMock = vi.hoisted(() => vi.fn());
 const compareCommitsMock = vi.hoisted(() => vi.fn());
-const createWorkflowDispatchMock = vi.hoisted(() => vi.fn());
-const listWorkflowRunsMock = vi.hoisted(() => vi.fn());
 const buildRuntimeSnapshotMock = vi.hoisted(() =>
 	vi.fn(() => ({
 		version: "1.2.3",
@@ -27,7 +25,7 @@ vi.mock("../../src/logging.js", () => ({
 	getChildLogger: () => ({ debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() }),
 }));
 
-import { collectUpdateStatus, dispatchMainDeploy } from "../../src/services/update-deploy.js";
+import { collectUpdateStatus } from "../../src/services/update-deploy.js";
 
 function installOctokit(): void {
 	getOctokitMock.mockResolvedValue({
@@ -36,21 +34,15 @@ function installOctokit(): void {
 				getCommit: getCommitMock,
 				compareCommitsWithBasehead: compareCommitsMock,
 			},
-			actions: {
-				createWorkflowDispatch: createWorkflowDispatchMock,
-				listWorkflowRuns: listWorkflowRunsMock,
-			},
 		},
 	});
 }
 
-describe("update deploy service", () => {
+describe("update status service", () => {
 	beforeEach(() => {
 		getOctokitMock.mockReset();
 		getCommitMock.mockReset();
 		compareCommitsMock.mockReset();
-		createWorkflowDispatchMock.mockReset();
-		listWorkflowRunsMock.mockReset();
 		buildRuntimeSnapshotMock.mockClear();
 		installOctokit();
 	});
@@ -100,81 +92,5 @@ describe("update deploy service", () => {
 			relation: "behind",
 			aheadBy: 3,
 		});
-	});
-
-	it("dispatches the verify-gated CI workflow on main", async () => {
-		createWorkflowDispatchMock.mockResolvedValue({ data: {} });
-		listWorkflowRunsMock.mockResolvedValue({
-			data: {
-				workflow_runs: [
-					{
-						html_url: "https://github.com/avivsinai/telclaude/actions/runs/123",
-						created_at: new Date().toISOString(),
-					},
-				],
-			},
-		});
-
-		const result = await dispatchMainDeploy();
-
-		expect(getOctokitMock).toHaveBeenCalledWith({
-			repository: "avivsinai/telclaude",
-			permissions: { actions: "write" },
-		});
-		expect(createWorkflowDispatchMock).toHaveBeenCalledWith({
-			owner: "avivsinai",
-			repo: "telclaude",
-			workflow_id: "ci.yml",
-			ref: "main",
-		});
-		expect(listWorkflowRunsMock).toHaveBeenCalledWith({
-			owner: "avivsinai",
-			repo: "telclaude",
-			workflow_id: "ci.yml",
-			branch: "main",
-			event: "workflow_dispatch",
-			per_page: 1,
-		});
-		expect(result).toEqual({
-			ok: true,
-			workflowUrl: "https://github.com/avivsinai/telclaude/actions/workflows/ci.yml",
-			runUrl: "https://github.com/avivsinai/telclaude/actions/runs/123",
-		});
-	});
-
-	it("falls back to the workflow page when the listed dispatch run is stale", async () => {
-		createWorkflowDispatchMock.mockResolvedValue({ data: {} });
-		listWorkflowRunsMock.mockResolvedValue({
-			data: {
-				workflow_runs: [
-					{
-						html_url: "https://github.com/avivsinai/telclaude/actions/runs/previous",
-						created_at: "2026-01-01T00:00:00.000Z",
-					},
-				],
-			},
-		});
-
-		const result = await dispatchMainDeploy();
-
-		expect(result).toEqual({
-			ok: true,
-			workflowUrl: "https://github.com/avivsinai/telclaude/actions/workflows/ci.yml",
-			runUrl: undefined,
-		});
-	});
-
-	it("explains the Actions write permission fallback on dispatch 403", async () => {
-		createWorkflowDispatchMock.mockRejectedValue({ status: 403 });
-
-		const result = await dispatchMainDeploy();
-
-		expect(result).toMatchObject({
-			ok: false,
-			code: "forbidden",
-		});
-		if (result.ok) throw new Error("expected dispatch failure");
-		expect(result.message).toContain("Actions: write");
-		expect(result.message).toContain("gh workflow run ci.yml --ref main");
 	});
 });

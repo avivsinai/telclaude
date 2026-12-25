@@ -49,11 +49,9 @@ export interface InstallationTokenInfo {
 }
 
 export type GitHubInstallationContentsPermission = "read" | "write";
-export type GitHubInstallationActionsPermission = "read" | "write";
 
 export interface InstallationTokenPermissions {
 	contents?: GitHubInstallationContentsPermission;
-	actions?: GitHubInstallationActionsPermission;
 }
 
 export interface InstallationTokenScope {
@@ -183,7 +181,6 @@ function normalizeInstallationTokenPermissions(
 
 	const permissions: InstallationTokenPermissions = {};
 	if (contentsPermission) permissions.contents = contentsPermission;
-	if (scope.permissions?.actions) permissions.actions = scope.permissions.actions;
 	return Object.keys(permissions).length > 0 ? permissions : undefined;
 }
 
@@ -193,7 +190,6 @@ function toOctokitInstallationPermissions(
 	if (!permissions) return undefined;
 	const authPermissions: Record<string, string> = {};
 	if (permissions.contents) authPermissions.contents = permissions.contents;
-	if (permissions.actions) authPermissions.actions = permissions.actions;
 	return authPermissions;
 }
 

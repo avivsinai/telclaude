@@ -341,7 +341,7 @@ provider actions; provider writes still use prepare -> approval/TOTP -> execute.
 
 2. **Start your sidecar** - it should expose `/v1/{service}/{action}` endpoints.
 
-3. **The firewall auto-allows** provider hosts (parsed from config at startup).
+3. **The firewall allows** the hosts of `providers[]` and the hosts and ports in `security.network.privateEndpoints` of the mounted `telclaude.json` (read at start and at each refresh). A provider that you add with `telclaude providers` or from Telegram is stored in `telclaude.runtime.json`, which the firewall does not read: add its host to `TELCLAUDE_INTERNAL_HOSTS` (the variable replaces the default list, so keep the default hosts in it) and recreate the relay container.
 
 **OTP flow:** When a provider returns `challenge_pending`, the user completes verification via Telegram:
 ```
@@ -495,7 +495,9 @@ docker volume ls | grep telclaude
 
 ### Verification
 
-The firewall creates a sentinel file at `/run/telclaude/firewall-active` when successfully applied. Containers check for this file and fail if missing.
+The firewall creates a sentinel file at `/run/telclaude/firewall-active` when the default-deny rules are applied. Containers check for this file and fail if missing.
+
+A name that does not resolve gets no allow rule. The container still starts, closed for that name, and the sentinel file and the log list it (`no allow rule for: ...`). `firewall-refresh.sh` tries again after a few seconds, then with growing pauses up to 5 minutes, at most 30 times; after that it goes back to `FIREWALL_REFRESH_INTERVAL`. A refresh replaces all allow rules in one step. A name that stops resolving keeps its last addresses until it resolves again or leaves the list.
 
 ### IPv6
 

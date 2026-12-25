@@ -83,7 +83,7 @@ export async function runDoctor(cwd: string = process.cwd()): Promise<DoctorRepo
 			status: "fail",
 			summary: "config failed to parse",
 			detail: err instanceof Error ? err.message : String(err),
-			remediation: "telclaude onboard",
+			remediation: `correct ${resolveConfigPath()}, then run: telclaude doctor`,
 		});
 		return buildReport(checks);
 	}
