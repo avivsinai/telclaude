@@ -26,7 +26,12 @@ vi.mock("grammy", async (importOriginal) => {
 		},
 	};
 });
-vi.mock("../../src/storage/reactions.js", () => ({ recordBotMessage: () => {} }));
+// `telclaude send` can run where the database cannot be opened: a delivered message is still sent.
+vi.mock("../../src/storage/db.js", () => ({
+	getDb: () => {
+		throw new Error("no database");
+	},
+}));
 
 const { sendTelegramMessage } = await import("../../src/telegram/outbound.js");
 
