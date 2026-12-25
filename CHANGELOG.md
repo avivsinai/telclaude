@@ -24,6 +24,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Security: `telclaude dev network add` and `remove` stop when they cannot read or parse the policy file. Before, they could replace it with an almost empty one.
 - The Google services sidecar loads 4 Google API clients, not all 340, and uses less than half of the memory (measured on macOS).
 - A page that repeats a JWT, connection-string or GCP key prefix no longer blocks the relay for seconds.
+- Firewall: a refresh resolves all names first and replaces the allow rules in one step. A DNS fault no longer cuts off hosts that worked before.
+- Firewall: after a start without DNS, missing names are tried again after seconds, not after one hour. The log and `/run/telclaude/firewall-active` list the names that have no allow rule.
+- `telclaude providers` and the Telegram provider wizard name the host to add to `TELCLAUDE_INTERNAL_HOSTS`. The docs no longer say that the firewall opens by itself for a new provider.
+- Security: env files and private config are excluded from the Docker build context in every folder, not only at the root.
+- Removed `/update deploy`: main deploys by itself after its checks pass. `/update` still shows the status.
+- Telegram: the bot polls again by itself after a 409 (second poller on the same token) and, when it was already connected, within about 5 s of the end of a network outage. Before, one 409 stopped polling until a restart, and an outage could add up to 1 h of silence. A revoked token (401) now stops the relay instead of leaving it up without polling.
 
 ## [0.11.0] - 2026-12-21
 ### Changed

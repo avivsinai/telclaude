@@ -71,15 +71,6 @@ export type TelegramInboundMessage = {
 };
 
 /**
- * Close reason for the listener
- */
-export type TelegramListenerCloseReason = {
-	status?: number;
-	isTokenRevoked: boolean;
-	error?: unknown;
-};
-
-/**
  * Connection state
  */
 export type TelegramConnectionState = {
