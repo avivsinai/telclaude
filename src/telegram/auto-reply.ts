@@ -2226,6 +2226,11 @@ export async function monitorTelegramProvider(
 
 	const recentlySent = new Set<string>();
 	let startupNotificationSent = false;
+	let startupInterruptionsHandled = false;
+	const aborted = new Promise<void>((resolve) => {
+		if (abortSignal?.aborted) resolve();
+		abortSignal?.addEventListener("abort", () => resolve(), { once: true });
+	});
 
 	let reconnectAttempts = 0;
 
@@ -2249,12 +2254,16 @@ export async function monitorTelegramProvider(
 			const { startCardSweep } = await import("./cards/init.js");
 			startCardSweep(bot.api);
 
-			// Background job runner: flip leftover running jobs to interrupted,
-			// then start the poller with the bot Api so completion cards route here.
+			// Background job runner: flip running jobs left by a previous process to interrupted
+			// (not on a reconnect: those jobs are still running here), then start the poller
+			// with the bot Api so completion cards route here.
 			const { handleStartupInterruptions, startHostedBackgroundRunner } = await import(
 				"../background/index.js"
 			);
-			await handleStartupInterruptions(bot.api);
+			if (!startupInterruptionsHandled) {
+				await handleStartupInterruptions(bot.api);
+				startupInterruptionsHandled = true;
+			}
 			const backgroundRunnerHandle = startHostedBackgroundRunner({
 				api: bot.api,
 				pollIntervalMs: 2_000,
@@ -2284,7 +2293,7 @@ export async function monitorTelegramProvider(
 				);
 			}
 
-			const { close, onClose } = await monitorTelegramInbox({
+			const { close } = await monitorTelegramInbox({
 				bot,
 				botInfo,
 				verbose,
@@ -2315,7 +2324,17 @@ export async function monitorTelegramProvider(
 					fetch: {
 						allowed_updates: ["message", "edited_message", "callback_query", "message_reaction"],
 					},
+					retryInterval: 5_000,
+					// SECURITY: the runner prints network errors with the request URL, which holds the bot token.
+					silent: true,
 				},
+			});
+			const connectedAt = Date.now();
+
+			// The task ends on a 401 or 409 from getUpdates, possibly while onReady is pending.
+			const runnerTask = runner.task();
+			runnerTask?.catch((err) => {
+				logger.error({ error: String(err) }, "runner task error");
 			});
 
 			if (onReady && !startupNotificationSent) {
@@ -2327,11 +2346,6 @@ export async function monitorTelegramProvider(
 				}
 			}
 
-			// Log runner errors
-			runner.task()?.catch((err) => {
-				logger.error({ error: String(err) }, "runner task error");
-			});
-
 			// Periodic cleanup of expired entries in SQLite
 			// cleanupExpired() handles approvals, linkCodes, totpSessions, adminClaims
 			const cleanupInterval = setInterval(() => {
@@ -2341,25 +2355,20 @@ export async function monitorTelegramProvider(
 
 			logger.info("Listening for Telegram messages. Ctrl+C to stop.");
 
-			reconnectAttempts = 0;
+			try {
+				await Promise.race([runnerTask, aborted]);
+			} finally {
+				clearInterval(cleanupInterval);
+				runner.stop();
+				backgroundRunnerHandle.stop();
+				await close();
+				stopNudges?.();
+				stopNudges = null;
+				// A connection that ends at once (second poller on the same token) keeps backing off.
+				if (Date.now() - connectedAt >= reconnectPolicy.maxMs) reconnectAttempts = 0;
+			}
 
-			const closeReason = await Promise.race([
-				onClose,
-				abortSignal
-					? new Promise<"aborted">((resolve) =>
-							abortSignal.addEventListener("abort", () => resolve("aborted")),
-						)
-					: new Promise<never>(() => {}),
-			]);
-
-			clearInterval(cleanupInterval);
-			runner.stop();
-			backgroundRunnerHandle.stop();
-			await close();
-			stopNudges?.();
-			stopNudges = null;
-
-			if (closeReason === "aborted" || abortSignal?.aborted) {
+			if (abortSignal?.aborted) {
 				logger.info("monitor aborted by signal");
 				break;
 			}
