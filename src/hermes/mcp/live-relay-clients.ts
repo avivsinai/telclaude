@@ -31,7 +31,7 @@ import {
 import type { HouseholdReminder } from "../../household-reminders/types.js";
 import { getChildLogger } from "../../logging.js";
 import type { MemorySnapshotRequest } from "../../memory/rpc.js";
-import { handleMemoryPropose, handleMemorySnapshot } from "../../memory/rpc.js";
+import { handleMemoryPropose, handleMemorySnapshot, MAX_QUERY_LIMIT } from "../../memory/rpc.js";
 import {
 	isHouseholdMemorySource,
 	isSocialMemorySource,
@@ -641,12 +641,14 @@ export function createTelclaudeLiveMcpRelayClients(
 			const result = handleMemorySnapshot({
 				...filters,
 				sources: [request.memorySource],
-				limit: request.limit,
+				limit: MAX_QUERY_LIMIT,
 			});
 			if (!result.ok) throw new Error(result.error);
 			const query = request.query.trim().toLowerCase();
 			return {
-				entries: result.value.entries.filter((entry) => memoryEntryMatches(entry, query)),
+				entries: result.value.entries
+					.filter((entry) => memoryEntryMatches(entry, query))
+					.slice(0, request.limit),
 			};
 		},
 
@@ -663,6 +665,7 @@ export function createTelclaudeLiveMcpRelayClients(
 						},
 					],
 					userId: request.actorId,
+					chatId: telegramChatIdForTurn(conversationStore, request),
 				},
 				{ source: request.memorySource, userId: request.actorId },
 			);
@@ -1763,6 +1766,24 @@ function resolveOutboundTurnAuthority(
 		throw new Error("outbound turn authority mismatch");
 	}
 	return turn;
+}
+
+/** The prompt memory of a Telegram turn is read per chat, so a fact must carry the chat of its turn. */
+function telegramChatIdForTurn(
+	store: RelayConversationStore,
+	request: TelclaudeMcpAuthorityStamp,
+): string | undefined {
+	if (request.domain !== "private" || !request.turnConversationRef) return undefined;
+	const turn = store.resolveInboundTurn(request.turnConversationRef);
+	if (
+		!turn ||
+		turn.profileId !== request.profileId ||
+		turn.mcpDomain !== request.domain ||
+		turn.senderActorId !== request.actorId
+	) {
+		throw new Error("memory turn authority unavailable or unauthorized");
+	}
+	return /^telegram:(-?\d+)$/.exec(turn.conversationId)?.[1];
 }
 
 function outboundAutoGrantProvenance(

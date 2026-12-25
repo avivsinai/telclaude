@@ -25,6 +25,8 @@ import {
 	collectHouseholdMetricRollups,
 	configureHouseholdMetrics,
 } from "../../src/household-metrics/store.js";
+import { createEntries } from "../../src/memory/store.js";
+import { buildTelegramMemoryBundle } from "../../src/memory/telegram-memory.js";
 import { createAttachmentQuarantineStore } from "../../src/relay/attachment-quarantine-store.js";
 import { createMediaActionConfirmationStore } from "../../src/relay/media-action-confirmation-store.js";
 import type { AttachmentRef } from "../../src/storage/attachment-refs.js";
@@ -102,6 +104,55 @@ describe("Telclaude live MCP relay-client adapters", () => {
 				}),
 			],
 		});
+	});
+
+	it("finds a memory match that is older than the requested number of results", async () => {
+		const entry = (id: string, content: string) => ({ id, category: "profile" as const, content });
+		createEntries([entry("old-match", "the dentist is Dr. Levi")], "telegram:ops", 1_000);
+		createEntries(
+			Array.from({ length: 5 }, (_, index) => entry(`newer-${index}`, "likes tea")),
+			"telegram:ops",
+			2_000,
+		);
+		const clients = createTelclaudeLiveMcpRelayClients({ ledger: testLedger() });
+		const ids = async (query: string) => {
+			const result = await clients.memorySearch(memorySearch({ query, limit: 2 }));
+			return (result as { entries: Array<{ id: string }> }).entries.map(({ id }) => id);
+		};
+
+		expect(await ids("dentist")).toEqual(["old-match"]);
+		expect(await ids("tea")).toHaveLength(2);
+	});
+
+	it("puts a fact saved in a Telegram turn into the prompt memory of that chat only", async () => {
+		const clients = createTelclaudeLiveMcpRelayClients({ ledger: testLedger() });
+		const telegramTurn = (chatId: number, profileId: string) => {
+			const conversationId = `telegram:${chatId}`;
+			const { token } = mintWhatsappConversation(`${profileId}-${chatId}`, {
+				channel: "social",
+				conversationId,
+				threadId: conversationId,
+				profileId,
+			});
+			return mintWhatsappTurn(token, `${profileId}-${chatId}`);
+		};
+		const promptIds = (chatId: string, profileId = "ops") =>
+			buildTelegramMemoryBundle({ chatId, profileId }).stableEntries.map(({ id }) => id);
+
+		await clients.memoryWrite(
+			memoryWrite({ id: "fact-1", turnConversationRef: telegramTurn(101, "ops") }),
+		);
+
+		expect(promptIds("101")).toEqual(["fact-1"]);
+		expect(promptIds("202")).toEqual([]);
+		expect(promptIds("101", "other")).toEqual([]);
+
+		await expect(
+			clients.memoryWrite(
+				memoryWrite({ id: "fact-2", turnConversationRef: telegramTurn(303, "other") }),
+			),
+		).rejects.toThrow("memory turn authority unavailable or unauthorized");
+		expect(promptIds("303")).toEqual([]);
 	});
 
 	it("routes provider reads through the relay proxy and returns sanitized data only", async () => {

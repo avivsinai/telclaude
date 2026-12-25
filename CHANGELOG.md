@@ -37,6 +37,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Telegram: a photo, video, PDF or other file that the agent cannot open gets a clear notice instead of an answer that pretends. With a caption, the caption runs and the agent is told that it cannot open the file. An album counts as one message, about 1 s after its last file arrives. A voice message that cannot be transcribed gets a notice with the reason. The plan preview in the strict profile now knows the transcript or the unreadable file.
 - Telegram: a file that cannot be downloaded gets one notice, which names the 20 MB limit when that is the cause, and starts no turn. Before, it became the prompt "Hello".
 - Results of scheduled prompts and `telclaude send` survive a short rate limit, a network fault or a rejected Markdown, for at most 2 minutes. A file is not sent again after a network fault, and a media file that cannot be read fails at once. Text or a file that the secret filter blocks is now reported as not sent, so the scheduled job counts as failed and `telclaude send` exits 1.
+- A fact that the agent saves with `tc_memory_write` in a Telegram turn is in the prompt memory of the next turns of the same chat and profile. Before, it was stored without its chat and never came back on its own. `tc_memory_search` searches the newest 500 entries, not only as many as the number of results it was asked for.
 
 ## [0.11.0] - 2026-12-21
 ### Changed
