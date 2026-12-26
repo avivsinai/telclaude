@@ -686,8 +686,12 @@ export class StreamingResponse {
 			for (const msgId of this.finalizedMessageIds) {
 				try {
 					await this.api.deleteMessage(this.chatId, msgId);
-				} catch {
-					// Best effort — message may already be gone
+				} catch (err) {
+					// A part of the blocked answer stays visible; operators must know.
+					logger.error(
+						{ chatId: this.chatId, messageId: msgId, error: String(err) },
+						"failed to delete finalized rollover message of blocked streaming answer",
+					);
 				}
 			}
 			// Replace the current message with a warning

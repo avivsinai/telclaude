@@ -478,13 +478,13 @@ export async function monitorTelegramInbox(
 							{ chatId: chat.id },
 							"dry-run: reply blocked by secret filter; would send blocked notification",
 						);
-						return;
+						return undefined;
 					}
 					// Send blocked notification instead of the secret-containing message
 					await bot.api.sendMessage(chat.id, SECRET_BLOCKED_MESSAGE, {
 						message_thread_id: messageThreadId,
 					});
-					return;
+					return "blocked";
 				}
 
 				// Sanitize and split response into Telegram-safe chunks
@@ -500,7 +500,7 @@ export async function monitorTelegramInbox(
 						},
 						"dry-run: would send reply",
 					);
-					return;
+					return undefined;
 				}
 
 				// Send each chunk as a separate message with MarkdownV2 conversion
@@ -521,6 +521,7 @@ export async function monitorTelegramInbox(
 						});
 					}
 				}
+				return undefined;
 			},
 			sendMedia: async (payload: TelegramMediaPayload) => {
 				if (dryRun) {

@@ -3510,21 +3510,35 @@ async function executePlanPhase(
 		observerReason: approval.observerReason,
 	});
 
-	await msg.reply(planMessage);
-
-	await auditLogger.log({
-		timestamp: new Date(),
-		requestId: approval.requestId,
-		telegramUserId: userId,
-		telegramUsername: approval.username,
-		chatId: msg.chatId,
-		messagePreview: approval.body.slice(0, 100),
-		observerClassification: approval.observerClassification,
-		observerConfidence: approval.observerConfidence,
-		permissionTier: "READ_ONLY",
-		outcome: "success",
-		errorType: `plan_preview:${nonce}`,
-	});
+	let outcome: "success" | "blocked" | "error" = "error";
+	try {
+		outcome = (await msg.reply(planMessage)) ?? "success";
+	} finally {
+		if (outcome !== "success") {
+			// The reminder card would ask the user to approve a plan that they never saw.
+			const withdrawn = denyPlanApproval(nonce, msg.chatId);
+			if (!withdrawn.success) {
+				logger.error(
+					{ nonce, chatId: msg.chatId, error: withdrawn.error },
+					"failed to withdraw the approval of an unseen plan",
+				);
+			}
+		}
+		await auditLogger.log({
+			timestamp: new Date(),
+			requestId: approval.requestId,
+			telegramUserId: userId,
+			telegramUsername: approval.username,
+			chatId: msg.chatId,
+			messagePreview: approval.body.slice(0, 100),
+			observerClassification: approval.observerClassification,
+			observerConfidence: approval.observerConfidence,
+			permissionTier: "READ_ONLY",
+			outcome,
+			errorType: outcome === "blocked" ? "output_secret_filter" : `plan_preview:${nonce}`,
+		});
+	}
+	if (outcome !== "success") return;
 
 	logger.info(
 		{

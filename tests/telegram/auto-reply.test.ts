@@ -978,6 +978,121 @@ describe("auto-reply executeAndReply", () => {
 	});
 });
 
+describe("plan preview truthful audit", () => {
+	let tempDir: string;
+	const ORIGINAL_DATA_DIR = process.env.TELCLAUDE_DATA_DIR;
+
+	const planApproval = {
+		nonce: "approval-1",
+		requestId: "req-plan",
+		chatId: 123,
+		createdAt: Date.now(),
+		expiresAt: Date.now() + 60_000,
+		tier: "FULL_ACCESS",
+		body: "please do the risky thing",
+		from: "user",
+		to: "bot",
+		messageId: "msg-plan",
+		observerClassification: "WARN",
+		observerConfidence: 0.9,
+	};
+
+	beforeEach(() => {
+		tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "telclaude-plan-audit-"));
+		process.env.TELCLAUDE_DATA_DIR = tempDir;
+		resetDatabase();
+	});
+
+	afterEach(() => {
+		replies.length = 0;
+		executeHermesQueryImpl.mockReset();
+		getSessionImpl.mockReset();
+		getSessionImpl.mockReturnValue(null);
+		loggerImpl.info.mockReset();
+		loggerImpl.warn.mockReset();
+		loggerImpl.error.mockReset();
+		loggerImpl.debug.mockReset();
+		fs.rmSync(tempDir, { recursive: true, force: true });
+		if (ORIGINAL_DATA_DIR === undefined) {
+			delete process.env.TELCLAUDE_DATA_DIR;
+		} else {
+			process.env.TELCLAUDE_DATA_DIR = ORIGINAL_DATA_DIR;
+		}
+	});
+
+	it("audits blocked and withdraws the approval when the secret filter stops the plan preview", async () => {
+		executeHermesQueryImpl.mockReturnValueOnce(successfulTurn("Plan: do it", "Plan: do it"));
+
+		const log = vi.fn(async () => {});
+		const msg = makeMsg();
+		// inbound.ts returns "blocked" when the secret filter stops the text.
+		msg.reply = vi.fn(async () => "blocked");
+
+		await autoReplyTest.executePlanPhase(
+			msg as never,
+			baseCtx().config as never,
+			planApproval as never,
+			{ log } as never,
+		);
+
+		const blocked = log.mock.calls.filter((call) => call[0]?.outcome === "blocked");
+		expect(blocked).toHaveLength(1);
+		expect(blocked[0][0].errorType).toBe("output_secret_filter");
+		expect(log.mock.calls.some((call) => call[0]?.outcome === "success")).toBe(false);
+		// Nothing may stay pending: the reminder card would ask the user to
+		// approve a plan they never saw.
+		expect(getMostRecentPendingPlanApproval(123)).toBeNull();
+		expect(
+			loggerImpl.info.mock.calls.some(
+				(call) => call[1] === "plan preview sent, awaiting Phase 2 approval",
+			),
+		).toBe(false);
+	});
+
+	it("audits error, withdraws the approval and rethrows when the plan preview send fails", async () => {
+		executeHermesQueryImpl.mockReturnValueOnce(successfulTurn("Plan: do it", "Plan: do it"));
+
+		const log = vi.fn(async () => {});
+		const msg = makeMsg();
+		const sendError = new Error("502: Bad Gateway: send failed");
+		msg.reply = vi.fn(async () => {
+			throw sendError;
+		});
+
+		await expect(
+			autoReplyTest.executePlanPhase(
+				msg as never,
+				baseCtx().config as never,
+				planApproval as never,
+				{ log } as never,
+			),
+		).rejects.toBe(sendError);
+
+		const errors = log.mock.calls.filter((call) => call[0]?.outcome === "error");
+		expect(errors).toHaveLength(1);
+		expect(log.mock.calls.some((call) => call[0]?.outcome === "success")).toBe(false);
+		expect(getMostRecentPendingPlanApproval(123)).toBeNull();
+	});
+
+	it("keeps the pending approval and audits success when the preview is delivered", async () => {
+		executeHermesQueryImpl.mockReturnValueOnce(successfulTurn("Plan: do it", "Plan: do it"));
+
+		const log = vi.fn(async () => {});
+		const msg = makeMsg();
+
+		await autoReplyTest.executePlanPhase(
+			msg as never,
+			baseCtx().config as never,
+			planApproval as never,
+			{ log } as never,
+		);
+
+		const success = log.mock.calls.filter((call) => call[0]?.outcome === "success");
+		expect(success).toHaveLength(1);
+		expect(getMostRecentPendingPlanApproval(123)).not.toBeNull();
+	});
+});
+
 describe("auto-reply control commands", () => {
 	let controlTempDir: string;
 
