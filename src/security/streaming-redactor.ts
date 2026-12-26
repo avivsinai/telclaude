@@ -22,7 +22,7 @@ import {
 	redactSecrets,
 	redactSecretsWithConfig,
 	type SecretFilterConfig,
-	withoutHiddenCharacters,
+	VISIBLE_CHARACTER,
 } from "./output-filter.js";
 
 const logger = getChildLogger({ module: "streaming-redactor" });
@@ -91,7 +91,7 @@ export class StreamingRedactor {
 		for (let kept = 0; cut > 0 && kept < this.OVERLAP_SIZE; ) {
 			const end = cut--;
 			if (cut > 0 && /[\uDC00-\uDFFF]/.test(this.buffer[cut])) cut--;
-			if (withoutHiddenCharacters(this.buffer.slice(cut, end)).trim()) kept++;
+			if (VISIBLE_CHARACTER.test(this.buffer.slice(cut, end))) kept++;
 		}
 		cut = findRedactionSafeCut(this.buffer, cut, this.secretFilterConfig);
 		if (cut === 0) return "";

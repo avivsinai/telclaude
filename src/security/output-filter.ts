@@ -325,8 +325,11 @@ export function redactSecrets(text: string): string {
  */
 const HIDDEN_CHARACTERS = /[\p{Cf}\p{Default_Ignorable_Code_Point}]/gu;
 
+/** Matches a character that the reader sees. */
+export const VISIBLE_CHARACTER = /[^\s\p{Cf}\p{Default_Ignorable_Code_Point}]/u;
+
 /** The text as the reader sees it. */
-export function withoutHiddenCharacters(text: string): string {
+function withoutHiddenCharacters(text: string): string {
 	return text.replace(HIDDEN_CHARACTERS, "");
 }
 
