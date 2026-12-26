@@ -56,6 +56,20 @@ describe("side-effect approval notification", () => {
 		expect(options?.reply_markup?.inline_keyboard ?? []).toEqual([]);
 	});
 
+	it("shows the card commands as code, so that a tap copies the code too", async () => {
+		const { approvalRenderer } = await import("../../src/telegram/cards/renderers/approval.js");
+		const { text } = approvalRenderer.render({
+			status: "active",
+			state: {
+				title: "Approval waiting",
+				body: "send it\n\nApprove with /approve abcd1234\nDeny with /deny abcd1234",
+				notificationOnly: true,
+			},
+		} as never);
+		// Telegram sends a tapped plain /deny without its code, and that denies the newest request.
+		expect(text).toContain("Approve with `/approve abcd1234`\nDeny with `/deny abcd1234`");
+	});
+
 	it("fails the send when redaction would hide the approval code", async () => {
 		const sendMessage = vi.fn(async () => ({ message_id: 17 }));
 
