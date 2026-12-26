@@ -978,7 +978,7 @@ describe("auto-reply executeAndReply", () => {
 	});
 });
 
-describe("plan preview truthful audit (yz-ox7)", () => {
+describe("plan preview truthful audit", () => {
 	let tempDir: string;
 	const ORIGINAL_DATA_DIR = process.env.TELCLAUDE_DATA_DIR;
 

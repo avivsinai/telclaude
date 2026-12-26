@@ -56,7 +56,7 @@ describe("StreamingResponse long answers", () => {
 	});
 });
 
-describe("StreamingResponse blocked finish (yz-ox7)", () => {
+describe("StreamingResponse blocked finish", () => {
 	it("logs a failed delete of a finalized rollover message", async () => {
 		const deleteCalls: number[] = [];
 		const api = {
@@ -83,7 +83,9 @@ describe("StreamingResponse blocked finish (yz-ox7)", () => {
 
 		expect(deleteCalls.length).toBeGreaterThan(0);
 		// The delete failed with an error; the log must say so.
-		const errorCalls = loggerImpl.error.mock.calls as unknown as Array<[Record<string, unknown>, string]>;
+		const errorCalls = loggerImpl.error.mock.calls as unknown as Array<
+			[Record<string, unknown>, string]
+		>;
 		const deleteFailure = errorCalls.find(([, msg]) =>
 			msg.includes("failed to delete finalized rollover message"),
 		);
