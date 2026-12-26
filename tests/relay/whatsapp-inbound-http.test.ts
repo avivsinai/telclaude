@@ -618,7 +618,10 @@ describe("WhatsApp inbound HTTP bridge", () => {
 	});
 
 	it.each([
-		["fails", async () => ({ ok: false as const, code: "hermes_down", reason: "x", retryable: true })],
+		[
+			"fails",
+			async () => ({ ok: false as const, code: "hermes_down", reason: "x", retryable: true }),
+		],
 		[
 			"throws",
 			async () => {
@@ -679,6 +682,38 @@ describe("WhatsApp inbound HTTP bridge", () => {
 		await vi.waitFor(() => expect(dispatch).toHaveBeenCalledTimes(1));
 		await new Promise((resolve) => setImmediate(resolve));
 		expect(fixture.sentBodies).toEqual([]);
+	});
+
+	it("warns that household media is not processed, and still runs the turn", async () => {
+		const warn = vi.fn();
+		vi.doMock("../../src/logging.js", async (importOriginal) => ({
+			...(await importOriginal<object>()),
+			getChildLogger: () => ({ debug: vi.fn(), info: vi.fn(), warn, error: vi.fn() }),
+		}));
+		try {
+			const fixture = await householdNoticeFixture();
+			const dispatch = vi.fn(async () => ({ ok: false as const, code: "x", retryable: true }));
+			const voiceNote = Buffer.concat([
+				Buffer.from("OggS"),
+				Buffer.alloc(24),
+				Buffer.from("OpusHead"),
+			]);
+
+			await fixture.post({
+				dispatch,
+				config: { householdMedia: { enabled: true } },
+				event: {
+					attachments: [{ mediaType: "audio/ogg", bytesBase64: voiceNote.toString("base64") }],
+				},
+			});
+
+			await vi.waitFor(() => expect(dispatch).toHaveBeenCalledTimes(1));
+			expect(warn.mock.calls.map(([, message]) => message)).toContain(
+				"household media is enabled but not connected: attachments are not processed",
+			);
+		} finally {
+			vi.doUnmock("../../src/logging.js");
+		}
 	});
 
 	it("answers content that the bridge could not deliver with a notice and no turn", async () => {
@@ -1895,7 +1930,11 @@ async function householdNoticeFixture() {
 	});
 	return {
 		sentBodies,
-		post(input: { dispatch: unknown; event?: Record<string, unknown> }) {
+		post(input: {
+			dispatch: unknown;
+			event?: Record<string, unknown>;
+			config?: Partial<TelclaudeConfig>;
+		}) {
 			const event = {
 				...whatsappEvent({
 					senderAddressRef: "whatsapp:+15557654321",
@@ -1908,7 +1947,7 @@ async function householdNoticeFixture() {
 				signatureHeader: signWhatsAppInboundBridgeEvent(event, SECRET),
 				options: {
 					signatureSecret: SECRET,
-					config: householdDispatcherConfig,
+					config: { ...householdDispatcherConfig, ...input.config },
 					conversationStore,
 					quarantineStore: createAttachmentQuarantineStore({ now: () => NOW }),
 					nowMs: () => NOW,

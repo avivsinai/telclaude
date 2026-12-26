@@ -75,4 +75,20 @@ describe("StreamingResponse live updates", () => {
 			expect.stringContaining("blocked by security filter"),
 		);
 	});
+
+	it("removes a blocked answer when Telegram rejects the edit to the warning", async () => {
+		const { api, shown } = fakeChat();
+		const streamer = new StreamingResponse(api as never, 42, { showTypingIndicator: false });
+		await streamer.start();
+		await streamer.append("The key starts with ghp_a1B2");
+		await vi.advanceTimersByTimeAsync(20_000);
+		expect([...shown.values()].join()).toContain("The key starts with");
+		api.editMessageText = async () => {
+			throw new Error("400: Bad Request: message can't be edited");
+		};
+		await streamer.append("a1B2".repeat(8));
+		await streamer.finish("");
+
+		expect([...shown.values()]).toEqual([expect.stringContaining("blocked by security filter")]);
+	});
 });

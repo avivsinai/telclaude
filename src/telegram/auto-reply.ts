@@ -78,6 +78,7 @@ import { isChatBanned } from "../security/banned-chats.js";
 import { checkInfrastructureSecrets } from "../security/fast-path.js";
 import { consumeLinkCode, getIdentityLink, isAdmin } from "../security/linking.js";
 import { createObserver, type SecurityObserver } from "../security/observer.js";
+import { filterOutputWithConfig } from "../security/output-filter.js";
 import { getUserPermissionTier } from "../security/permissions.js";
 import { createRateLimiter, type RateLimiter } from "../security/rate-limit.js";
 import { createStreamingRedactor } from "../security/streaming-redactor.js";
@@ -1959,6 +1960,12 @@ async function executeWithSession(
 						} else {
 							// Non-streaming fallback
 							await msg.reply(finalResponse);
+							// reply() sends a notice in place of an answer that holds a secret.
+							const { blocked } = filterOutputWithConfig(
+								finalResponse,
+								ctx.config.security?.secretFilter,
+							);
+							if (blocked) delivery = "blocked";
 						}
 						// The user has the answer: a restart from here on must not replace it with a notice.
 						endChatTurn(msg.chatId, msg.id);

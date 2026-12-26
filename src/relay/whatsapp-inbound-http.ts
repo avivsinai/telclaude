@@ -322,6 +322,7 @@ export async function handleWhatsAppInboundBridgePost(input: {
 
 function scheduleWhatsAppInboundDispatch(
 	input: WhatsAppInboundDispatchInput & {
+		readonly config: Pick<TelclaudeConfig, "hermes" | "householdMedia">;
 		readonly dispatch: WhatsAppInboundDispatch;
 		readonly processInboundMedia?: (input: InboundMediaProcessingInput) => Promise<InboundEvent>;
 		readonly replyAddressRef: string;
@@ -354,6 +355,15 @@ function scheduleWhatsAppInboundDispatch(
 					await sendTurnFailedNotice(input);
 					return;
 				}
+			} else if (
+				input.identity.domain === "household" &&
+				input.config.householdMedia?.enabled &&
+				input.event.normalized.mediaRefs.length > 0
+			) {
+				logger.warn(
+					{ attachments: input.event.normalized.mediaRefs.length },
+					"household media is enabled but not connected: attachments are not processed",
+				);
 			}
 			const dispatch = await input.dispatch({
 				event: dispatchEvent,
@@ -478,7 +488,7 @@ function resolveOptions(options: WhatsAppInboundBridgeHttpOptions | undefined):
 			readonly resolveProfile: (
 				identity: WhatsAppIdentityResolution,
 			) => EffectiveOperatorProfile | null;
-			readonly config: Pick<TelclaudeConfig, "hermes">;
+			readonly config: Pick<TelclaudeConfig, "hermes" | "householdMedia">;
 			readonly conversationStore: RelayConversationStore;
 			readonly quarantineStore: AttachmentQuarantineStore;
 			readonly dispatch: WhatsAppInboundDispatch;

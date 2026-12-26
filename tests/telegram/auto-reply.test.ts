@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -464,6 +465,20 @@ describe("auto-reply executeAndReply", () => {
 		await autoReplyTest.executeAndReply(ctx as never);
 
 		expect(ctx.auditLogger.log.mock.calls).toEqual([[expect.objectContaining({ outcome })]]);
+		expect(captureTelegramTurnMemoryImpl).not.toHaveBeenCalled();
+	});
+
+	it("does not record a secret-blocked answer as delivered when streaming is off", async () => {
+		// Only reply() finds this one: without a filter config the redactor does not check entropy.
+		const blob = createHash("sha256").update("blob").digest("base64");
+		executeHermesQueryImpl.mockReturnValueOnce(successfulTurn(`value=${blob}`));
+
+		const ctx = baseCtx();
+		await autoReplyTest.executeAndReply(ctx as never);
+
+		expect(ctx.auditLogger.log.mock.calls).toEqual([
+			[expect.objectContaining({ outcome: "blocked" })],
+		]);
 		expect(captureTelegramTurnMemoryImpl).not.toHaveBeenCalled();
 	});
 

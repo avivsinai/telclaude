@@ -1,6 +1,6 @@
 # Hosted document understanding retention gate
 
-Status: **dark; not approved for live document processing**.
+Status: **dark; not approved for live document processing, and not connected**: the production relay does not call this adapter, whatever the switches say.
 
 The relay document adapter sends sanitized image or PDF bytes inline to the OpenAI Responses API. It does not use the Files API, does not provide tools, and sets `store: false` on every request. Raw relay-side quarantine bytes remain subject to the existing 24-hour hard deletion bound and are deleted immediately after a terminal extraction result.
 

@@ -60,6 +60,13 @@ const DEFAULT_CONFIG: VideoProcessingConfig = {
 };
 
 /**
+ * A video is processed under the session lock, so a hung process must not run for ever.
+ * Telegram gives a bot at most 20 MB per file, which takes seconds. SIGKILL, because a hung
+ * ffmpeg can ignore SIGTERM.
+ */
+const PROCESS_LIMIT = { timeout: 60_000, killSignal: "SIGKILL" } as const;
+
+/**
  * Check if FFmpeg is available.
  */
 export async function isFFmpegAvailable(): Promise<boolean> {
@@ -206,7 +213,7 @@ export async function processVideo(
  */
 async function getVideoDuration(videoPath: string): Promise<number> {
 	return new Promise((resolve, reject) => {
-		const proc = spawn("ffprobe", [
+		const args = [
 			"-v",
 			"error",
 			"-show_entries",
@@ -214,7 +221,8 @@ async function getVideoDuration(videoPath: string): Promise<number> {
 			"-of",
 			"default=noprint_wrappers=1:nokey=1",
 			videoPath,
-		]);
+		];
+		const proc = spawn("ffprobe", args, PROCESS_LIMIT);
 
 		let stdout = "";
 		let stderr = "";
@@ -230,7 +238,7 @@ async function getVideoDuration(videoPath: string): Promise<number> {
 			reject(new Error(`FFprobe failed: ${error.message}`));
 		});
 
-		proc.on("close", (code) => {
+		proc.on("close", (code, signal) => {
 			if (code === 0) {
 				const duration = Number.parseFloat(stdout.trim());
 				if (Number.isNaN(duration)) {
@@ -239,7 +247,7 @@ async function getVideoDuration(videoPath: string): Promise<number> {
 					resolve(duration);
 				}
 			} else {
-				reject(new Error(`FFprobe failed with code ${code}: ${stderr}`));
+				reject(new Error(`FFprobe failed with code ${code ?? signal}: ${stderr}`));
 			}
 		});
 	});
@@ -275,6 +283,7 @@ async function extractFrames(
 
 		const proc = spawn("ffmpeg", args, {
 			stdio: ["ignore", "pipe", "pipe"],
+			...PROCESS_LIMIT,
 		});
 
 		let stderr = "";
@@ -286,7 +295,7 @@ async function extractFrames(
 			reject(new Error(`FFmpeg failed: ${error.message}`));
 		});
 
-		proc.on("close", async (code) => {
+		proc.on("close", async (code, signal) => {
 			if (code === 0) {
 				// List extracted frames
 				try {
@@ -300,7 +309,7 @@ async function extractFrames(
 					reject(error);
 				}
 			} else {
-				reject(new Error(`FFmpeg failed with code ${code}: ${stderr}`));
+				reject(new Error(`FFmpeg failed with code ${code ?? signal}: ${stderr}`));
 			}
 		});
 	});
@@ -333,6 +342,7 @@ async function extractAudio(
 
 		const proc = spawn("ffmpeg", args, {
 			stdio: ["ignore", "pipe", "pipe"],
+			...PROCESS_LIMIT,
 		});
 
 		let stderr = "";
@@ -344,11 +354,11 @@ async function extractAudio(
 			reject(new Error(`FFmpeg audio extraction failed: ${error.message}`));
 		});
 
-		proc.on("close", (code) => {
+		proc.on("close", (code, signal) => {
 			if (code === 0) {
 				resolve();
 			} else {
-				reject(new Error(`FFmpeg audio extraction failed with code ${code}: ${stderr}`));
+				reject(new Error(`FFmpeg audio extraction failed with code ${code ?? signal}: ${stderr}`));
 			}
 		});
 	});

@@ -64,6 +64,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `hermes doctor --probes --compat-lock` warns with the number of lockfile digests that no longer match the source. The exit code is unchanged.
 - Security: a text file is not sent to Telegram when its secret scan fails. Before, a very long match crashed the scan and the file was sent. Some text files of several MB with one very long unbroken run of characters are now refused.
 - `hermes verify-live` fails the memory and provider checks when the tool call returned an error or no result. Before, a call was enough, so an expired provider login looked healthy.
+- A private heartbeat that Hermes refuses or does not finish is recorded as a failed cron run, with the reason. Before, it was recorded as "completed (no action needed)".
+- Household media: `telclaude household preflight` and the docs now say that voice notes and documents are not processed, also when the media switches are on. When the switch is on and media arrives, the relay logs a warning; the message is handled as before.
+- Security: when Telegram rejects the edit that replaces a secret-blocked answer with a warning, the message is deleted and the warning is sent as a new message. Before, the part that was already shown stayed on the screen.
+- With streaming off, an answer that the secret filter blocks is written to the audit log as `blocked` and is not kept in the chat memory. Before, it counted as delivered.
+- Telegram: a request on a dead connection is given up after 3 minutes and sent again. Before, that took more than 8 minutes.
+- Telegram: the reminder for a waiting approval no longer shows Hermes actions. Its Approve button used up the approval without running the action.
+- An ffmpeg or ffprobe process that hangs on a video is killed after 60 seconds, so it no longer blocks the chat.
+- When no admin is linked, the first admin alert that cannot be sent is logged as an error.
 
 ## [0.11.0] - 2026-12-21
 ### Changed

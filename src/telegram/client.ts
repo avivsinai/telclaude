@@ -2,6 +2,7 @@ import { autoRetry } from "@grammyjs/auto-retry";
 import { Bot, GrammyError, HttpError } from "grammy";
 import { getChildLogger } from "../logging.js";
 import { sleep } from "../utils.js";
+import { TELEGRAM_REQUEST_TIMEOUT_SECONDS } from "./constants.js";
 import { getTelegramMenuCommands } from "./control-commands.js";
 import type { BotInfo } from "./types.js";
 
@@ -21,7 +22,9 @@ export type TelegramBotInstance = {
 export async function createTelegramBot(options: TelegramBotOptions): Promise<TelegramBotInstance> {
 	const logger = getChildLogger({ module: "telegram-client" });
 
-	const bot = new Bot(options.token);
+	const bot = new Bot(options.token, {
+		client: { timeoutSeconds: TELEGRAM_REQUEST_TIMEOUT_SECONDS },
+	});
 
 	// Auto-retry on rate limits (429) and server errors. autoRetry doubles its wait after a network
 	// error up to 1 h, so an answer would stay undelivered long after an outage. The loop below

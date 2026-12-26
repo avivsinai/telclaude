@@ -172,7 +172,7 @@ Advance only one rung at a time, with the previous rung green:
 1. Operator shadow traffic with all household switches dark.
 2. Parent A text conversation only.
 3. Read-only Clalit access.
-4. Media and document understanding with confirmation enabled.
+4. Media and document understanding with confirmation enabled. **Not connected in this release:** the relay does not process household voice notes or documents, also when the switches are on. `telclaude household preflight` says so.
 5. One deliberately reviewed prescription renewal through prepare, operator approval, and execute.
 6. One-shot reminders with confirmation and delivery proof.
 7. Hold for 72 hours with no unexplained alerts, retries, or stale confirmations.
