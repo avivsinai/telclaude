@@ -1,7 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+const loggerImpl = vi.hoisted(() => ({
+	info: vi.fn(),
+	warn: vi.fn(),
+	error: vi.fn(),
+	debug: vi.fn(),
+}));
+
 vi.mock("../../src/storage/reactions.js", () => ({ recordBotMessage: vi.fn() }));
 vi.mock("../../src/storage/chat-turns.js", () => ({ moveChatTurnPlaceholder: vi.fn() }));
+vi.mock("../../src/logging.js", () => ({ getChildLogger: () => loggerImpl }));
 
 import { StreamingResponse } from "../../src/telegram/streaming.js";
 
@@ -45,6 +53,43 @@ describe("StreamingResponse long answers", () => {
 		const code = messages.map((text) => /```\n([\s\S]*?)\n```/.exec(text)?.[1].split("\n") ?? []);
 		expect(code.flat()).toEqual(codeLines);
 		expect(messages[1].trimEnd()).toMatch(/\n```\n\nEnd$/);
+	});
+});
+
+describe("StreamingResponse blocked finish (yz-ox7)", () => {
+	it("logs a failed delete of a finalized rollover message", async () => {
+		const deleteCalls: number[] = [];
+		const api = {
+			sendMessage: async (_chatId: number, _text: string) => ({
+				message_id: deleteCalls.length + 10,
+			}),
+			editMessageText: async (_chatId: number, message_id: number) => ({ message_id }),
+			deleteMessage: async (_chatId: number, message_id: number) => {
+				deleteCalls.push(message_id);
+				throw new Error("400: Bad Request: message to delete not found");
+			},
+		};
+		const streamer = new StreamingResponse(api as never, 42, {
+			showTypingIndicator: false,
+			minUpdateIntervalMs: 0,
+		});
+		await streamer.start();
+		// A rollover needs clean content: long enough to exceed 3900 chars, no secret.
+		await streamer.append(answer);
+		// The secret appears only in the concatenated content, so no live update
+		// was blocked, but finish() blocks the whole answer.
+		await streamer.append(" ghp_a1B2a1B2a1B2a1B2a1B2a1B2a1B2a1B2a1B2 tail");
+		await streamer.finish("");
+
+		expect(deleteCalls.length).toBeGreaterThan(0);
+		// The delete failed with an error; the log must say so.
+		const errorCalls = loggerImpl.error.mock.calls as unknown as Array<[Record<string, unknown>, string]>;
+		const deleteFailure = errorCalls.find(([, msg]) =>
+			msg.includes("failed to delete finalized rollover message"),
+		);
+		expect(deleteFailure).toBeDefined();
+		expect(JSON.stringify(deleteFailure?.[0])).toContain("message to delete not found");
+		expect(JSON.stringify(deleteFailure?.[0])).not.toContain("line 50");
 	});
 });
 

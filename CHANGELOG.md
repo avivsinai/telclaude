@@ -7,6 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Telegram: a plan preview that never reached the user no longer leaves its approval pending or logs success. When the secret filter blocks the plan text, the approval row is withdrawn, the audit entry says `blocked` (`output_secret_filter`), and the reminder card cannot ask the user to approve a plan they did not see. When the send fails, the approval is withdrawn, the audit entry says `error`, and the failure still reaches the operator log.
 - Security: do not quote malformed vault JSON in client errors, request logs or decrypted-entry errors.
 - Daily usage caps hold for the whole UTC day: the 60-second cleanup no longer deletes the day counters.
 - Gmail drafts have the blank line between headers and body, so a body line can no longer be read as a header.

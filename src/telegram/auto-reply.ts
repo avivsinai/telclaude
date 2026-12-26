@@ -1392,6 +1392,22 @@ type ExecutionContext = {
 
 const TELEGRAM_INBOUND_TURN_TTL_MS = 30 * 60 * 1000;
 
+/**
+ * A plan whose preview never reached the user must not stay pending: the
+ * reminder card would ask them to approve a plan they did not see. denyPlanApproval
+ * is the existing withdrawal path; it writes no "denied by user" audit entry —
+ * the outcome the caller logs is the truth (blocked / error).
+ */
+function withdrawUnseenPlanApproval(nonce: string, chatId: number): void {
+	const result = denyPlanApproval(nonce, chatId);
+	if (!result.success) {
+		logger.warn(
+			{ nonce, chatId, error: result.error },
+			"failed to withdraw plan approval after undelivered preview",
+		);
+	}
+}
+
 type TelegramInboundTurnAuthorityInput = {
 	chatId: number;
 	messageId: string;
@@ -3510,7 +3526,47 @@ async function executePlanPhase(
 		observerReason: approval.observerReason,
 	});
 
-	await msg.reply(planMessage);
+	let delivery: "blocked" | undefined;
+	try {
+		delivery = await msg.reply(planMessage);
+	} catch (err) {
+		// The plan was never shown, so the pending approval row must go — otherwise
+		// the reminder card asks the user to approve a plan they did not see.
+		withdrawUnseenPlanApproval(nonce, msg.chatId);
+		await auditLogger.log({
+			timestamp: new Date(),
+			requestId: approval.requestId,
+			telegramUserId: userId,
+			telegramUsername: approval.username,
+			chatId: msg.chatId,
+			messagePreview: approval.body.slice(0, 100),
+			observerClassification: approval.observerClassification,
+			observerConfidence: approval.observerConfidence,
+			permissionTier: "READ_ONLY",
+			outcome: "error",
+			errorType: `plan_preview:${nonce}`,
+		});
+		throw err;
+	}
+
+	if (delivery === "blocked") {
+		// Same as above: the plan never reached the user, so nothing may stay pending.
+		withdrawUnseenPlanApproval(nonce, msg.chatId);
+		await auditLogger.log({
+			timestamp: new Date(),
+			requestId: approval.requestId,
+			telegramUserId: userId,
+			telegramUsername: approval.username,
+			chatId: msg.chatId,
+			messagePreview: approval.body.slice(0, 100),
+			observerClassification: approval.observerClassification,
+			observerConfidence: approval.observerConfidence,
+			permissionTier: "READ_ONLY",
+			outcome: "blocked",
+			errorType: "output_secret_filter",
+		});
+		return;
+	}
 
 	await auditLogger.log({
 		timestamp: new Date(),
