@@ -11,7 +11,7 @@
  * 6. Result returned to Telegram
  */
 
-import crypto from "node:crypto";
+import { createApprovalCode } from "../security/approvals.js";
 import type { VaultClient } from "../vault-daemon/client.js";
 import { generateApprovalToken } from "./approval-token.js";
 import {
@@ -51,7 +51,7 @@ export function createProviderApproval(
 		}
 	}
 
-	const nonce = crypto.randomBytes(8).toString("hex");
+	const nonce = createApprovalCode();
 	pendingApprovals.set(nonce, {
 		nonce,
 		request,

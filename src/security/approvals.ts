@@ -5,6 +5,7 @@ import { getDb } from "../storage/db.js";
 import type { MediaType } from "../types/media.js";
 import { recordAlwaysFromAllowlist } from "./exec-policy.js";
 import { resolveTelegramIdentity } from "./linking.js";
+import { redactSecrets } from "./output-filter.js";
 import {
 	APPROVAL_SCOPES,
 	type ApprovalScope,
@@ -17,6 +18,18 @@ import type { Result, SecurityClassification } from "./types.js";
 const logger = getChildLogger({ module: "approvals" });
 
 const DEFAULT_TTL_MS = 5 * 60 * 1000; // 5 minutes
+
+/**
+ * A random 16-character code (64 bits), so that nobody can guess it.
+ * About 1 code in 400 holds digits that look like an ID number. The secret filter
+ * would remove them from the message, and the user could not answer.
+ */
+export function createApprovalCode(): string {
+	for (;;) {
+		const code = crypto.randomBytes(8).toString("hex");
+		if (redactSecrets(code) === code) return code;
+	}
+}
 
 // Durable "always" allowlist retention. We keep allowlist rows forever in
 // principle, but the cleanup job prunes "always" rows that haven't been used
@@ -334,9 +347,7 @@ export function createApproval(
 ): CreateApprovalResult {
 	const db = getDb();
 
-	// Generate a random 16-character nonce (8 bytes = 64 bits of entropy)
-	// This prevents brute-force attacks even with high request rates
-	const nonce = crypto.randomBytes(8).toString("hex").toLowerCase();
+	const nonce = createApprovalCode();
 	const now = Date.now();
 	const expiresAt = now + ttlMs;
 
@@ -690,7 +701,7 @@ export function createPlanApproval(
 ): CreateApprovalResult {
 	const db = getDb();
 
-	const nonce = crypto.randomBytes(8).toString("hex").toLowerCase();
+	const nonce = createApprovalCode();
 	const now = Date.now();
 	const expiresAt = now + ttlMs;
 

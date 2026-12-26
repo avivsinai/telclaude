@@ -22,6 +22,7 @@ import {
 	redactSecrets,
 	redactSecretsWithConfig,
 	type SecretFilterConfig,
+	VISIBLE_CHARACTER,
 } from "./output-filter.js";
 
 const logger = getChildLogger({ module: "streaming-redactor" });
@@ -84,11 +85,13 @@ export class StreamingRedactor {
 		this.buffer += chunk;
 		if (holdExceeded) return "";
 
-		// Whitespace does not use up the overlap: patterns such as `PASSWORD = value`
-		// allow any amount of it.
+		// Whitespace and hidden characters do not use up the overlap: patterns such as
+		// `PASSWORD = value` allow any amount of them.
 		let cut = this.buffer.length;
 		for (let kept = 0; cut > 0 && kept < this.OVERLAP_SIZE; ) {
-			if (/\S/.test(this.buffer[--cut])) kept++;
+			const end = cut--;
+			if (cut > 0 && /[\uDC00-\uDFFF]/.test(this.buffer[cut])) cut--;
+			if (VISIBLE_CHARACTER.test(this.buffer.slice(cut, end))) kept++;
 		}
 		cut = findRedactionSafeCut(this.buffer, cut, this.secretFilterConfig);
 		if (cut === 0) return "";
