@@ -72,6 +72,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Telegram: the reminder for a waiting approval no longer shows Hermes actions. Its Approve button used up the approval without running the action.
 - An ffmpeg or ffprobe process that hangs on a video is killed after 60 seconds, so it no longer blocks the chat.
 - When no admin is linked, the first admin alert that cannot be sent is logged as an error.
+- Security: a secret that is split by a hidden character (for example a zero-width space) is found and blocked. Before, the filter did not see it, and the chat showed the whole secret.
+- Telegram: the reminder for a waiting approval shows the `/approve` and `/deny` commands and no buttons. Its Approve button used up the approval without running the request, and it always failed for a plan.
 
 ## [0.11.0] - 2026-12-21
 ### Changed

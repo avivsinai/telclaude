@@ -47,6 +47,15 @@ describe("whole-secret redaction", () => {
 		);
 	});
 
+	it("finds a token that a hidden character splits, and keeps joined emoji", () => {
+		const token = `ghp_${"a1B2".repeat(4)}\u200b${"a1B2".repeat(5)}`;
+		const family = "\u{1f468}\u200d\u{1f469}\u200d\u{1f467}";
+
+		expect(filterOutput(`key ${token}`).blocked).toBe(true);
+		expect(redactSecrets(`key ${token}`)).toBe("key [REDACTED:github_pat]");
+		expect(redactSecrets(family)).toBe(family);
+	});
+
 	it("finds a connection-string password but not a URL that has only a user", () => {
 		const url = (credentials: string) => `postgres://${credentials}@`;
 

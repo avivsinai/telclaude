@@ -316,6 +316,28 @@ function redact(secret: string): string {
  * @returns Text with all detected secrets replaced
  */
 export function redactSecrets(text: string): string {
+	return redactAlsoWithoutHiddenCharacters(text, redactCorePatterns);
+}
+
+/**
+ * Characters that a chat does not show (zero-width, joiners, direction marks). A secret that
+ * holds one matches no pattern, but the reader sees the whole secret.
+ */
+const HIDDEN_CHARACTERS = /\p{Cf}/gu;
+
+/** Remove the hidden characters only when they hide a secret: emoji and Hebrew text need them. */
+function redactAlsoWithoutHiddenCharacters(
+	text: string,
+	redactText: (text: string) => string,
+): string {
+	const result = redactText(text);
+	const visible = result.replace(HIDDEN_CHARACTERS, "");
+	if (visible === result) return result;
+	const redacted = redactText(visible);
+	return redacted === visible ? result : redacted;
+}
+
+function redactCorePatterns(text: string): string {
 	let result = text;
 
 	for (let i = 0; i < SECRET_PATTERNS.length; i++) {
@@ -495,26 +517,22 @@ function deduplicateMatches(matches: FilterMatch[]): FilterMatch[] {
  * @returns FilterResult with blocked status and all matches
  */
 export function filterOutput(text: string): FilterResult {
-	const allMatches: FilterMatch[] = [];
+	return scanAlsoWithoutHiddenCharacters(text, scanCorePatterns);
+}
 
-	// Layer 1: Plain text patterns
-	allMatches.push(...scanPlainText(text));
+function scanAlsoWithoutHiddenCharacters(
+	text: string,
+	scan: (text: string) => FilterMatch[],
+): FilterResult {
+	const visible = text.replace(HIDDEN_CHARACTERS, "");
+	const matches = deduplicateMatches(
+		visible === text ? scan(text) : [...scan(text), ...scan(visible)],
+	);
+	return { blocked: matches.length > 0, matches };
+}
 
-	// Layer 2: Base64 encoded
-	allMatches.push(...scanBase64(text));
-
-	// Layer 3: Hex encoded
-	allMatches.push(...scanHex(text));
-
-	// Layer 4: URL encoded
-	allMatches.push(...scanUrlEncoded(text));
-
-	const uniqueMatches = deduplicateMatches(allMatches);
-
-	return {
-		blocked: uniqueMatches.length > 0,
-		matches: uniqueMatches,
-	};
+function scanCorePatterns(text: string): FilterMatch[] {
+	return [...scanPlainText(text), ...scanBase64(text), ...scanHex(text), ...scanUrlEncoded(text)];
 }
 
 /**
@@ -702,9 +720,11 @@ export function findRedactionSafeCut(
  * @returns FilterResult with blocked status and all matches
  */
 export function filterOutputWithConfig(text: string, config?: SecretFilterConfig): FilterResult {
-	// Start with CORE pattern detection
-	const result = filterOutput(text);
-	const allMatches = [...result.matches];
+	return scanAlsoWithoutHiddenCharacters(text, (part) => scanWithConfig(part, config));
+}
+
+function scanWithConfig(text: string, config?: SecretFilterConfig): FilterMatch[] {
+	const allMatches = scanCorePatterns(text);
 
 	// Apply user-defined additional patterns
 	if (config?.additionalPatterns) {
@@ -734,12 +754,7 @@ export function filterOutputWithConfig(text: string, config?: SecretFilterConfig
 		});
 	}
 
-	const uniqueMatches = deduplicateMatches(allMatches);
-
-	return {
-		blocked: uniqueMatches.length > 0,
-		matches: uniqueMatches,
-	};
+	return allMatches;
 }
 
 /**
@@ -756,8 +771,15 @@ export function redactSecretsWithConfig(
 	config?: SecretFilterConfig,
 	knownBlobs: Iterable<string> = [],
 ): string {
-	// Start with CORE pattern redaction
-	let result = redactSecrets(text);
+	return redactAlsoWithoutHiddenCharacters(text, (part) => redactPart(part, config, knownBlobs));
+}
+
+function redactPart(
+	text: string,
+	config: SecretFilterConfig | undefined,
+	knownBlobs: Iterable<string>,
+): string {
+	let result = redactCorePatterns(text);
 
 	// Apply user-defined additional patterns
 	if (config?.additionalPatterns) {

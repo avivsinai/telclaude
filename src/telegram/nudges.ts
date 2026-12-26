@@ -188,8 +188,7 @@ export function createNudgeEngine(opts: {
 	async function nudgeApprovalWaiting(): Promise<void> {
 		const now = Date.now();
 		const planApproval = getMostRecentPendingPlanApproval(opts.chatId);
-		// The nudge card has an Approve button, which would use up a Hermes approval without running
-		// it. Those are approved with the code on their own card.
+		// The body of a Hermes approval can hold private text. Its own card leaves that out.
 		const regularApprovals = getPendingApprovalsForChat(opts.chatId).filter(
 			(approval) =>
 				!approval.toolKey?.startsWith(TELCLAUDE_MCP_SIDE_EFFECT_HUMAN_APPROVAL_TOOL_KEY_PREFIX),
@@ -223,9 +222,16 @@ export function createNudgeEngine(opts: {
 		await maybeSend("approval_waiting", pending.nonce, async () => {
 			await sendApprovalCard(opts.api, opts.chatId, {
 				title: pending.title,
-				body: trimSummary(pending.body),
+				body: [
+					trimSummary(pending.body),
+					"",
+					`Approve with /approve ${pending.nonce}`,
+					`Deny with /deny ${pending.nonce}`,
+				].join("\n"),
 				nonce: pending.nonce,
 				actorScope,
+				// A button on this card would use up the approval and run nothing.
+				notificationOnly: true,
 			});
 		});
 	}
