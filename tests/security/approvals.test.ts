@@ -7,6 +7,7 @@
  * - Approvals are scoped to specific chat
  */
 
+import crypto from "node:crypto";
 import Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -20,6 +21,7 @@ import {
 	revokeAllowlistEntry,
 	revokeSessionAllowlist,
 } from "../../src/security/approvals.js";
+import { redactSecrets } from "../../src/security/output-filter.js";
 
 // Mock the database module
 vi.mock("../../src/storage/db.js", () => {
@@ -157,6 +159,26 @@ describe("Approvals", () => {
 	}
 
 	describe("atomic consumption", () => {
+		it("never uses a code that the secret filter would remove from the message", () => {
+			// Part of this code passes the checksum of an Israeli ID number.
+			vi.spyOn(crypto, "randomBytes").mockImplementationOnce(() =>
+				Buffer.from("677463853d3060a9", "hex"),
+			);
+			const { nonce } = createApproval({
+				requestId: "req-code",
+				chatId: 1,
+				tier: "WRITE_LOCAL",
+				body: "x",
+				from: "u",
+				to: "bot",
+				messageId: "1",
+				observerClassification: "WARN",
+				observerConfidence: 1,
+			});
+
+			expect(redactSecrets(nonce)).toBe(nonce);
+		});
+
 		it("returns approval data on first consume", () => {
 			const chatId = 123456;
 			const nonce = createTestApproval(chatId);

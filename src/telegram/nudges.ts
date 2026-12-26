@@ -10,6 +10,7 @@ import {
 	getPendingApprovalsForChat,
 } from "../security/approvals.js";
 import { getIdentityLink, listIdentityLinks } from "../security/linking.js";
+import { redactSecrets } from "../security/output-filter.js";
 import { hasTOTP } from "../security/totp.js";
 import { getTOTPSessionForChat } from "../security/totp-session.js";
 import {
@@ -223,7 +224,8 @@ export function createNudgeEngine(opts: {
 			await sendApprovalCard(opts.api, opts.chatId, {
 				title: pending.title,
 				body: [
-					trimSummary(pending.body),
+					// An open key block in the body must not take the commands with it.
+					trimSummary(redactSecrets(pending.body)),
 					"",
 					`Approve with /approve ${pending.nonce}`,
 					`Deny with /deny ${pending.nonce}`,

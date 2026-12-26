@@ -47,13 +47,18 @@ describe("whole-secret redaction", () => {
 		);
 	});
 
-	it("finds a token that a hidden character splits, and keeps joined emoji", () => {
-		const token = `ghp_${"a1B2".repeat(4)}\u200b${"a1B2".repeat(5)}`;
+	it("redacts a whole key that a hidden character splits, and keeps joined emoji", () => {
 		const family = "\u{1f468}\u200d\u{1f469}\u200d\u{1f467}";
+		const short = `ghp_${"a1B2".repeat(4)}\u200b${"a1B2".repeat(5)}`;
+		// The part before the hidden character is already a match, but not the whole key.
+		const long = `sk-proj-${"a1B2".repeat(5)}\ufe0f${"c3D4".repeat(20)}`;
+		// Only the raw text shows the end of this one.
+		const joined = `ghp_${"a1B2".repeat(9)}\u200bxyz`;
 
-		expect(filterOutput(`key ${token}`).blocked).toBe(true);
-		expect(redactSecrets(`key ${token}`)).toBe("key [REDACTED:github_pat]");
-		expect(redactSecrets(family)).toBe(family);
+		expect(filterOutput(`key ${short}`).blocked).toBe(true);
+		expect(redactSecrets(`${family} ${short} ${long} ${joined}`)).toBe(
+			`${family} [REDACTED:github_pat] [REDACTED:openai_api_key] [REDACTED:github_pat]\u200bxyz`,
+		);
 	});
 
 	it("finds a connection-string password but not a URL that has only a user", () => {
@@ -78,6 +83,21 @@ describe("whole-secret redaction", () => {
 });
 
 describe("StreamingRedactor", () => {
+	it.each([20, 200, 500])(
+		"releases no line of a key whose header holds a hidden character (chunks of %i)",
+		(size) => {
+			const key = armored(PRIVATE_KEY, 1600).replaceAll("PRIVATE", "PRI\u200bVATE");
+			const redactor = new StreamingRedactor();
+
+			let output = "";
+			for (let i = 0; i < key.length; i += size) {
+				output += redactor.processChunk(key.slice(i, i + size));
+			}
+
+			expect(output + redactor.flush()).toBe("[REDACTED:ssh_private_key]");
+		},
+	);
+
 	it("releases nothing of a key longer than the live-hold limit and keeps the text after it", () => {
 		const key = armored(PRIVATE_KEY, 20_000);
 		const text = `The file is:\n${key}\nThat is all of it.`;

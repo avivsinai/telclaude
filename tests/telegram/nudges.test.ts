@@ -37,7 +37,7 @@ it("reminds about a waiting message approval but not about a Hermes side effect"
 		observerConfidence: 1,
 	} as const;
 	createApproval({ ...row, chatId: 1, body: "send the mail", toolKey: `${prefix}:digest` });
-	const { nonce } = createApproval({ ...row, chatId: 2, body: "run the build" });
+	const { nonce } = createApproval({ ...row, chatId: 2, body: "use -----BEGIN PRIVATE KEY-----\nabc" });
 	vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 3 * 60_000 });
 
 	for (const chatId of [1, 2]) {
@@ -52,6 +52,6 @@ it("reminds about a waiting message approval but not about a Hermes side effect"
 	// Its Approve button used up the approval and did not run the request.
 	expect((sendApprovalCard.mock.calls[0] as unknown[])[2]).toMatchObject({
 		notificationOnly: true,
-		body: expect.stringContaining(`/approve ${nonce}`),
+		body: `use [REDACTED:ssh_private_key]\n\nApprove with /approve ${nonce}\nDeny with /deny ${nonce}`,
 	});
 });
