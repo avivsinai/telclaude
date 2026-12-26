@@ -1,10 +1,17 @@
-import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import pino from "pino";
 import qrcode from "qrcode-terminal";
 import { createWhatsAppAuthWriteTracker, type WhatsAppAuthWriteSnapshot } from "./auth-observe.js";
+import {
+	openWhatsAppAuthState,
+	type WhatsAppAuthStateLike,
+	type WhatsAppAuthStore,
+	type WhatsAppMigrateAuthStateResult,
+	type WhatsAppMultiFileAuthState,
+	type WhatsAppSqliteAuthState,
+} from "./auth-store.js";
 import {
 	digestWhatsAppBridgeSendRequest,
 	isWhatsAppGroupJid,
@@ -78,7 +85,7 @@ type BaileysSocket = WhatsAppBridgeBaileysSender & {
 	end?(error: Error | undefined): void;
 };
 
-type BaileysApi = {
+export type BaileysApi = {
 	readonly default: (options: Record<string, unknown>) => BaileysSocket;
 	readonly Browsers: {
 		readonly macOS: (browser: string) => readonly [string, string, string];
@@ -90,9 +97,15 @@ type BaileysApi = {
 	readonly isLidUser: (jid: string | undefined) => boolean | undefined;
 	readonly isPnUser: (jid: string | undefined) => boolean | undefined;
 	readonly makeCacheableSignalKeyStore: (keys: unknown, logger: unknown) => unknown;
-	readonly useMultiFileAuthState: (
-		folder: string,
-	) => Promise<{ readonly state: unknown; readonly saveCreds: () => Promise<void> }>;
+	readonly useMultiFileAuthState: (folder: string) => Promise<WhatsAppMultiFileAuthState>;
+	readonly useSqliteAuthState: (options: {
+		readonly dbPath: string;
+	}) => Promise<WhatsAppSqliteAuthState>;
+	readonly migrateAuthState: (options: {
+		readonly from: WhatsAppAuthStateLike;
+		readonly to: WhatsAppAuthStateLike;
+		readonly logger?: unknown;
+	}) => Promise<WhatsAppMigrateAuthStateResult>;
 	readonly downloadMediaMessage?: (
 		message: unknown,
 		type: "buffer",
@@ -100,6 +113,11 @@ type BaileysApi = {
 		context: Record<string, unknown>,
 	) => Promise<Buffer | Uint8Array>;
 };
+
+/** Production loader: the real Baileys module via dynamic import. */
+async function defaultBaileysApiLoader(): Promise<BaileysApi> {
+	return (await import("@whiskeysockets/baileys")) as unknown as BaileysApi;
+}
 
 type BridgeStatus = {
 	connected: boolean;
@@ -123,12 +141,19 @@ export class WhatsAppBridgeRuntime {
 	private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 	/** Sends that wait for the present connection to open. */
 	private readonly connectionWaiters = new Set<() => void>();
-	private readonly authDir: string;
+	private readonly dataDir: string;
+	private authStore: WhatsAppAuthStore | null = null;
 	private readonly authWriteTracker = createWhatsAppAuthWriteTracker();
 	private readonly idempotencyJournal: WhatsAppBridgeIdempotencyJournal;
 	private readonly recentMessages = createRecentInboundMessageStore();
 	private readonly sequenceByConversation = new Map<string, number>();
 	private readonly inboundForwardAbortController = new AbortController();
+	/**
+	 * Loads the Baileys module. Overridable via the constructor so tests can
+	 * inject a fake without patching the module graph; production always uses
+	 * the dynamic import.
+	 */
+	private readonly apiLoader: () => Promise<BaileysApi>;
 	private status: BridgeStatus = {
 		connected: false,
 		state: "starting",
@@ -137,8 +162,9 @@ export class WhatsAppBridgeRuntime {
 		inboundForwardingConfigured: Boolean(INBOUND_SECRET),
 	};
 
-	constructor(dataDir: string) {
-		this.authDir = path.join(dataDir, "auth");
+	constructor(dataDir: string, apiLoader?: () => Promise<BaileysApi>) {
+		this.dataDir = dataDir;
+		this.apiLoader = apiLoader ?? defaultBaileysApiLoader;
 		this.idempotencyJournal = new WhatsAppBridgeIdempotencyJournal({ dataDir });
 	}
 
@@ -229,11 +255,20 @@ export class WhatsAppBridgeRuntime {
 		this.generation += 1;
 		const generation = this.generation;
 
-		fs.mkdirSync(this.authDir, { recursive: true });
-		const api = (await import("@whiskeysockets/baileys")) as unknown as BaileysApi;
+		// A reconnect replaces the auth store: close the previous handle first
+		// (after draining in-flight auth writes) so repeated reconnects do not
+		// leak SQLite file handles.
+		await this.closeAuthStore();
+
+		const api = await this.apiLoader();
 		if (this.stopping || isStaleWhatsAppBridgeGeneration(generation, this.generation)) return;
-		const { state, saveCreds } = await api.useMultiFileAuthState(this.authDir);
-		if (this.stopping || isStaleWhatsAppBridgeGeneration(generation, this.generation)) return;
+		const authStore = await openWhatsAppAuthState({ dataDir: this.dataDir, api, logger });
+		if (this.stopping || isStaleWhatsAppBridgeGeneration(generation, this.generation)) {
+			authStore.close();
+			return;
+		}
+		this.authStore = authStore;
+		const { state, saveCreds } = authStore;
 		if (!isRecord(state) || !("creds" in state) || !("keys" in state)) {
 			throw new Error("WhatsApp auth state is missing creds or keys");
 		}
@@ -249,6 +284,10 @@ export class WhatsAppBridgeRuntime {
 			browser: api.Browsers.macOS("Chrome"),
 			logger: baileysLogger,
 			syncFullHistory: false,
+			// Baileys defaults to announcing "available" on connect. This socket stays
+			// up all day, so WhatsApp would treat the owner as active on this device
+			// and hold back the alerts on their phone.
+			markOnlineOnConnect: false,
 			getMessage: (key: {
 				readonly remoteJid?: string;
 				readonly id?: string;
@@ -304,9 +343,31 @@ export class WhatsAppBridgeRuntime {
 		const starting = this.starting;
 		this.shutdownPromise = (async () => {
 			await starting?.catch(() => undefined);
-			await this.authWriteTracker.drain();
+			await this.closeAuthStore();
 		})();
 		return this.shutdownPromise;
+	}
+
+	/**
+	 * Close the current auth store, draining in-flight auth writes first so a
+	 * creds write racing the close is persisted rather than cut mid-flight.
+	 * Safe to call when no store is open; used by both `connect()` (reconnect
+	 * replaces the store) and `stop()` (teardown).
+	 */
+	private async closeAuthStore(): Promise<void> {
+		const authStore = this.authStore;
+		if (!authStore) return;
+		this.authStore = null;
+		try {
+			await this.authWriteTracker.drain();
+		} catch {
+			// a failed drain must not block the close
+		}
+		try {
+			authStore.close();
+		} catch {
+			// best-effort: the handle is being replaced or torn down anyway
+		}
 	}
 
 	private handleConnectionUpdate(
