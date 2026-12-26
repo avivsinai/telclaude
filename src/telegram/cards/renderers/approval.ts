@@ -26,6 +26,14 @@ function sanitizeCardState(state: ApprovalCardState): ApprovalCardState {
 	};
 }
 
+/**
+ * Telegram sends only the bare command when the user taps `/deny <code>` in plain text, and a bare
+ * `/deny` denies the newest request. As code, a tap copies the whole command.
+ */
+function commandsAsCode(escapedBody: string): string {
+	return escapedBody.replace(/^(Approve|Deny) with (\/(?:approve|deny) \w+)$/gm, "$1 with `$2`");
+}
+
 export const approvalRenderer: CardRenderer<K> = {
 	render(card: CardInstance<K>): CardRenderResult {
 		const s = sanitizeCardState(card.state);
@@ -45,7 +53,8 @@ export const approvalRenderer: CardRenderer<K> = {
 			return terminal;
 		}
 
-		let text = `\uD83D\uDD10 *${esc(s.title)}*\n\n${esc(s.body)}`;
+		const body = s.notificationOnly ? commandsAsCode(esc(s.body)) : esc(s.body);
+		let text = `\uD83D\uDD10 *${esc(s.title)}*\n\n${body}`;
 
 		if (s.explanation) {
 			text += `\n\n\uD83D\uDCA1 _${esc(s.explanation)}_`;

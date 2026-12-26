@@ -75,6 +75,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Security: a secret that is split by a hidden character (for example a zero-width space) is removed from a reply as a whole. Before, the chat showed the whole secret, or all of it after the hidden character.
 - An approval code never holds digits that look like an ID number. Before, the secret filter removed them from about 1 code in 400, and that request could not be approved.
 - Telegram: the reminder for a waiting approval shows the `/approve` and `/deny` commands and no buttons. Its Approve button used up the approval without running the request, and it always failed for a plan.
+- Telegram: a tap on `/approve` or `/deny` on an approval card copies the command with its code. Before, a tap on `/deny` sent the command without the code, which denies the newest request and not the one on the card.
 
 ## [0.11.0] - 2026-12-21
 ### Changed
