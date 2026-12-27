@@ -156,6 +156,23 @@ describe("consumeProviderApproval", () => {
 		expect(isProviderApproval(nonce)).toBe(false);
 	});
 
+	it("reports a signing failure and keeps the approval for a retry", async () => {
+		const { generateApprovalToken } = await import("../../src/relay/approval-token.js");
+		const { proxyProviderRequest } = await import("../../src/relay/provider-proxy.js");
+		vi.mocked(proxyProviderRequest).mockClear();
+		vi.mocked(generateApprovalToken).mockRejectedValueOnce(new Error("Vault signing failed"));
+		const nonce = createProviderApproval(mockRequest, mockParsedBody, "telegram:123");
+
+		const failed = await consumeProviderApproval(nonce, "telegram:123", mockVaultClient).catch(
+			(err) => String(err),
+		);
+		expect(failed).toMatchObject({ status: "error", error: expect.stringContaining("vault") });
+		expect(proxyProviderRequest).not.toHaveBeenCalled();
+
+		const retried = await consumeProviderApproval(nonce, "telegram:123", mockVaultClient);
+		expect(retried?.status).toBe("ok");
+	});
+
 	it("calls generateApprovalToken with correct args", async () => {
 		const { generateApprovalToken } = await import("../../src/relay/approval-token.js");
 		const nonce = createProviderApproval(mockRequest, mockParsedBody, "telegram:123");
