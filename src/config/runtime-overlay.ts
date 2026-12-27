@@ -28,12 +28,14 @@ export function readRuntimeState(): Record<string, unknown> {
 export function updateRuntimeOverlay(patch: Record<string, unknown>): void {
 	stripRuntimeOverlay();
 	const overlay = readConfigObject(resolveRuntimeConfigPath()) ?? {};
-	writeOverlay(pickRuntimeState(deepMerge(overlay, patch)));
+	// Extra keys are still here only when the strip could not keep a copy of them.
+	writeOverlay(deepMerge(overlay, pickRuntimeState(patch)));
 }
 
 /**
- * Remove policy copies that older versions saved in the overlay. loadConfig() already ignores them,
- * so a failed write changes nothing. Logs key names only.
+ * Remove policy copies that older versions saved in the overlay, after one copy of the old file is
+ * kept next to it. loadConfig() already ignores them, so a failed write changes nothing. Logs key
+ * names only.
  */
 export function stripRuntimeOverlay(): void {
 	const overlayPath = resolveRuntimeConfigPath();
@@ -43,9 +45,20 @@ export function stripRuntimeOverlay(): void {
 	if (isDeepStrictEqual(overlay, state)) return;
 
 	const policy = readConfigObject(resolveConfigPath()) ?? {};
+	const copyPath = `${overlayPath}.before-cleanup`;
+	try {
+		// "wx" fails when a copy exists: that copy may hold other values, so it is not replaced.
+		fs.writeFileSync(copyPath, fs.readFileSync(overlayPath), { flag: "wx", mode: 0o600 });
+	} catch (err) {
+		logger.error(
+			{ overlayPath, copyPath, error: String(err) },
+			"cannot keep a copy of the runtime overlay, so its policy copies stay in it and are ignored",
+		);
+		return;
+	}
 	logger.warn(
-		{ overlayPath, changedKeys: differingKeys(overlay, deepMerge(policy, state)) },
-		"removing policy copies from the runtime overlay; changedKeys now follow the policy file",
+		{ overlayPath, copyPath, changedKeys: differingKeys(overlay, deepMerge(policy, state)) },
+		"removing policy copies from the runtime overlay; changedKeys now follow the policy file, copyPath holds the old file",
 	);
 	try {
 		writeOverlay(state);

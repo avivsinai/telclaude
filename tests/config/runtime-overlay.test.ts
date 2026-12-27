@@ -28,10 +28,12 @@ import { addConfiguredProvider } from "../../src/commands/providers.js";
 import { registerRelayCommand } from "../../src/commands/relay.js";
 import { loadConfig, resetConfigCache } from "../../src/config/config.js";
 import { resetConfigPath, setConfigPath } from "../../src/config/path.js";
+import { stripRuntimeOverlay } from "../../src/config/runtime-overlay.js";
 import { closeLogger } from "../../src/logging.js";
 
 const policyPath = path.join(dataDir, "telclaude.json");
 const overlayPath = path.join(dataDir, "telclaude.runtime.json");
+const copyPath = `${overlayPath}.before-cleanup`;
 const logPath = path.join(dataDir, "logs", "telclaude.log");
 
 const policy = {
@@ -78,6 +80,7 @@ describe("runtime overlay", () => {
 		vi.spyOn(console, "log").mockImplementation(() => {});
 		vi.spyOn(console, "error").mockImplementation(() => {});
 		fs.rmSync(overlayPath, { force: true });
+		fs.rmSync(copyPath, { force: true });
 		setConfigPath(policyPath);
 		writeJson(policyPath, policy);
 	});
@@ -164,5 +167,30 @@ describe("runtime overlay", () => {
 			"security.permissions.users",
 		]);
 		expect(JSON.stringify(entry)).not.toContain("770011122");
+	});
+
+	it("removes keys from the overlay only when it can keep a copy of the old file", async () => {
+		const old = { ...policy, providers: [], cron: { enabled: false } };
+		writeJson(overlayPath, old);
+		const oldText = fs.readFileSync(overlayPath, "utf8");
+
+		fs.writeFileSync(copyPath, "earlier copy");
+		stripRuntimeOverlay();
+		expect(fs.readFileSync(copyPath, "utf8")).toBe("earlier copy");
+		expect(fs.readFileSync(overlayPath, "utf8")).toBe(oldText);
+		await network("remove", "nas");
+		expect(readJson(overlayPath).cron, "key without a copy after a CLI write").toEqual(old.cron);
+
+		writeJson(overlayPath, old);
+		fs.rmSync(copyPath);
+		stripRuntimeOverlay();
+		expect(fs.readFileSync(copyPath, "utf8")).toBe(oldText);
+		expect(fs.statSync(copyPath).mode & 0o777).toBe(0o600);
+		expect(Object.keys(readJson(overlayPath))).toEqual(["providers", "security"]);
+		const entries = fs.readFileSync(logPath, "utf8").trim().split("\n");
+		expect(JSON.parse(entries.at(-1) ?? "{}")).toMatchObject({
+			copyPath,
+			changedKeys: ["cron.enabled"],
+		});
 	});
 });
