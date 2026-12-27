@@ -596,6 +596,8 @@ The Docker deployment includes full TOTP support via a sidecar container (`telcl
 - The encryption key is the only secret you need to back up
 - Keep `TOTP_ENCRYPTION_KEY` secure - it protects all TOTP secrets
 - The key never leaves the TOTP container (relay doesn't have access)
+- If the secrets file exists but cannot be read, the bot answers "2FA service is temporarily unavailable" to messages that need a 2FA check. The daemon log names the file: fix its owner and permissions, or restore it from a backup. Without a backup, move the file away and set up 2FA again
+- Versions up to 0.11.0 renamed such a file and turned 2FA off without a message. If the TOTP volume has a `totp-secrets.json.corrupted.*` file, set up 2FA again
 
 ## Sources
 

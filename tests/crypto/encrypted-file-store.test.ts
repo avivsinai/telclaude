@@ -1,11 +1,9 @@
 /**
  * Regression tests for EncryptedFileStore corruption handling.
  *
- * Security fix under test: on a corrupt/unreadable backing file, readFile()
- * must QUARANTINE the existing file to `<path>.corrupted.<ts>` BEFORE returning
- * a fresh empty store, and must THROW if the quarantine rename fails. The old
- * behavior silently returned an empty store, letting the next write overwrite
- * every existing secret (which also silently disabled TOTP 2FA).
+ * Security fix under test: a backing file that exists but cannot be read must
+ * make every access THROW and must stay in place. Returning an empty store
+ * silently disables TOTP 2FA. Only a missing file is an empty store.
  */
 
 import { createCipheriv, randomBytes, scryptSync } from "node:crypto";
@@ -38,12 +36,6 @@ describe("EncryptedFileStore", () => {
 		fs.rmSync(tempDir, { recursive: true, force: true });
 	});
 
-	/** Quarantine files are named `<path>.corrupted.<ts>`. */
-	function quarantineFiles(): string[] {
-		const base = path.basename(filePath);
-		return fs.readdirSync(tempDir).filter((name) => name.startsWith(`${base}.corrupted.`));
-	}
-
 	it("round-trips a stored secret through a fresh instance over the same file", () => {
 		const writer = new EncryptedFileStore(filePath, KEY);
 		writer.store("totp:alice", "JBSWY3DPEHPK3PXP");
@@ -56,72 +48,46 @@ describe("EncryptedFileStore", () => {
 		expect(reader.get("totp:missing")).toBeNull();
 	});
 
-	it("quarantines a corrupt file before any fresh write and preserves the corrupt bytes", () => {
-		// Seed a real, valid store so there is something worth protecting.
+	it("throws on a corrupt file and leaves its bytes in place", () => {
 		new EncryptedFileStore(filePath, KEY).store("totp:alice", "JBSWY3DPEHPK3PXP");
+		const truncated = fs.readFileSync(filePath, "utf8").slice(0, -20);
+		fs.writeFileSync(filePath, truncated);
 
-		// Corrupt the backing file (e.g. partial write / disk damage).
-		const garbage = "this is not valid json {{{";
-		fs.writeFileSync(filePath, garbage);
-
-		// Any access triggers readFile(); reading is a non-mutating access, so the
-		// OLD silent-reset behavior would simply return an empty store here with NO
-		// quarantine file ever appearing — that is exactly the bug we guard against.
 		const store = new EncryptedFileStore(filePath, KEY);
-		expect(store.get("totp:alice")).toBeNull(); // value is gone (file was garbage)...
+		expect(() => store.has("totp:alice")).toThrow(`Encrypted file ${filePath} is unreadable`);
+		expect(() => store.get("totp:alice")).toThrow(/restore it from a backup/);
+		expect(() => store.store("totp:bob", "GEZDGNBVGY3TQOJQ")).toThrow(/unreadable/);
+		expect(() => store.delete("totp:alice")).toThrow(/unreadable/);
 
-		// ...but the quarantine MUST have happened (this is the load-bearing assertion
-		// that fails against the old silent-reset behavior).
-		const quarantined = quarantineFiles();
-		expect(quarantined).toHaveLength(1);
-
-		// The quarantine must be a rename of the existing file, not a fresh empty
-		// write: the corrupt bytes must survive verbatim for manual recovery.
-		const recovered = fs.readFileSync(path.join(tempDir, quarantined[0]), "utf8");
-		expect(recovered).toBe(garbage);
-
-		// And the live file must not still hold the corrupt content (it was moved away).
-		if (fs.existsSync(filePath)) {
-			expect(fs.readFileSync(filePath, "utf8")).not.toBe(garbage);
-		}
-
-		// After quarantine, storing a NEW key must succeed and persist to a fresh
-		// instance — the store recovered cleanly rather than wedging.
-		store.store("totp:bob", "GEZDGNBVGY3TQOJQ");
-		const after = new EncryptedFileStore(filePath, KEY);
-		expect(after.get("totp:bob")).toBe("GEZDGNBVGY3TQOJQ");
-		// Storing one new key must not produce a second quarantine.
-		expect(quarantineFiles()).toHaveLength(1);
+		expect(fs.readdirSync(tempDir)).toEqual([path.basename(filePath)]);
+		expect(fs.readFileSync(filePath, "utf8")).toBe(truncated);
 	});
 
-	it("treats structurally-valid-but-wrong-shape JSON as corrupt and quarantines it", () => {
+	it("throws on structurally-valid-but-wrong-shape JSON and leaves it in place", () => {
 		for (const shape of ["{}", JSON.stringify({ salt: "" }), JSON.stringify({ salt: "x" })]) {
-			// Fresh file path per shape so each case is independent.
-			const localPath = path.join(tempDir, `shape-${Buffer.from(shape).toString("hex")}.json`);
-			fs.writeFileSync(localPath, shape);
+			fs.writeFileSync(filePath, shape);
 
-			const store = new EncryptedFileStore(localPath, KEY);
-			// Touching the store must not trust the malformed shape...
-			expect(store.has("anything")).toBe(false);
+			const store = new EncryptedFileStore(filePath, KEY);
+			expect(() => store.has("anything"), `shape ${shape}`).toThrow(/unreadable/);
 
-			// ...it must quarantine it instead.
-			const base = path.basename(localPath);
-			const quarantined = fs
-				.readdirSync(tempDir)
-				.filter((name) => name.startsWith(`${base}.corrupted.`));
-			expect(quarantined, `shape ${shape} should be quarantined`).toHaveLength(1);
+			expect(fs.readdirSync(tempDir)).toEqual([path.basename(filePath)]);
+			expect(fs.readFileSync(filePath, "utf8")).toBe(shape);
 		}
 	});
 
-	it.skipIf(isRoot)("throws (fails closed) when the quarantine rename cannot be performed", () => {
-		fs.writeFileSync(filePath, "garbage that cannot be parsed");
-
-		// Make the containing directory read+execute only: renameSync within it
-		// fails with EACCES, so the fix must throw rather than silently reset.
-		fs.chmodSync(tempDir, 0o500);
-
+	it.skipIf(isRoot)("throws when permissions hide a valid file, then recovers", () => {
 		const store = new EncryptedFileStore(filePath, KEY);
-		expect(() => store.get("totp:alice")).toThrow(/corrupted/i);
+		store.store("totp:alice", "JBSWY3DPEHPK3PXP");
+
+		fs.chmodSync(tempDir, 0o000);
+		expect(() => store.has("totp:alice")).toThrow(/EACCES/);
+		fs.chmodSync(tempDir, 0o700);
+
+		fs.chmodSync(filePath, 0o000);
+		expect(() => store.has("totp:alice")).toThrow(/EACCES/);
+		fs.chmodSync(filePath, 0o600);
+
+		expect(store.get("totp:alice")).toBe("JBSWY3DPEHPK3PXP");
 	});
 
 	it("writes v2 AAD-bound entries and rejects cross-key swap and v1 downgrade", () => {
