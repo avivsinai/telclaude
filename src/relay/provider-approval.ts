@@ -11,6 +11,7 @@
  * 6. Result returned to Telegram
  */
 
+import { getChildLogger } from "../logging.js";
 import { createApprovalCode } from "../security/approvals.js";
 import type { VaultClient } from "../vault-daemon/client.js";
 import { generateApprovalToken } from "./approval-token.js";
@@ -19,6 +20,8 @@ import {
 	type ProviderProxyResponse,
 	proxyProviderRequest,
 } from "./provider-proxy.js";
+
+const logger = getChildLogger({ module: "provider-approval" });
 
 const APPROVAL_TTL_MS = 5 * 60 * 1000; // 5 minutes
 
@@ -97,18 +100,30 @@ export async function consumeProviderApproval(
 	pendingApprovals.delete(nonce);
 
 	// Generate approval token
-	const token = await generateApprovalToken(
-		{
-			actorUserId: entry.actorUserId,
-			service: entry.parsedBody.service,
-			action: entry.parsedBody.action,
-			params: entry.parsedBody.params,
-			// v1 flow is self-targeted only; delegated subject users are not threaded yet.
-			subjectUserId: null,
-			approvalNonce: nonce,
-		},
-		vaultClient,
-	);
+	let token: string;
+	try {
+		token = await generateApprovalToken(
+			{
+				actorUserId: entry.actorUserId,
+				service: entry.parsedBody.service,
+				action: entry.parsedBody.action,
+				params: entry.parsedBody.params,
+				// v1 flow is self-targeted only; delegated subject users are not threaded yet.
+				subjectUserId: null,
+				approvalNonce: nonce,
+			},
+			vaultClient,
+		);
+	} catch (err) {
+		logger.error({ error: String(err) }, "cannot sign the approval token");
+		// Nothing was sent, so the same code stays valid until its normal expiry.
+		pendingApprovals.set(nonce, entry);
+		return {
+			status: "error",
+			error:
+				"the vault could not sign the approval, and nothing was sent. Try the same code again.",
+		};
+	}
 
 	// Replay the original request with the approval token
 	return proxyProviderRequest({
