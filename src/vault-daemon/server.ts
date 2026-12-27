@@ -87,7 +87,7 @@ async function getOrCreateSigningKeys(): Promise<{ privateKey: string; publicKey
 	// here would overwrite the original key for good.
 	if (await store.has("signing", SIGNING_KEY_TARGET)) {
 		throw new Error(
-			`Vault entry signing:${SIGNING_KEY_TARGET} exists but cannot be decrypted. ` +
+			`Vault entry signing:${SIGNING_KEY_TARGET} exists but is not a readable signing key. ` +
 				"Restore the original VAULT_ENCRYPTION_KEY or a vault backup. If the key is lost, " +
 				`remove the entry with: telclaude maintenance vault remove signing ${SIGNING_KEY_TARGET}`,
 		);
