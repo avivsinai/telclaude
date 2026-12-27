@@ -80,6 +80,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Security: a TOTP secrets file that exists but cannot be read now blocks messages that need a 2FA check, and the file stays in place. Before, the file was renamed to `.corrupted.<time>` and 2FA was silently off. To recover, fix the owner and permissions of the file or restore it from a backup; the TOTP daemon log names the file. If the TOTP volume has a `totp-secrets.json.corrupted.*` file, an older version did this already: set up 2FA again.
 - Security: the vault no longer replaces its signing key when it cannot decrypt the stored one (for example after a start with the wrong `VAULT_ENCRYPTION_KEY`). Signing requests fail until the original key is back.
 - Telegram: when the vault cannot sign an approved provider action, `/approve` says so and the same code works again until it expires. Before, the chat got no answer after "Approving …", and the approval was lost.
+- Policy edits work after a provider was added. `telclaude.runtime.json` is now only for `providers` and `security.network.privateEndpoints`; only these two are read from it. Before, the file held a copy of the whole policy, which hid later edits of `telclaude.json`; after the update those edits take effect. The relay leaves the old copies in the file and logs at start the names of the settings whose value changes. `dev network add|remove` now write this file, not `telclaude.json`.
+- A private config or runtime overlay that exists but cannot be read or parsed is an error with its path and position. A running relay keeps the last good version of that file. A missing private config is still accepted, also when Docker mounts a directory in its place.
 
 ## [0.11.0] - 2026-12-21
 ### Changed

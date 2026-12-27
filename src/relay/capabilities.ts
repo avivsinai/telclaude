@@ -6,7 +6,6 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 
 import { type Api, Bot } from "grammy";
-import JSON5 from "json5";
 import {
 	collectProviderDoctorResults,
 	type ProviderConfigInput,
@@ -14,9 +13,9 @@ import {
 	upsertConfiguredProvider,
 	upsertProviderPrivateEndpoint,
 } from "../commands/providers.js";
-import { loadConfig, resetConfigCache } from "../config/config.js";
-import { resolveConfigPath, resolveRuntimeConfigPath } from "../config/path.js";
+import { loadConfig } from "../config/config.js";
 import { getOperatorProfile } from "../config/profiles.js";
+import { readRuntimeState, updateRuntimeOverlay } from "../config/runtime-overlay.js";
 import { getChatActiveProfileId } from "../config/sessions.js";
 import { readEnv } from "../env.js";
 import {
@@ -120,55 +119,6 @@ function validateProviderId(providerId: string): string {
 	return trimmed;
 }
 
-function readConfigFile(): Record<string, unknown> {
-	const configPath = resolveConfigPath();
-	const runtimePath = resolveRuntimeConfigPath(configPath);
-	try {
-		const policy = JSON5.parse(fs.readFileSync(configPath, "utf8")) as Record<string, unknown>;
-		try {
-			const runtime = JSON5.parse(fs.readFileSync(runtimePath, "utf8")) as Record<string, unknown>;
-			return deepMerge(policy, runtime);
-		} catch {
-			return policy;
-		}
-	} catch {
-		try {
-			return JSON5.parse(fs.readFileSync(runtimePath, "utf8")) as Record<string, unknown>;
-		} catch {
-			return {};
-		}
-	}
-}
-
-function writeConfigFile(config: Record<string, unknown>): void {
-	const configPath = resolveRuntimeConfigPath(resolveConfigPath());
-	const tmpPath = `${configPath}.tmp.${process.pid}`;
-	fs.writeFileSync(tmpPath, JSON.stringify(config, null, 2), "utf8");
-	fs.renameSync(tmpPath, configPath);
-	resetConfigCache();
-}
-
-function deepMerge(
-	target: Record<string, unknown>,
-	source: Record<string, unknown>,
-): Record<string, unknown> {
-	const result = { ...target };
-	for (const key of Object.keys(source)) {
-		const tVal = target[key];
-		const sVal = source[key];
-		if (isPlainObject(tVal) && isPlainObject(sVal)) {
-			result[key] = deepMerge(tVal as Record<string, unknown>, sVal as Record<string, unknown>);
-		} else {
-			result[key] = sVal;
-		}
-	}
-	return result;
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 function buildProvidersEpoch(
 	providers: RelayProvidersPayload["providers"],
 	schemaMarkdown?: string,
@@ -224,10 +174,10 @@ async function upsertConfiguredProviderRuntime(input: ProviderConfigInput): Prom
 	validateProviderId(input.id);
 	await validateProviderBaseUrlInput(input.baseUrl);
 
-	const rawConfig = readConfigFile();
+	const rawConfig = readRuntimeState();
 	upsertConfiguredProvider(rawConfig, input);
 	upsertProviderPrivateEndpoint(rawConfig, input);
-	writeConfigFile(rawConfig);
+	updateRuntimeOverlay(rawConfig);
 
 	await refreshConfiguredProvidersRuntimeState();
 	return {
@@ -251,9 +201,9 @@ async function removeConfiguredProviderRuntime(providerId: string): Promise<
 		return { ok: false, providerId: normalizedId };
 	}
 
-	const rawConfig = readConfigFile();
+	const rawConfig = readRuntimeState();
 	const removed = removeConfiguredProvider(rawConfig, normalizedId);
-	writeConfigFile(rawConfig);
+	updateRuntimeOverlay(rawConfig);
 	await refreshConfiguredProvidersRuntimeState();
 	return {
 		ok: true,

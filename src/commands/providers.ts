@@ -1,14 +1,6 @@
-import fs from "node:fs";
 import type { Command } from "commander";
-import JSON5 from "json5";
-import {
-	type ExternalProviderConfig,
-	getConfigPath,
-	loadConfig,
-	type PrivateEndpoint,
-	resetConfigCache,
-} from "../config/config.js";
-import { resolveRuntimeConfigPath } from "../config/path.js";
+import { type ExternalProviderConfig, loadConfig, type PrivateEndpoint } from "../config/config.js";
+import { readRuntimeState, updateRuntimeOverlay } from "../config/runtime-overlay.js";
 import { getChildLogger } from "../logging.js";
 import {
 	getCatalogOAuthService,
@@ -93,57 +85,6 @@ export type ProviderRemovalResult = {
 };
 
 const PROVIDER_ID_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
-
-function readConfigFile(): Record<string, unknown> {
-	const configPath = getConfigPath();
-	const runtimePath = resolveRuntimeConfigPath(configPath);
-	try {
-		const policy = JSON5.parse(fs.readFileSync(configPath, "utf8")) as Record<string, unknown>;
-		try {
-			const runtime = JSON5.parse(fs.readFileSync(runtimePath, "utf8")) as Record<string, unknown>;
-			return deepMerge(policy, runtime);
-		} catch {
-			return policy;
-		}
-	} catch {
-		try {
-			return JSON5.parse(fs.readFileSync(runtimePath, "utf8")) as Record<string, unknown>;
-		} catch {
-			return {};
-		}
-	}
-}
-
-function writeConfigFile(config: Record<string, unknown>): void {
-	const configPath = resolveRuntimeConfigPath(getConfigPath());
-	const configDir = configPath.replace(/[/\\][^/\\]+$/, "");
-	fs.mkdirSync(configDir, { recursive: true });
-	const tmpPath = `${configPath}.tmp.${process.pid}.${Date.now()}`;
-	fs.writeFileSync(tmpPath, JSON.stringify(config, null, 2), "utf8");
-	fs.renameSync(tmpPath, configPath);
-	resetConfigCache();
-}
-
-function deepMerge(
-	target: Record<string, unknown>,
-	source: Record<string, unknown>,
-): Record<string, unknown> {
-	const result = { ...target };
-	for (const key of Object.keys(source)) {
-		const tVal = target[key];
-		const sVal = source[key];
-		if (isPlainObject(tVal) && isPlainObject(sVal)) {
-			result[key] = deepMerge(tVal as Record<string, unknown>, sVal as Record<string, unknown>);
-		} else {
-			result[key] = sVal;
-		}
-	}
-	return result;
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 function ensureProviderConfigArray(rawConfig: Record<string, unknown>): ExternalProviderConfig[] {
 	if (!Array.isArray(rawConfig.providers)) {
@@ -628,11 +569,11 @@ async function configureProvider(
 		};
 	}
 
-	const rawConfig = readConfigFile();
+	const rawConfig = readRuntimeState();
 
 	upsertConfiguredProvider(rawConfig, provider);
 	upsertProviderPrivateEndpoint(rawConfig, provider);
-	writeConfigFile(rawConfig);
+	updateRuntimeOverlay(rawConfig);
 
 	const refreshed = await refreshConfiguredProviders();
 	const doctorResults = await collectProviderDoctorResults(provider.id);
@@ -708,9 +649,9 @@ export async function removeConfiguredProviderById(
 			cleared: result.providers.length === 0,
 		};
 	} else {
-		const rawConfig = readConfigFile();
+		const rawConfig = readRuntimeState();
 		removed = removeConfiguredProvider(rawConfig, normalizedId);
-		writeConfigFile(rawConfig);
+		updateRuntimeOverlay(rawConfig);
 		refreshed = await refreshConfiguredProviders();
 		providers = loadConfig().providers ?? [];
 	}

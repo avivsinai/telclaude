@@ -11,11 +11,10 @@
  * - telclaude dev network test <url> - Test if a URL would be allowed
  */
 
-import fs from "node:fs";
 import type { Command } from "commander";
 import { Validator } from "ip-num";
-import JSON5 from "json5";
-import { getConfigPath, loadConfig, type PrivateEndpoint } from "../config/config.js";
+import { loadConfig, type PrivateEndpoint } from "../config/config.js";
+import { readRuntimeState, updateRuntimeOverlay } from "../config/runtime-overlay.js";
 import { getChildLogger } from "../logging.js";
 import {
 	cachedDNSLookup,
@@ -24,32 +23,6 @@ import {
 } from "../sandbox/network-proxy.js";
 
 const logger = getChildLogger({ module: "cmd-network" });
-
-/**
- * Read and parse config file, returning raw JSON for modification.
- */
-function readConfigFile(): Record<string, unknown> {
-	const configPath = getConfigPath();
-	try {
-		const content = fs.readFileSync(configPath, "utf-8");
-		return JSON5.parse(content);
-	} catch (err) {
-		// Only a missing file is an empty config: the result is written back over the policy.
-		if ((err as NodeJS.ErrnoException).code === "ENOENT") return {};
-		throw err;
-	}
-}
-
-/**
- * Write config file with pretty formatting.
- */
-function writeConfigFile(config: Record<string, unknown>): void {
-	const configPath = getConfigPath();
-	const tmpPath = `${configPath}.tmp.${process.pid}`;
-	fs.writeFileSync(tmpPath, JSON.stringify(config, null, 2), "utf-8");
-	fs.renameSync(tmpPath, configPath);
-	logger.debug("config written atomically (note: JSON5 comments/trailing commas are stripped)");
-}
 
 /**
  * Validate CIDR notation.
@@ -177,7 +150,7 @@ export function registerNetworkCommand(program: Command): void {
 					}
 
 					// Read and modify config
-					const rawConfig = readConfigFile();
+					const rawConfig = readRuntimeState();
 					if (!rawConfig.security) rawConfig.security = {};
 					const security = rawConfig.security as Record<string, unknown>;
 					if (!security.network) security.network = {};
@@ -202,7 +175,7 @@ export function registerNetworkCommand(program: Command): void {
 					};
 
 					endpoints.push(newEndpoint);
-					writeConfigFile(rawConfig);
+					updateRuntimeOverlay({ security: rawConfig.security });
 
 					console.log(`✓ Added private endpoint: ${label}`);
 					console.log(`  Target: ${opts.host ?? opts.cidr}`);
@@ -224,7 +197,7 @@ export function registerNetworkCommand(program: Command): void {
 		.description("Remove a private endpoint")
 		.action((label: string) => {
 			try {
-				const rawConfig = readConfigFile();
+				const rawConfig = readRuntimeState();
 				const security = rawConfig.security as Record<string, unknown> | undefined;
 				const networkConfig = security?.network as Record<string, unknown> | undefined;
 				const endpoints = networkConfig?.privateEndpoints as PrivateEndpoint[] | undefined;
@@ -241,7 +214,7 @@ export function registerNetworkCommand(program: Command): void {
 				}
 
 				const removed = endpoints.splice(index, 1)[0];
-				writeConfigFile(rawConfig);
+				updateRuntimeOverlay({ security: rawConfig.security });
 
 				console.log(`✓ Removed private endpoint: ${label}`);
 				console.log(`  Was: ${removed.host ?? removed.cidr}`);

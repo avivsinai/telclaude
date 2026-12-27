@@ -68,6 +68,7 @@ docker/.env.*
 docker/*.env
 docker/*.env.*
 docker/telclaude.json
+docker/telclaude.runtime.json
 docker/telclaude-private.json
 
 # Secrets and credentials (NEVER commit these)
