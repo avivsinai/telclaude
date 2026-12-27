@@ -44,9 +44,10 @@ export type TelegramInboundMessage = {
 	replyToMessageId?: number;
 	messageThreadId?: number; // Forum topic thread ID
 
-	// Media info (if present)
+	// Media info (if present). A mediaType without a mediaPath is a failed download.
 	mediaPath?: string;
 	mediaType?: TelegramMediaType;
+	mediaTooLarge?: boolean; // The download failed because of the 20 MB limit
 	mediaFilePath?: string;
 	mediaFileId?: string;
 	mimeType?: string;
@@ -54,8 +55,10 @@ export type TelegramInboundMessage = {
 	// Callbacks for responding
 	sendComposing: () => Promise<void>;
 	/** Reply to the message. Uses plain text by default for safety.
-	 *  Set useMarkdown: true only for trusted system messages. */
-	reply: (text: string, options?: { useMarkdown?: boolean }) => Promise<void>;
+	 *  Set useMarkdown: true only for trusted system messages.
+	 *  Returns "blocked" when the secret filter stopped the text, so the caller
+	 *  can log the true outcome; the blocked notice itself is already sent. */
+	reply: (text: string, options?: { useMarkdown?: boolean }) => Promise<"blocked" | undefined>;
 	sendMedia: (payload: TelegramMediaPayload) => Promise<void>;
 	/**
 	 * Start a streaming response. Returns a StreamingResponse instance
@@ -68,15 +71,6 @@ export type TelegramInboundMessage = {
 
 	// Raw message for advanced use
 	raw?: Message;
-};
-
-/**
- * Close reason for the listener
- */
-export type TelegramListenerCloseReason = {
-	status?: number;
-	isTokenRevoked: boolean;
-	error?: unknown;
 };
 
 /**

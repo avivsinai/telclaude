@@ -3,6 +3,7 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { endProcessGroupOnAbort } from "../background/process-group.js";
 import type { BackgroundExecutorResult } from "../background/runner.js";
 import type { BackgroundJob } from "../background/types.js";
 import type { PermissionTier } from "../config/config.js";
@@ -454,24 +455,14 @@ async function runCodexProcess(params: {
 			env: buildCodexEnv(params.options?.relayProxyToken, params.gitProxyEnv),
 			shell: false,
 			stdio: ["pipe", "pipe", "pipe"],
+			detached: true,
 		});
+		endProcessGroupOnAbort(child, params.signal);
 
 		let stdoutChunks: Buffer[] = [];
 		let stderrChunks: Buffer[] = [];
 		let stdoutTruncated = false;
 		let stderrTruncated = false;
-
-		const killChild = () => {
-			try {
-				if (!child.killed) child.kill("SIGTERM");
-			} catch {}
-		};
-
-		if (params.signal.aborted) {
-			killChild();
-		} else {
-			params.signal.addEventListener("abort", killChild, { once: true });
-		}
 
 		child.stdout?.on("data", (chunk: Buffer) => {
 			const result = appendCapped(stdoutChunks, chunk, DEFAULT_OUTPUT_BYTES);
@@ -485,7 +476,6 @@ async function runCodexProcess(params: {
 		});
 		child.on("error", reject);
 		child.on("close", (code, signalName) => {
-			params.signal.removeEventListener?.("abort", killChild);
 			resolve({
 				code,
 				signalName,

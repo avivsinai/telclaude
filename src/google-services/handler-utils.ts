@@ -2,7 +2,7 @@
  * Shared utilities for Google service handlers.
  */
 
-import { google } from "googleapis";
+import { google } from "./google-apis.js";
 
 export function formatError(err: unknown): string {
 	if (err instanceof Error) return err.message;

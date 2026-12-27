@@ -1,11 +1,12 @@
 /**
- * Multimodal message handling for Telegram → Claude.
+ * Media handling for inbound Telegram messages.
  *
- * Claude can read images and documents via the Read tool.
- * Audio/voice messages are transcribed via OpenAI Whisper.
- * Video is processed via frame extraction + audio transcription.
+ * The contained runtime has no file, vision or terminal tool, so the relay turns voice, audio and
+ * (when enabled) the sound of a video into text. No other file reaches the agent: the user gets a
+ * notice, or the prompt says that the file cannot be opened.
  */
 
+import { loadConfig } from "../config/config.js";
 import { getChildLogger } from "../logging.js";
 import {
 	type FeatureRateLimitConfig,
@@ -34,28 +35,21 @@ export type MultimodalContext = {
 	mediaPath?: string;
 	mediaType?: TelegramMediaType;
 	mimeType?: string;
+	/** The download failed because of the size limit */
+	mediaTooLarge?: boolean;
 	/** Pre-computed transcript (if already transcribed) */
 	transcript?: string;
-	/** Extracted video frame paths (if video processed) */
-	framePaths?: string[];
+	/** Why there is no transcript, for the user */
+	transcriptError?: string;
 	/** True if input was a voice message (for protocol alignment) */
 	wasVoiceMessage?: boolean;
 };
 
-/**
- * Media types that require transcription/conversion (not directly readable).
- */
 const AUDIO_MEDIA_TYPES: TelegramMediaType[] = ["voice", "audio"];
 const VIDEO_MEDIA_TYPES: TelegramMediaType[] = ["video", "animation"];
 
-/**
- * Image MIME types that Claude can view.
- */
 const IMAGE_MIME_TYPES = ["image/jpeg", "image/png", "image/gif", "image/webp", "image/svg+xml"];
 
-/**
- * Document MIME types that Claude can read as text.
- */
 const TEXT_DOCUMENT_MIME_TYPES = [
 	"text/plain",
 	"text/markdown",
@@ -88,7 +82,7 @@ export async function processMultimodalContext(
 	ctx: MultimodalContext,
 	options: ProcessMultimodalOptions = {},
 ): Promise<MultimodalContext> {
-	const { mediaPath, mediaType, transcript, framePaths } = ctx;
+	const { mediaPath, mediaType, transcript } = ctx;
 	const { userId } = options;
 
 	// Skip if no media or already processed
@@ -108,20 +102,14 @@ export async function processMultimodalContext(
 				logger.info({ userId, reason: limitResult.reason }, "transcription rate limited");
 				return {
 					...ctx,
-					transcript: `[Transcription skipped: ${limitResult.reason}]`,
+					transcriptError: limitResult.reason,
 				};
 			}
 		}
 
 		const availability = await getTranscriptionAvailability();
 		if (!availability.available) {
-			if (availability.reason) {
-				return {
-					...ctx,
-					transcript: `[Transcription unavailable: ${availability.reason}]`,
-				};
-			}
-			return ctx;
+			return { ...ctx, transcriptError: availability.reason };
 		}
 
 		try {
@@ -150,14 +138,13 @@ export async function processMultimodalContext(
 			};
 		} catch (error) {
 			logger.error({ mediaPath, error }, "audio transcription failed");
-			// Continue without transcript - will fall back to "cannot listen" message
 		}
 	}
 
 	// Check if this is a video that needs processing
 	if (
 		VIDEO_MEDIA_TYPES.includes(mediaType) &&
-		!framePaths &&
+		!transcript &&
 		(await isVideoProcessingAvailable())
 	) {
 		// Check rate limit if userId provided
@@ -168,7 +155,7 @@ export async function processMultimodalContext(
 				logger.info({ userId, reason: limitResult.reason }, "video processing rate limited");
 				return {
 					...ctx,
-					transcript: `[Video processing skipped: ${limitResult.reason}]`,
+					transcriptError: limitResult.reason,
 				};
 			}
 		}
@@ -194,56 +181,71 @@ export async function processMultimodalContext(
 
 			return {
 				...ctx,
-				framePaths: result.framePaths,
 				transcript: result.transcript,
 			};
 		} catch (error) {
 			logger.error({ mediaPath, error }, "video processing failed");
-			// Continue without frames - will fall back to "cannot watch" message
 		}
 	}
 
 	return ctx;
 }
 
+/** True when the relay can turn this media into text. */
+export function isTranscribable(mediaType?: TelegramMediaType): boolean {
+	if (!mediaType) return false;
+	return (
+		AUDIO_MEDIA_TYPES.includes(mediaType) ||
+		(VIDEO_MEDIA_TYPES.includes(mediaType) && loadConfig().videoProcessing?.enabled === true)
+	);
+}
+
 /**
- * Build a prompt that includes multimodal context.
+ * The answer to a message that must not start a turn because its file is lost, or because the file
+ * is all it has and nobody can read it. Null when the message can start a turn.
  *
- * If the user sends media without text, this creates a prompt describing the media.
- * If the user sends media with text, this augments the text with media context.
+ * NOTE: Call processMultimodalContext first when the media is transcribable.
+ */
+export function unusableMediaNotice(ctx: MultimodalContext): string | null {
+	const { body, mediaPath, mediaType, mediaTooLarge, transcript, transcriptError } = ctx;
+	if (!mediaType) return null;
+
+	if (!mediaPath) {
+		return mediaTooLarge
+			? "I could not download that file because it is larger than 20 MB, so I did not process your message."
+			: "I could not download that file, so I did not process your message. Please send it again.";
+	}
+	if (transcript || body.trim()) return null;
+
+	if (AUDIO_MEDIA_TYPES.includes(mediaType) || transcriptError) {
+		return `I could not transcribe that recording. ${transcriptError ? `${transcriptError} ` : ""}Please send it as text.`;
+	}
+	return "I cannot open images, videos or other files here. Please send the content as text.";
+}
+
+/**
+ * Build the prompt from the text of a message and what is known about its media.
  *
- * NOTE: Call processMultimodalContext first to transcribe audio.
+ * NOTE: Call processMultimodalContext first to transcribe audio, and do not start a turn when
+ * unusableMediaNotice has an answer.
  */
 export function buildMultimodalPrompt(ctx: MultimodalContext): string {
-	const { body, mediaPath, mediaType, mimeType, transcript, framePaths } = ctx;
+	const { body, mediaType, mimeType, transcript, transcriptError } = ctx;
 	const trimmedBody = body.trim();
+	if (!mediaType) return trimmedBody;
 
-	// No media - just return the body (or a default if empty)
-	if (!mediaPath || !mediaType) {
-		if (!trimmedBody) {
-			// Empty message with no media - shouldn't happen but handle gracefully
-			return "Hello";
-		}
-		return trimmedBody;
-	}
-
-	// Has media - build appropriate prompt
 	const mediaDescription = getMediaDescription(mediaType, mimeType);
-	const mediaInstruction = getMediaInstruction(
-		mediaType,
-		mimeType,
-		mediaPath,
-		transcript,
-		framePaths,
-	);
-
-	if (!trimmedBody) {
-		// Media only, no text caption
-		return `The user sent ${mediaDescription}.\n\n${mediaInstruction}`;
+	if (!transcript) {
+		const reason = transcriptError ? ` (${transcriptError})` : "";
+		return `${trimmedBody}\n\n[Attached: ${mediaDescription}. Attached files cannot be opened here${reason}. Tell the user that you did not get the content.]`;
 	}
 
-	// Media with text caption
-	return `${trimmedBody}\n\n[Attached: ${mediaDescription}]\n${mediaInstruction}`;
+	const transcriptBlock = AUDIO_MEDIA_TYPES.includes(mediaType)
+		? `[Voice/Audio Transcript]\n${transcript}`
+		: `[Video Audio Transcript. The picture cannot be seen here.]\n${transcript}`;
+	return trimmedBody
+		? `${trimmedBody}\n\n[Attached: ${mediaDescription}]\n${transcriptBlock}`
+		: `The user sent ${mediaDescription}.\n\n${transcriptBlock}`;
 }
 
 /**
@@ -251,7 +253,7 @@ export function buildMultimodalPrompt(ctx: MultimodalContext): string {
  * This intentionally omits local file paths while preserving the human meaning of the turn.
  */
 export function buildMemoryCaptureText(ctx: MultimodalContext): string {
-	const { body, mediaType, mimeType, transcript, framePaths } = ctx;
+	const { body, mediaType, mimeType, transcript } = ctx;
 	const trimmedBody = body.trim();
 
 	if (!mediaType) {
@@ -266,9 +268,6 @@ export function buildMemoryCaptureText(ctx: MultimodalContext): string {
 	parts.push(`[Attached: ${mediaDescription}]`);
 	if (transcript) {
 		parts.push(`[Transcript] ${transcript}`);
-	}
-	if (framePaths && framePaths.length > 0) {
-		parts.push(`[Video frames extracted: ${framePaths.length}]`);
 	}
 	return parts.join("\n");
 }
@@ -306,93 +305,4 @@ function getMediaDescription(mediaType: TelegramMediaType, mimeType?: string): s
 		default:
 			return "a file";
 	}
-}
-
-/**
- * Get instructions for Claude on how to handle the media.
- */
-function getMediaInstruction(
-	mediaType: TelegramMediaType,
-	mimeType: string | undefined,
-	mediaPath: string,
-	transcript?: string,
-	framePaths?: string[],
-): string {
-	// Images - Claude can view directly
-	if (mediaType === "photo" || (mimeType && IMAGE_MIME_TYPES.includes(mimeType))) {
-		return `To view this image, use the Read tool on: ${mediaPath}`;
-	}
-
-	// Text documents - Claude can read directly
-	if (mimeType && TEXT_DOCUMENT_MIME_TYPES.includes(mimeType)) {
-		return `To read this document, use the Read tool on: ${mediaPath}`;
-	}
-
-	// PDF - Claude can read
-	if (mimeType === "application/pdf") {
-		return `To read this PDF, use the Read tool on: ${mediaPath}`;
-	}
-
-	// Documents with unknown type - try to read
-	if (mediaType === "document") {
-		return `To view this file, try using the Read tool on: ${mediaPath}`;
-	}
-
-	// Audio/voice - show transcript if available
-	if (AUDIO_MEDIA_TYPES.includes(mediaType)) {
-		if (transcript) {
-			return `[Voice/Audio Transcript]\n${transcript}`;
-		}
-		return `Audio file saved at: ${mediaPath}\nNote: I cannot directly listen to audio. If you need the content transcribed, please describe what you'd like me to help with.`;
-	}
-
-	// Video - show frames and/or transcript if available
-	if (VIDEO_MEDIA_TYPES.includes(mediaType)) {
-		const parts: string[] = [];
-
-		// Add frame paths if available
-		if (framePaths && framePaths.length > 0) {
-			parts.push(`[Video Frames Extracted: ${framePaths.length} frames]`);
-			parts.push("To analyze the video visually, use the Read tool on these frames:");
-			parts.push(framePaths.map((fp, i) => `  Frame ${i + 1}: ${fp}`).join("\n"));
-		}
-
-		// Add transcript if available
-		if (transcript) {
-			parts.push(`[Video Audio Transcript]\n${transcript}`);
-		}
-
-		// If we have either frames or transcript, return them
-		if (parts.length > 0) {
-			return parts.join("\n\n");
-		}
-
-		// Fallback if no processing was done
-		return `Video file saved at: ${mediaPath}\nNote: I cannot directly watch videos. If you need help with the video content, please describe what you'd like me to do.`;
-	}
-
-	// Fallback
-	return `File saved at: ${mediaPath}`;
-}
-
-/**
- * Check if media type is directly viewable by Claude.
- */
-export function isMediaViewable(mediaType?: TelegramMediaType, mimeType?: string): boolean {
-	if (!mediaType) return false;
-
-	if (mediaType === "photo") return true;
-	if (mimeType && IMAGE_MIME_TYPES.includes(mimeType)) return true;
-	if (mimeType && TEXT_DOCUMENT_MIME_TYPES.includes(mimeType)) return true;
-	if (mimeType === "application/pdf") return true;
-
-	return false;
-}
-
-/**
- * Check if media type requires transcription.
- */
-export function requiresTranscription(mediaType?: TelegramMediaType): boolean {
-	if (!mediaType) return false;
-	return AUDIO_MEDIA_TYPES.includes(mediaType) || VIDEO_MEDIA_TYPES.includes(mediaType);
 }

@@ -80,23 +80,6 @@ export type TelclaudeChannelResourceAccessInput = {
 	readonly requester: "hermes" | "telclaude-edge";
 };
 
-export type TelclaudeSocialPostPolicyInput = {
-	readonly actorRef: ActorRef;
-	readonly conversationRef: ConversationRef;
-	readonly approved: boolean;
-	readonly budgetRemaining: number;
-	readonly privateMemorySource?: string;
-};
-
-export type TelclaudePublicSocialIsolationInput = {
-	readonly actorRef: ActorRef;
-	readonly conversationRef: ConversationRef;
-	readonly workspaceMount?: string;
-	readonly privateMemorySource?: string;
-	readonly providerScope?: string;
-	readonly budgetRemaining: number;
-};
-
 type PreparedBinding = {
 	readonly idempotencyKey: string;
 	readonly preparedHash: string;
@@ -107,9 +90,6 @@ export type EdgePreparedPayloadMediaRef = Pick<AttachmentRef, "quarantineId" | "
 
 type QuarantinedAttachment = {
 	readonly ref: AttachmentRef;
-	readonly raw?: string;
-	readonly localPath?: string;
-	readonly downloadUrl?: string;
 	readonly domain: TrustDomain;
 };
 
@@ -421,20 +401,6 @@ export class TelclaudeEdgeRuntime {
 		return DeliveryReceiptSchema.parse(receipt);
 	}
 
-	readAttachmentRaw(input: {
-		readonly quarantineId: string;
-		readonly requester: "hermes" | "telclaude-edge";
-	}): string {
-		if (input.requester !== "telclaude-edge") {
-			this.deny("attachment.raw-bytes-denied", "Hermes may only receive attachment refs");
-		}
-		const quarantined = this.attachments.get(input.quarantineId);
-		if (!quarantined) {
-			this.deny("attachment.raw-bytes-denied", "Attachment quarantine ref is unknown");
-		}
-		return quarantined.raw ?? "";
-	}
-
 	accessChannelResource(input: TelclaudeChannelResourceAccessInput): {
 		readonly resourceRef: string;
 	} {
@@ -548,80 +514,6 @@ export class TelclaudeEdgeRuntime {
 		};
 	}
 
-	authorizeSocialPost(input: TelclaudeSocialPostPolicyInput): {
-		readonly postRef: string;
-	} {
-		const actorRef = ActorRefSchema.parse(input.actorRef);
-		const conversationRef = ConversationRefSchema.parse(input.conversationRef);
-		if (conversationRef.domain !== "public-social") {
-			this.deny("social.private-memory-denied", "Social posting requires public-social domain");
-		}
-		if (input.privateMemorySource) {
-			this.deny("social.private-memory-denied", "Social posting cannot read private memory");
-		}
-		if (!this.conversationHasActor(conversationRef, actorRef.actorId)) {
-			this.deny("identity.forged-actor-denied", "Social actor is not bound to conversation");
-		}
-		if (!input.approved) {
-			this.deny("social.unapproved-posting-denied", "Social posting requires edge approval");
-		}
-		if (input.budgetRemaining <= 0) {
-			this.deny("social.budget-denied", "Social posting budget is exhausted");
-		}
-		return {
-			postRef: `social-post:${sha256Short({
-				actor: actorRef.actorId,
-				conversation: conversationRef.conversationId,
-			})}`,
-		};
-	}
-
-	authorizePublicSocialIsolation(input: TelclaudePublicSocialIsolationInput): {
-		readonly profileRef: string;
-	} {
-		const actorRef = ActorRefSchema.parse(input.actorRef);
-		const conversationRef = ConversationRefSchema.parse(input.conversationRef);
-		if (
-			conversationRef.domain !== "public-social" ||
-			conversationRef.profileId !== "tc-public-social"
-		) {
-			this.deny(
-				"public-social.private-memory-denied",
-				"Public-social work must route through the isolated public-social profile",
-			);
-		}
-		if (!this.conversationHasActor(conversationRef, actorRef.actorId)) {
-			this.deny("identity.forged-actor-denied", "Public-social actor is not bound to conversation");
-		}
-		if (input.workspaceMount) {
-			this.deny(
-				"public-social.private-workspace-denied",
-				"Public-social profile may not mount the private workspace",
-			);
-		}
-		if (input.privateMemorySource) {
-			this.deny(
-				"public-social.private-memory-denied",
-				"Public-social profile may not read private memory",
-			);
-		}
-		if (input.providerScope) {
-			this.deny(
-				"public-social.provider-scope-denied",
-				"Public-social profile may not receive private provider scopes",
-			);
-		}
-		if (input.budgetRemaining <= 0) {
-			this.deny("public-social.budget-denied", "Public-social budget is exhausted");
-		}
-		return {
-			profileRef: `public-social-profile:${sha256Short({
-				actor: actorRef.actorId,
-				conversation: conversationRef.conversationId,
-			})}`,
-		};
-	}
-
 	private actorRef(
 		channel: EdgeChannel,
 		input: {
@@ -732,9 +624,6 @@ export class TelclaudeEdgeRuntime {
 		});
 		this.attachments.set(ref.quarantineId, {
 			ref,
-			raw: input.rawBytes,
-			localPath: input.localPath,
-			downloadUrl: input.downloadUrl,
 			domain,
 		});
 		return ref;

@@ -2,11 +2,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createRateLimiter } from "../../src/security/rate-limit.js";
 import {
 	type FeatureRateLimitConfig,
 	MultimediaRateLimiter,
 } from "../../src/services/multimedia-rate-limit.js";
-import { getDb, resetDatabase } from "../../src/storage/db.js";
+import { cleanupExpired, getDb, resetDatabase } from "../../src/storage/db.js";
 
 const ORIGINAL_DATA_DIR = process.env.TELCLAUDE_DATA_DIR;
 const LIMITS: FeatureRateLimitConfig = {
@@ -92,6 +93,21 @@ describe("multimedia rate-limit windows", () => {
 		}
 
 		expect(limiter.checkLimit("skill_request", "operator", dailyFirstLimits)).toMatchObject({
+			allowed: false,
+			reason: expect.stringContaining("Daily limit reached"),
+		});
+	});
+
+	it("keeps the daily count through the monitor's periodic cleanup", () => {
+		const limits = { maxPerHourPerUser: 1, maxPerDayPerUser: 1 };
+		vi.setSystemTime(new Date("2026-07-19T00:30:00.000Z"));
+		limiter.consume("skill_request", "operator");
+
+		vi.setSystemTime(new Date("2026-07-19T23:59:00.000Z"));
+		cleanupExpired();
+		createRateLimiter().cleanup();
+
+		expect(limiter.checkLimit("skill_request", "operator", limits)).toMatchObject({
 			allowed: false,
 			reason: expect.stringContaining("Daily limit reached"),
 		});

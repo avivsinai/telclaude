@@ -438,7 +438,7 @@ function safeUrlOrigin(url: string): string | null {
 //
 // NOTE: this is purely a SIGNAL classification — `fill`/`type` being "non-committing" drives
 // forceConfirm escalation semantics, NOT an inline-execution permission. Production runs NO
-// browser mutation inline: the relay surface disables the inline act path and force-confirms
+// browser mutation inline: the relay surface has no inline act path and force-confirms
 // `fill`/`type` on prepare, so EVERY mutating interaction (fill/type included) stages through
 // prepare -> human approval -> execute. Post-hoc observation cannot be fail-closed (the side
 // effect already fired before any throw), so there is no "observe-then-throw" inline path.

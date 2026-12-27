@@ -1,10 +1,15 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { Command } from "commander";
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
 	assertCronJobMayBeQueuedFromCli,
 	formatCronOverview,
 	registerCronCommand,
 } from "../../src/commands/cron.js";
+import { addCronJob, listCronRuns } from "../../src/cron/store.js";
+import { resetDatabase } from "../../src/storage/db.js";
 
 describe("cron command formatting", () => {
 	it("includes delivery targets in the overview output", () => {
@@ -171,5 +176,48 @@ describe("cron command formatting", () => {
 				"--household-metrics-digest",
 			]),
 		).rejects.toMatchObject({ code: "commander.unknownOption" });
+	});
+});
+
+describe("cron run exit code", () => {
+	let tempDir: string;
+
+	beforeEach(() => {
+		tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "telclaude-cron-run-"));
+		vi.stubEnv("TELCLAUDE_DATA_DIR", tempDir);
+		vi.stubEnv("TELCLAUDE_CONFIG", path.join(tempDir, "telclaude.json"));
+		vi.stubEnv("TELCLAUDE_PRIVATE_CONFIG", undefined);
+		vi.spyOn(console, "log").mockImplementation(() => {});
+		resetDatabase();
+	});
+
+	afterEach(() => {
+		process.exitCode = undefined;
+		resetDatabase();
+		vi.restoreAllMocks();
+		vi.unstubAllEnvs();
+		fs.rmSync(tempDir, { recursive: true, force: true });
+	});
+
+	it.each([
+		["text", []],
+		["--json", ["--json"]],
+	])("exits 1 in %s mode when the job fails", async (_mode, flags) => {
+		addCronJob({
+			id: "t1",
+			name: "heartbeat disabled in the default config",
+			schedule: { kind: "every", everyMs: 3_600_000 },
+			action: { kind: "private-heartbeat" },
+		});
+		const program = new Command();
+		registerCronCommand(program);
+
+		await program.parseAsync(["cron", "run", "t1", ...flags], { from: "user" });
+
+		expect(listCronRuns("t1", 1)[0]).toMatchObject({
+			status: "error",
+			message: expect.stringContaining("private heartbeat is disabled in config"),
+		});
+		expect(process.exitCode).toBe(1);
 	});
 });

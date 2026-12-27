@@ -60,20 +60,6 @@ describe("github app installation tokens", () => {
 		});
 	});
 
-	it("requests a repository-scoped actions token for workflow dispatch", async () => {
-		const info = await getInstallationTokenInfo({
-			repository: "avivsinai/telclaude",
-			permissions: { actions: "write" },
-		});
-
-		expect(info?.token).toBe("installation-token");
-		expect(authFnMock).toHaveBeenCalledWith({
-			type: "installation",
-			repositoryNames: ["telclaude"],
-			permissions: { actions: "write" },
-		});
-	});
-
 	it("caches tokens separately by repository and requested contents permission", async () => {
 		authFnMock
 			.mockResolvedValueOnce({
@@ -111,11 +97,11 @@ describe("github app installation tokens", () => {
 	it("caches tokens separately by requested permission set", async () => {
 		authFnMock
 			.mockResolvedValueOnce({
-				token: "contents-token",
+				token: "read-token",
 				expiresAt: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
 			})
 			.mockResolvedValueOnce({
-				token: "actions-token",
+				token: "write-token",
 				expiresAt: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
 			});
 
@@ -124,19 +110,19 @@ describe("github app installation tokens", () => {
 				repository: "avivsinai/telclaude",
 				permissions: { contents: "read" },
 			}),
-		).resolves.toBe("contents-token");
+		).resolves.toBe("read-token");
 		await expect(
 			getInstallationToken({
 				repository: "avivsinai/telclaude",
-				permissions: { actions: "write" },
+				permissions: { contents: "write" },
 			}),
-		).resolves.toBe("actions-token");
+		).resolves.toBe("write-token");
 		await expect(
 			getInstallationToken({
 				repository: "avivsinai/telclaude",
-				permissions: { actions: "write" },
+				permissions: { contents: "write" },
 			}),
-		).resolves.toBe("actions-token");
+		).resolves.toBe("write-token");
 
 		expect(authFnMock).toHaveBeenCalledTimes(2);
 		expect(authFnMock).toHaveBeenNthCalledWith(1, {
@@ -147,7 +133,7 @@ describe("github app installation tokens", () => {
 		expect(authFnMock).toHaveBeenNthCalledWith(2, {
 			type: "installation",
 			repositoryNames: ["telclaude"],
-			permissions: { actions: "write" },
+			permissions: { contents: "write" },
 		});
 	});
 

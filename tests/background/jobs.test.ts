@@ -119,6 +119,51 @@ describe("background job store", () => {
 		expect(second).toHaveLength(0);
 	});
 
+	it("keeps a webhook-triggered cron run queued while its cron job runs", async () => {
+		const { claimQueuedJobs, completeJob, createJob } = await import(
+			"../../src/background/index.js"
+		);
+		const { addCronJob, claimCronJobById, completeClaimedCronJob } = await import(
+			"../../src/cron/store.js"
+		);
+		addCronJob({
+			id: "cron-target",
+			name: "target",
+			schedule: { kind: "every", everyMs: 60_000 },
+			action: { kind: "curator-scan" },
+		});
+		const trigger = (title: string) =>
+			createJob({
+				title,
+				userId: "webhook:build",
+				tier: "WRITE_LOCAL",
+				payload: { kind: "cron-run", jobId: "cron-target" },
+			});
+		const first = trigger("first");
+		const second = trigger("second");
+		const other = createJob({
+			title: "other",
+			userId: "u",
+			tier: "WRITE_LOCAL",
+			payload: { kind: "noop" },
+		});
+		const running = claimCronJobById("cron-target");
+		if (!running) throw new Error("test cron job was not claimed");
+
+		expect(claimQueuedJobs().map((job) => job.id)).toEqual([other.id]);
+
+		completeClaimedCronJob({
+			job: running,
+			startedAtMs: Date.now(),
+			status: "success",
+			message: "done",
+		});
+		expect(claimQueuedJobs().map((job) => job.id)).toEqual([first.id]);
+		expect(claimQueuedJobs()).toEqual([]);
+		completeJob({ jobId: first.id, status: "completed" });
+		expect(claimQueuedJobs().map((job) => job.id)).toEqual([second.id]);
+	});
+
 	it("completes a running job and stores the result", async () => {
 		const { claimQueuedJobs, completeJob, createJob } = await import(
 			"../../src/background/index.js"

@@ -244,6 +244,29 @@ describe("Telclaude live MCP connection resolver", () => {
 		).toThrow("peerAddress must be an IP address");
 	});
 
+	it("refuses a runtime activation that names no peer when several are allowed", () => {
+		const registry = createTelclaudeMcpAuthorityRegistry();
+		const resolver = createTelclaudeLiveMcpConnectionResolver({
+			registry,
+			nowMs: () => 2_000,
+			allowedPeerAddresses: ["10.0.0.2", "10.0.0.3"],
+			runtimeTransportToken: "runtime-transport",
+		});
+		const authorityConnection = connection();
+		const { handle } = registry.register({
+			connection: authorityConnection,
+			authority: authority(),
+			nowMs: 1_000,
+		});
+
+		expect(() =>
+			resolver.activateRuntimeAuthority({
+				authorityHandle: handle,
+				connection: authorityConnection,
+			}),
+		).toThrow("peerAddress is required");
+	});
+
 	it("revokes all transport tokens and authority for a connection", () => {
 		const registry = createTelclaudeMcpAuthorityRegistry();
 		const resolver = createTelclaudeLiveMcpConnectionResolver({ registry, nowMs: () => 2_000 });

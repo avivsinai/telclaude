@@ -2,6 +2,7 @@ import type { Api } from "grammy";
 import { collectCronOverview } from "../commands/cron.js";
 import { listCronJobs } from "../cron/store.js";
 import type { CronAction } from "../cron/types.js";
+import { TELCLAUDE_MCP_SIDE_EFFECT_HUMAN_APPROVAL_TOOL_KEY_PREFIX } from "../hermes/mcp/side-effect-human-approval.js";
 import { getChildLogger } from "../logging.js";
 import { getEntries } from "../memory/store.js";
 import {
@@ -9,6 +10,7 @@ import {
 	getPendingApprovalsForChat,
 } from "../security/approvals.js";
 import { getIdentityLink, listIdentityLinks } from "../security/linking.js";
+import { redactSecrets } from "../security/output-filter.js";
 import { hasTOTP } from "../security/totp.js";
 import { getTOTPSessionForChat } from "../security/totp-session.js";
 import {
@@ -187,7 +189,11 @@ export function createNudgeEngine(opts: {
 	async function nudgeApprovalWaiting(): Promise<void> {
 		const now = Date.now();
 		const planApproval = getMostRecentPendingPlanApproval(opts.chatId);
-		const regularApprovals = getPendingApprovalsForChat(opts.chatId);
+		// The body of a Hermes approval can hold private text. Its own card leaves that out.
+		const regularApprovals = getPendingApprovalsForChat(opts.chatId).filter(
+			(approval) =>
+				!approval.toolKey?.startsWith(TELCLAUDE_MCP_SIDE_EFFECT_HUMAN_APPROVAL_TOOL_KEY_PREFIX),
+		);
 		const candidates = [
 			...regularApprovals.map((approval) => ({
 				nonce: approval.nonce,
@@ -217,9 +223,17 @@ export function createNudgeEngine(opts: {
 		await maybeSend("approval_waiting", pending.nonce, async () => {
 			await sendApprovalCard(opts.api, opts.chatId, {
 				title: pending.title,
-				body: trimSummary(pending.body),
+				body: [
+					// An open key block in the body must not take the commands with it.
+					trimSummary(redactSecrets(pending.body)),
+					"",
+					`Approve with /approve ${pending.nonce}`,
+					`Deny with /deny ${pending.nonce}`,
+				].join("\n"),
 				nonce: pending.nonce,
 				actorScope,
+				// A button on this card would use up the approval and run nothing.
+				notificationOnly: true,
 			});
 		});
 	}

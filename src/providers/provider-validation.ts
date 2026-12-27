@@ -16,6 +16,12 @@ function isInternalProviderHostname(hostname: string): boolean {
 	return isLoopbackHost(hostname) || hostname.endsWith(".local") || !hostname.includes(".");
 }
 
+/** The Docker firewall does not read telclaude.runtime.json, so the operator must add the host. */
+export function providerFirewallHint(baseUrl: string): string {
+	const { hostname } = new URL(baseUrl);
+	return `Docker firewall: add ${hostname} to TELCLAUDE_INTERNAL_HOSTS in docker/.env and recreate the relay container. The variable replaces the default list: if it is not set yet, copy the default hosts from the compose file first.`;
+}
+
 export async function validateProviderBaseUrlInput(baseUrl: string): Promise<URL> {
 	let url: URL;
 	try {

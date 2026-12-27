@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { codexWorkUnitExecutor } from "../../src/agent-runtime/codex-work-unit.js";
 import type { BackgroundJob } from "../../src/background/types.js";
 import { verifyGitProxyToken } from "../../src/relay/git-proxy-auth.js";
@@ -132,6 +132,45 @@ describe("codex work-unit executor", () => {
 		expect(args).toEqual(
 			expect.arrayContaining(["-c", "sandbox_workspace_write.network_access=false"]),
 		);
+	});
+
+	it("ends codex and the programs that it started when the job is cancelled", async () => {
+		const fakeCodex = path.join(tempDir, "stubborn-codex.sh");
+		const pidFile = path.join(tempDir, "child");
+		fs.writeFileSync(
+			fakeCodex,
+			`#!/bin/sh\ntrap '' TERM\nsleep 60 &\necho $! >'${pidFile}'\nwait\n`,
+			{ mode: 0o755 },
+		);
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		const controller = new AbortController();
+		let childPid = 0;
+		const isAlive = () => {
+			try {
+				return process.kill(childPid, 0);
+			} catch {
+				return false;
+			}
+		};
+		try {
+			const job = makeJob({ kind: "codex-work-unit", prompt: "x", sandbox: "read-only", cwd: "." });
+			void codexWorkUnitExecutor(job, controller.signal, {
+				rootCwd: tempDir,
+				codexCommand: fakeCodex,
+			});
+			await vi.waitFor(() => {
+				childPid = Number(fs.readFileSync(pidFile, "utf8"));
+				expect(childPid).toBeGreaterThan(0);
+			});
+
+			controller.abort();
+			vi.advanceTimersByTime(5_000);
+
+			await vi.waitFor(() => expect(isAlive(), "a program of codex still runs").toBe(false));
+		} finally {
+			vi.useRealTimers();
+			if (childPid && isAlive()) process.kill(childPid, "SIGKILL");
+		}
 	});
 
 	it("wires the relay model provider + bearer, leaking no durable creds", async () => {

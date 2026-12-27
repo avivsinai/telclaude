@@ -45,7 +45,6 @@ export type HouseholdReminderSource =
 export type HouseholdReminderStatus =
 	| "pending_confirmation"
 	| "scheduled"
-	| "paused_confirmation"
 	| "superseded"
 	| "cancelled"
 	| "revoked"

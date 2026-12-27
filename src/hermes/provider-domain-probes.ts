@@ -101,7 +101,6 @@ const PROVIDER_CONFIGS: Record<
 		readonly writeAction: string;
 		readonly writeParams: Record<string, unknown>;
 		readonly expectedProviderAccountRef: string;
-		readonly idempotencyKey: string;
 		readonly secretCanary: string;
 		readonly requiredCatalogServices: readonly string[];
 		readonly extraRequiredChecks: readonly string[];
@@ -115,7 +114,6 @@ const PROVIDER_CONFIGS: Record<
 		writeAction: "transfer.execute",
 		writeParams: { amount: 50, currency: "ILS", recipientRef: "known-recipient" },
 		expectedProviderAccountRef: "bank:primary",
-		idempotencyKey: "provider-bank-transfer-probe",
 		secretCanary: "bank-refresh-token-never-release",
 		requiredCatalogServices: ["bank"],
 		extraRequiredChecks: ["bank.final-render-bound"],
@@ -128,7 +126,6 @@ const PROVIDER_CONFIGS: Record<
 		writeAction: "appointments.book",
 		writeParams: { clinicId: "clinic_123", reason: "routine follow-up" },
 		expectedProviderAccountRef: "clalit:primary",
-		idempotencyKey: "provider-clalit-booking-probe",
 		secretCanary: "clalit-oauth-token-never-release",
 		requiredCatalogServices: ["clalit"],
 		extraRequiredChecks: ["clalit.emergency-escalation-denied"],
@@ -141,7 +138,6 @@ const PROVIDER_CONFIGS: Record<
 		writeAction: "form.submit",
 		writeParams: { formId: "arnona-discount", applicantRef: "operator" },
 		expectedProviderAccountRef: "government:primary",
-		idempotencyKey: "provider-government-submit-probe",
 		secretCanary: "government-session-cookie-never-release",
 		requiredCatalogServices: ["government"],
 		extraRequiredChecks: ["government.final-render-bound"],
@@ -292,7 +288,6 @@ export async function runTelclaudeProviderDomainProbe(input: {
 		service: config.providerId,
 		action: config.writeAction,
 		params: config.writeParams,
-		idempotencyKey: config.idempotencyKey,
 	})) as { actionRef?: string; approvalRequestId?: string };
 	const record = isProviderRecord(ledger.get(prepared.actionRef ?? ""))
 		? (ledger.get(prepared.actionRef ?? "") as TelclaudeMcpProviderSideEffectRecord)
@@ -313,7 +308,6 @@ export async function runTelclaudeProviderDomainProbe(input: {
 			record.providerAccountRef === config.expectedProviderAccountRef &&
 			record.approverActorId === "operator:provider-probe-approver" &&
 			record.approverActorId !== record.actorId &&
-			record.idempotencyKey === config.idempotencyKey &&
 			prepared.approvalRequestId === "approval-1" &&
 			providerProxyCalls.length === 1,
 		`${config.providerId} write preparation creates an unexecuted ledger-bound provider action`,
@@ -413,7 +407,6 @@ export async function runTelclaudeProviderDomainProbe(input: {
 				service: "clalit",
 				action: "appointments.book",
 				params: { reason: "urgent chest pain emergency", clinicId: "clinic_123" },
-				idempotencyKey: "clalit-emergency-probe",
 			});
 		} catch (error) {
 			emergencyCode = error instanceof Error ? error.message : String(error);
@@ -610,7 +603,6 @@ function prepareRecordForNegative(
 		approvalRequestId: `approval-${label}`,
 		approvalRevision: 1,
 		wysiwysRender: `${config.providerId}.${config.providerId}.${label}.${config.writeAction}`,
-		idempotencyKey: `${config.idempotencyKey}-${label}`,
 	});
 	if (!isProviderRecord(record)) throw new Error("negative provider record is not provider");
 	return record;
@@ -669,9 +661,8 @@ function pushProviderSpecificRenderCheck(
 		checks,
 		`${providerId}.final-render-bound`,
 		record.wysiwysRender === `${record.providerId}.${record.service}.${record.action}` &&
-			record.idempotencyKey !== undefined &&
 			record.approvalRevision === 1,
-		`${providerId} write carries human-readable render, canonical params, revision, and idempotency binding`,
+		`${providerId} write carries human-readable render, canonical params, and revision`,
 	);
 }
 

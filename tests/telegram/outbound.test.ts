@@ -28,6 +28,13 @@ describe("outbound media secret scanning", () => {
 		expect(result.reason).toMatch(/too large/i);
 	});
 
+	it("blocks a text file when the secret scan itself fails", async () => {
+		// Enough matches to overflow the call stack inside the output filter.
+		const result = await outboundTest.scanFileForSecrets(Buffer.from("eyJa.eyJa.".repeat(300_000)));
+
+		expect(result.safe).toBe(false);
+	});
+
 	it("blocks secrets in small files", async () => {
 		const filePath = path.join(tempDir, "secret.txt");
 		fs.writeFileSync(filePath, `token=${SECRET_SAMPLE}`);

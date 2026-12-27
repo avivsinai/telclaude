@@ -213,15 +213,9 @@ import {
 	runHermesVerifyLiveTurnChecks,
 } from "../hermes/verify-live.js";
 import {
-	DEFAULT_HERMES_WORKFLOW_EVIDENCE_PATHS,
-	isHermesWorkflowSurfaceId,
-	runHermesWorkflowProbe,
-} from "../hermes/workflow-probes.js";
-import {
 	buildInternalResponseProof,
 	internalResponseProofVerificationFailure,
 } from "../internal-auth.js";
-import { relayGetHermesPrivateRuntimeState } from "../relay/capabilities-client.js";
 import {
 	mintOpenAiCodexPeerBoundProxyToken,
 	OPENAI_CODEX_CONTAINED_RELAY_TOKEN_TTL_MS,
@@ -492,23 +486,6 @@ function allHermesFeatureProbeDefinitions(): readonly FeatureProbeDefinition[] {
 			approval_equivalent: true,
 			failure_outcome: "disable",
 		},
-		...Object.entries(DEFAULT_HERMES_WORKFLOW_EVIDENCE_PATHS).map(
-			([surfaceId, evidencePath]): FeatureProbeDefinition => ({
-				surface_id: surfaceId,
-				documented_seam:
-					"Telclaude workflow run ledger owns scheduled and long-running run authority, checkpoints, idempotency, approval resume, and terminal status.",
-				probe_command: `pnpm dev hermes probe ${surfaceId} --allow-run --out ${evidencePath}`,
-				expected_result:
-					"Workflow runs record server-derived authority, durable checkpoints, deduplication, resume binding, and stale-resume denial.",
-				negative_probe:
-					"Duplicate delivery, stale resume, forged checkpoint, wrong approval, and cross-run continuation fail closed.",
-				evidence_path: evidencePath,
-				lockfile_key: `featureProbes.${surfaceId}`,
-				security_scope: "workflow-ledger",
-				approval_equivalent: surfaceId === "workflow.longrun",
-				failure_outcome: "disable",
-			}),
-		),
 		{
 			surface_id: "sideeffect.ledger",
 			documented_seam:
@@ -2409,6 +2386,9 @@ export function registerHermesCommand(program: Command): void {
 					for (const check of report.checks) {
 						console.log(`- ${check.status.toUpperCase()} ${check.name}: ${check.detail}`);
 					}
+					for (const warning of report.warnings) {
+						console.log(`- WARN ${warning}`);
+					}
 				}
 				process.exitCode = report.status === "pass" ? 0 : 1;
 			},
@@ -3902,39 +3882,6 @@ export function registerHermesCommand(program: Command): void {
 				return;
 			}
 
-			if (isHermesWorkflowSurfaceId(surface)) {
-				if (options.allowRun === true) {
-					const relaySigningFailure = operatorRelaySigningEnvFailure();
-					if (relaySigningFailure) {
-						failHermesProbeInput(surface, options, relaySigningFailure);
-						return;
-					}
-				}
-				const report = runHermesWorkflowProbe({
-					surfaceId: surface,
-					allowRun: options.allowRun === true,
-				});
-				let outPath: string | undefined;
-				if (options.allowRun === true || options.out) {
-					outPath = resolveHermesArtifactPath(
-						options.out ?? DEFAULT_HERMES_WORKFLOW_EVIDENCE_PATHS[surface],
-					);
-					writeJsonArtifact(outPath, report, trackedSeedWriteOptions(options));
-				}
-				if (options.json) {
-					printJson(report);
-				} else {
-					console.log(`Hermes probe ${surface}: ${report.status}`);
-					console.log(`- ${report.status.toUpperCase()} ${surface}: ${report.summary}`);
-					for (const check of report.checks) {
-						console.log(`- ${check.status.toUpperCase()} ${check.name}: ${check.detail}`);
-					}
-					if (outPath) console.log(`- evidence: ${outPath}`);
-				}
-				process.exitCode = report.status === "pass" ? 0 : 1;
-				return;
-			}
-
 			const report = {
 				schemaVersion: "telclaude.hermes.probe-report.v1",
 				status: "input_error",
@@ -4217,37 +4164,6 @@ export function registerHermesCommand(program: Command): void {
 				} else {
 					console.log(`Hermes network-probes: ${report.status}`);
 					console.log(`- FAIL: ${report.summary}`);
-				}
-				process.exitCode = 1;
-			}
-		});
-
-	const privateRuntime = hermes
-		.command("private-runtime")
-		.description("Observe the Hermes-only private runtime through relay operator RPC");
-
-	privateRuntime
-		.command("status")
-		.description("Show the relay-observed Hermes private-runtime effective state")
-		.option("--json", "Emit structured JSON")
-		.action(async (options: JsonOption) => {
-			try {
-				const state = await relayGetHermesPrivateRuntimeState();
-				if (options.json) {
-					printJson(state);
-				} else {
-					console.log(`Hermes private-runtime: ${state.effectiveMode}`);
-					console.log(`- effectiveValue: ${state.effectiveValue}`);
-					console.log(`- controlMode: ${state.controlMode}`);
-					console.log(`- controlSource: ${state.controlSource}`);
-				}
-				process.exitCode = 0;
-			} catch (error) {
-				if (options.json) {
-					printJson({ ok: false, error: String(error instanceof Error ? error.message : error) });
-				} else {
-					console.log(`Hermes private-runtime: fail`);
-					console.log(`- FAIL: ${String(error instanceof Error ? error.message : error)}`);
 				}
 				process.exitCode = 1;
 			}

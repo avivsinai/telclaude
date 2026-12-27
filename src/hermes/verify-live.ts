@@ -532,6 +532,7 @@ export async function runHermesVerifyLiveTurnChecks(
 	};
 
 	const toolUses: string[] = [];
+	const toolResults: Array<{ toolName: string; failed: boolean }> = [];
 	const texts: string[] = [];
 	let finalResult: {
 		success: boolean;
@@ -551,6 +552,12 @@ export async function runHermesVerifyLiveTurnChecks(
 			switch (chunk.type) {
 				case "tool_use":
 					toolUses.push(chunk.toolName);
+					break;
+				case "tool_result":
+					toolResults.push({
+						toolName: chunk.toolName,
+						failed: readPath(chunk.output, ["error"]) === true,
+					});
 					break;
 				case "text":
 					texts.push(chunk.content);
@@ -604,21 +611,22 @@ export async function runHermesVerifyLiveTurnChecks(
 		);
 	}
 
-	if (observedTools.some((name) => name.includes("tc_memory_search"))) {
-		checks.push(
-			passCheck("runtime.mcp_tool_invoked", "tc_memory_search was invoked through the served MCP", {
-				observedTools,
-			}),
-		);
-	} else {
-		checks.push(
-			failCheck(
-				"runtime.mcp_tool_invoked",
-				`tc_memory_search was never invoked — the model toolset has no working served-MCP path (observed tools: [${observedTools.join(", ")}])`,
-				{ observedTools },
-			),
-		);
-	}
+	const memorySearch = canaryToolOutcome("tc_memory_search", toolUses, toolResults);
+	checks.push(
+		memorySearch === "ok"
+			? passCheck(
+					"runtime.mcp_tool_invoked",
+					"tc_memory_search returned a result without error through the served MCP",
+					{ observedTools },
+				)
+			: failCheck(
+					"runtime.mcp_tool_invoked",
+					memorySearch === "never invoked"
+						? `tc_memory_search was never invoked — the model toolset has no working served-MCP path (observed tools: [${observedTools.join(", ")}])`
+						: `tc_memory_search ${memorySearch}`,
+					{ observedTools },
+				),
+	);
 
 	const replyText = `${finalResult?.response ?? ""}\n${texts.join("\n")}`;
 	if (replyText.includes(HERMES_VERIFY_LIVE_SENTINEL)) {
@@ -640,23 +648,37 @@ export async function runHermesVerifyLiveTurnChecks(
 			status: "skip",
 			detail: "no provider canary configured (pass --provider-canary <providerId:service:action>)",
 		});
-	} else if (observedTools.some((name) => name.includes("tc_provider_read"))) {
-		checks.push(
-			passCheck("runtime.provider_read", "tc_provider_read was invoked through the served MCP", {
-				observedTools,
-			}),
-		);
 	} else {
+		const providerRead = canaryToolOutcome("tc_provider_read", toolUses, toolResults);
 		checks.push(
-			failCheck(
-				"runtime.provider_read",
-				`tc_provider_read was never invoked for the configured canary (observed tools: [${observedTools.join(", ")}])`,
-				{ observedTools },
-			),
+			providerRead === "ok"
+				? passCheck(
+						"runtime.provider_read",
+						"tc_provider_read returned a result without error through the served MCP",
+						{ observedTools },
+					)
+				: failCheck(
+						"runtime.provider_read",
+						providerRead === "never invoked"
+							? `tc_provider_read was never invoked for the configured canary (observed tools: [${observedTools.join(", ")}])`
+							: `tc_provider_read ${providerRead} for the configured canary — the provider login may have expired, or the relay or the provider refused the read`,
+						{ observedTools },
+					),
 		);
 	}
 
 	return checks;
+}
+
+function canaryToolOutcome(
+	tool: string,
+	uses: readonly string[],
+	results: ReadonlyArray<{ toolName: string; failed: boolean }>,
+): "ok" | "never invoked" | "returned an error" | "returned no result" {
+	const own = results.filter((result) => result.toolName.includes(tool));
+	if (own.some((result) => !result.failed)) return "ok";
+	if (own.length > 0) return "returned an error";
+	return uses.some((name) => name.includes(tool)) ? "returned no result" : "never invoked";
 }
 
 // ═══════════════════════════════════════════════════════════════════════════

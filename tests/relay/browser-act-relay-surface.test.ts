@@ -3,7 +3,6 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type {
-	BrowserActInlineResult,
 	BrowserActPrepareResult,
 	BrowserActRequest,
 } from "../../src/relay/browser-act-executor.js";
@@ -24,21 +23,13 @@ const COOKIE_KEY = "cookie-store-key-thats-at-least-32-chars-long!";
  * scope (FIX #2). `null` simulates an opaque/unverifiable landing.
  */
 function fakeExecutor(opts: { readonly landedUrlOrigin?: string | null } = {}) {
-	const actRequests: (BrowserActRequest & { readonly session?: BrowseSession })[] = [];
 	const prepareRequests: (BrowserActRequest & {
 		readonly session?: BrowseSession;
 		readonly actionRef: string;
 	})[] = [];
 	return {
-		actRequests,
 		prepareRequests,
 		executor: {
-			async act(
-				request: BrowserActRequest & { readonly session?: BrowseSession },
-			): Promise<BrowserActInlineResult> {
-				actRequests.push(request);
-				return { committing: false, evidence: minimalEvidence() };
-			},
 			async prepareIntent(
 				request: BrowserActRequest & {
 					readonly session?: BrowseSession;
@@ -67,29 +58,6 @@ describe("browser-act relay surface (session + authority resolution)", () => {
 
 	afterEach(() => {
 		fs.rmSync(dir, { recursive: true, force: true });
-	});
-
-	it("refuses inline acts before reaching the executor, even on a cookie-less public page", async () => {
-		const fake = fakeExecutor();
-		const surface = createBrowserActExecutorSurface({
-			executor: fake.executor,
-			cookieStore: null,
-			catastrophicDomains: [],
-		});
-
-		await expect(
-			surface.act({
-				actor: "operator",
-				profileId: "ops",
-				mcpDomain: "private",
-				sessionRef: "endpoint-private",
-				url: "https://shop.example.com/cart?step=1",
-				verb: "fill",
-				target: "#qty",
-				submittedValues: "2",
-			}),
-		).rejects.toMatchObject({ code: "browser_act_inline_disabled" });
-		expect(fake.actRequests).toHaveLength(0);
 	});
 
 	it("attaches a stored login + its origin scope for a matching authority (via prepareIntent — cookie-bearing acts must prepare)", async () => {
@@ -171,40 +139,6 @@ describe("browser-act relay surface (session + authority resolution)", () => {
 			ok: false,
 			code: "browser_write_session_credential_revoked",
 		});
-	});
-
-	it("refuses an inline act on a resolved logged-in session with the same hard gate", async () => {
-		store.putSession({
-			credentialRef: "cred-shop",
-			actorId: "operator",
-			profileId: "ops",
-			authorityDomain: "private",
-			domain: "shop.example.com",
-			originScope: ["shop.example.com"],
-			storageState: { cookies: [{ name: "sid", value: "x" }] },
-			createdAt: Date.now(),
-			capturedBy: "operator",
-		});
-		const fake = fakeExecutor();
-		const surface = createBrowserActExecutorSurface({
-			executor: fake.executor,
-			cookieStore: store,
-			catastrophicDomains: [],
-		});
-
-		await expect(
-			surface.act({
-				actor: "operator",
-				profileId: "ops",
-				mcpDomain: "private",
-				sessionRef: "endpoint-private",
-				url: "https://shop.example.com/settings",
-				verb: "fill",
-				target: "#notify-email",
-				submittedValues: "new@example.com",
-			}),
-		).rejects.toMatchObject({ code: "browser_act_inline_disabled" });
-		expect(fake.actRequests).toHaveLength(0);
 	});
 
 	it("never resolves a private login for a social/public authority (no cross-persona bleed)", async () => {
@@ -410,25 +344,6 @@ describe("browser-act relay surface (FIX #2 — settled landed-origin scope gate
 		expect(fake.prepareRequests[0]?.host).toBe("shop.example.com");
 	});
 });
-
-function minimalEvidence() {
-	return {
-		schemaVersion: "telclaude.browser.act-evidence.v1" as const,
-		evidenceNonce: "n",
-		urlHash: "hmac-sha256:u",
-		urlOrigin: "https://shop.example.com",
-		domDigest: "sha256:d",
-		screenshotHash: "sha256:s",
-		screenshotRef: "/relay/media/x.png",
-		revision: "hmac-sha256:r",
-		submittedValuesHash: "hmac-sha256:v",
-		commitSignal: {
-			forceConfirm: false,
-			reasons: [],
-			observed: { navigation: false, formSubmit: false, mutatingRequest: false },
-		},
-	};
-}
 
 function minimalPrepared(
 	request: { readonly actor: string; readonly profileId: string },

@@ -24,6 +24,7 @@ import {
 	refreshExternalProviderSkill,
 } from "../providers/provider-skill.js";
 import {
+	providerFirewallHint,
 	validateProviderBaseUrl,
 	validateProviderBaseUrlInput,
 } from "../providers/provider-validation.js";
@@ -745,6 +746,7 @@ async function runProviderAdd(
 	const result = await addConfiguredProvider(normalizedId, { baseUrl, services, description });
 	console.log(`Configured provider '${result.provider.id}' at ${result.provider.baseUrl}.`);
 	console.log(`Added/updated private endpoint allowlist: ${result.provider.endpointLabel}`);
+	console.log(providerFirewallHint(result.provider.baseUrl));
 	console.log();
 	console.log(formatProviderDoctor(result.doctorResults));
 	process.exitCode = computeDoctorExitCode(result.doctorResults);
@@ -808,6 +810,7 @@ async function runProviderEdit(
 
 	const result = await editConfiguredProvider(normalizedId, { baseUrl, services, description });
 	console.log(`Updated provider '${result.provider.id}' at ${result.provider.baseUrl}.`);
+	console.log(providerFirewallHint(result.provider.baseUrl));
 	console.log();
 	console.log(formatProviderDoctor(result.doctorResults));
 	process.exitCode = computeDoctorExitCode(result.doctorResults);
@@ -922,6 +925,7 @@ async function runProviderSetup(
 
 	console.log(`Configured provider '${result.provider.id}' at ${result.provider.baseUrl}.`);
 	console.log(`Added/updated private endpoint allowlist: ${result.provider.endpointLabel}`);
+	console.log(providerFirewallHint(result.provider.baseUrl));
 	console.log();
 	console.log(formatProviderDoctor(result.doctorResults));
 	process.exitCode = computeDoctorExitCode(result.doctorResults);

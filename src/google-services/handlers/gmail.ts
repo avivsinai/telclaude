@@ -2,7 +2,7 @@
  * Gmail handler — dispatches FetchRequest actions to the Gmail API.
  */
 
-import { google } from "googleapis";
+import { google } from "../google-apis.js";
 import { createGoogleAuth, formatError } from "../handler-utils.js";
 import type { FetchRequest, FetchResponse } from "../types.js";
 
@@ -163,13 +163,11 @@ async function handleCreateDraft(
 		const headers = [
 			`To: ${to}`,
 			`Subject: ${subject}`,
-			cc ? `Cc: ${cc}` : null,
+			...(cc ? [`Cc: ${cc}`] : []),
 			"Content-Type: text/plain; charset=utf-8",
 			"",
 			body,
-		]
-			.filter(Boolean)
-			.join("\r\n");
+		].join("\r\n");
 		const raw = Buffer.from(headers).toString("base64url");
 		const res = await gmail.users.drafts.create({
 			userId: "me",

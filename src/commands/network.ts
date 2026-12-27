@@ -33,8 +33,10 @@ function readConfigFile(): Record<string, unknown> {
 	try {
 		const content = fs.readFileSync(configPath, "utf-8");
 		return JSON5.parse(content);
-	} catch {
-		return {};
+	} catch (err) {
+		// Only a missing file is an empty config: the result is written back over the policy.
+		if ((err as NodeJS.ErrnoException).code === "ENOENT") return {};
+		throw err;
 	}
 }
 

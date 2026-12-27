@@ -188,5 +188,8 @@ describe("provider add wizard", () => {
 			expect.stringContaining("Configured provider 'israel-services'"),
 			expect.objectContaining({ message_thread_id: 9 }),
 		);
+		const reply = api.sendMessage.mock.calls.at(-1)?.[1];
+		expect(reply).toContain("add israel-services.internal to TELCLAUDE_INTERNAL_HOSTS");
+		expect(reply).toContain("replaces the default list");
 	});
 });

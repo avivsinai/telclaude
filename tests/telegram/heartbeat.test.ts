@@ -100,6 +100,26 @@ describe("private heartbeat Hermes runtime routing", () => {
 			}),
 		);
 	});
+
+	it("records a heartbeat that Hermes did not finish as a failed cron run", async () => {
+		executeHermesQueryImpl.mockReturnValueOnce(
+			(async function* () {
+				yield { type: "done", result: { response: "", success: false, error: "relay is down" } };
+			})(),
+		);
+		const { executeCronAction } = await import("../../src/cron/actions.js");
+
+		const result = await executeCronAction(
+			{ id: "job", action: { kind: "private-heartbeat" } } as never,
+			{ telegram: { heartbeat: { enabled: true } } } as never,
+			new AbortController().signal,
+		);
+
+		expect(result).toEqual({
+			ok: false,
+			message: "private heartbeat failed: Error: relay is down",
+		});
+	});
 });
 
 async function* mockStream(response: string) {

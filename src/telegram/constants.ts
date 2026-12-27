@@ -64,3 +64,10 @@ export const TELEGRAM_CAPTION_CHAR_LIMIT = 1024;
  * indicator text and escaping.
  */
 export const MAX_STREAMING_UPDATE_LENGTH = 3900;
+
+/**
+ * Time limit for one Bot API request. grammY waits 500 s by default, so an answer would hang that
+ * long on a dead connection. It must stay above the 30 s long poll, and it must let the largest
+ * upload (10 MB, `MAX_FILE_SCAN_SIZE`) finish: 180 s is enough at 0.5 Mbit/s.
+ */
+export const TELEGRAM_REQUEST_TIMEOUT_SECONDS = 180;

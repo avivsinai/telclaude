@@ -19,9 +19,7 @@ import { resolveConfigPath, resolveRuntimeConfigPath } from "../config/path.js";
 import { getOperatorProfile } from "../config/profiles.js";
 import { getChatActiveProfileId } from "../config/sessions.js";
 import { readEnv } from "../env.js";
-import { readHermesPrivateRuntimeEffectiveState } from "../hermes/private-runtime-control.js";
 import {
-	buildInternalResponseProof,
 	type InternalAuthScope,
 	isInternalAuthScope,
 	verifyInternalAuth,
@@ -65,6 +63,7 @@ import { buildRuntimeSnapshot } from "../system-metadata.js";
 import { sendAdminAlert } from "../telegram/admin-alert.js";
 import { sendApprovalScopeCard } from "../telegram/cards/create-helpers.js";
 import { initCardSystem } from "../telegram/cards/init.js";
+import { TELEGRAM_REQUEST_TIMEOUT_SECONDS } from "../telegram/constants.js";
 import { handleAnthropicProxyRequest, isAnthropicProxyRequest } from "./anthropic-proxy.js";
 import { buildAttachmentFilename, ensureDocumentsDir } from "./attachment-helpers.js";
 import { mintGitProxyToken } from "./git-proxy-auth.js";
@@ -535,26 +534,6 @@ function handleGitProxyTokenMint(
 	writeJson(res, 200, { token, expiresInMs: ttlMs, policy });
 }
 
-function writeRelayProvenJson(
-	req: http.IncomingMessage,
-	res: http.ServerResponse,
-	status: number,
-	requestPath: string,
-	requestBody: string,
-	payload: Record<string, unknown>,
-	scope: InternalAuthScope,
-): void {
-	const unsignedBody = JSON.stringify(payload);
-	const relayProof = buildInternalResponseProof(
-		req.method ?? "POST",
-		requestPath,
-		requestBody,
-		unsignedBody,
-		{ scope },
-	);
-	writeJson(res, status, { ...payload, relayProof });
-}
-
 function parseBody(req: http.IncomingMessage, maxBytes: number): Promise<string> {
 	return new Promise((resolve, reject) => {
 		const chunks: Buffer[] = [];
@@ -562,15 +541,23 @@ function parseBody(req: http.IncomingMessage, maxBytes: number): Promise<string>
 
 		req.on("data", (chunk: Buffer) => {
 			received += chunk.length;
-			if (received > maxBytes) {
-				reject(new Error("Body too large"));
-				req.destroy();
+			if (received <= maxBytes) {
+				chunks.push(chunk);
 				return;
 			}
-			chunks.push(chunk);
+			// Read the rest without keeping it: the client gets the 413 only if the socket stays open.
+			chunks.length = 0;
+			if (received > maxBytes * 2) {
+				reject(new Error("Body too large"));
+				req.destroy();
+			}
 		});
 
 		req.on("end", () => {
+			if (received > maxBytes) {
+				reject(new Error("Body too large"));
+				return;
+			}
 			resolve(Buffer.concat(chunks).toString("utf-8"));
 		});
 
@@ -960,7 +947,9 @@ async function getRelayTelegramApi(overrideApi?: Api): Promise<Api> {
 	if (!cachedTelegramApi) {
 		cachedTelegramApi = readEnv().then(({ telegramBotToken }) => {
 			initCardSystem();
-			return new Bot(telegramBotToken).api;
+			return new Bot(telegramBotToken, {
+				client: { timeoutSeconds: TELEGRAM_REQUEST_TIMEOUT_SECONDS },
+			}).api;
 		});
 	}
 	return cachedTelegramApi;
@@ -995,7 +984,8 @@ export function startCapabilityServer(options: CapabilityServerOptions = {}): ht
 	const ttsLimit = Number(process.env.TELCLAUDE_CAP_TTS_LIMIT ?? DEFAULT_TTS_LIMIT);
 	const pathLimit = Number(process.env.TELCLAUDE_CAP_PATH_LIMIT ?? DEFAULT_PATH_LIMIT);
 
-	let inFlight = 0;
+	const sharedRequests = { inFlight: 0 };
+	const whatsAppInboundRequests = { inFlight: 0 };
 
 	const server = http.createServer(async (req, res) => {
 		if (!req.url) {
@@ -1018,27 +1008,30 @@ export function startCapabilityServer(options: CapabilityServerOptions = {}): ht
 			return;
 		}
 
-		if (inFlight >= MAX_INFLIGHT) {
+		// Long model streams must not make the relay refuse a WhatsApp message.
+		const lane =
+			requestPath === WHATSAPP_INBOUND_BRIDGE_PATH ? whatsAppInboundRequests : sharedRequests;
+		if (lane.inFlight >= MAX_INFLIGHT) {
 			writeJson(res, 429, { error: "Too many in-flight requests." });
 			return;
 		}
 
 		if (isAnthropicProxyRequest(req.url)) {
-			inFlight += 1;
+			lane.inFlight += 1;
 			try {
 				await handleAnthropicProxyRequest(req, res);
 			} finally {
-				inFlight -= 1;
+				lane.inFlight -= 1;
 			}
 			return;
 		}
 
 		if (isOpenAiCodexProxyRequest(req.url)) {
-			inFlight += 1;
+			lane.inFlight += 1;
 			try {
 				await handleOpenAiCodexProxyRequest(req, res);
 			} finally {
-				inFlight -= 1;
+				lane.inFlight -= 1;
 			}
 			return;
 		}
@@ -1058,7 +1051,7 @@ export function startCapabilityServer(options: CapabilityServerOptions = {}): ht
 			}
 		}
 
-		inFlight += 1;
+		lane.inFlight += 1;
 
 		try {
 			const body = isMemorySnapshotGet
@@ -1124,7 +1117,6 @@ export function startCapabilityServer(options: CapabilityServerOptions = {}): ht
 					allowedPaths.add("/v1/config.providers.refresh");
 					allowedPaths.add("/v1/config.providers.upsert");
 					allowedPaths.add("/v1/config.providers.remove");
-					allowedPaths.add("/v1/hermes.private-runtime.status");
 				}
 				if (!allowedPaths.has(requestPath)) {
 					writeJson(res, 403, { error: "Forbidden." });
@@ -1260,23 +1252,6 @@ export function startCapabilityServer(options: CapabilityServerOptions = {}): ht
 					removedProvider: result.removedProvider,
 					removedPrivateEndpoint: result.removedPrivateEndpoint,
 				});
-				return;
-			}
-
-			if (requestPath === "/v1/hermes.private-runtime.status") {
-				if (!isOperatorScope(authResult.scope)) {
-					writeJson(res, 403, { error: "Forbidden." });
-					return;
-				}
-				writeRelayProvenJson(
-					req,
-					res,
-					200,
-					requestPath,
-					body,
-					readHermesPrivateRuntimeEffectiveState() as unknown as Record<string, unknown>,
-					authResult.scope,
-				);
 				return;
 			}
 
@@ -2073,7 +2048,7 @@ export function startCapabilityServer(options: CapabilityServerOptions = {}): ht
 				writeJson(res, 500, { error: "Capability request failed." });
 			}
 		} finally {
-			inFlight = Math.max(0, inFlight - 1);
+			lane.inFlight = Math.max(0, lane.inFlight - 1);
 		}
 	});
 

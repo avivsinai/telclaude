@@ -45,8 +45,12 @@ export function claimInteractiveChoiceLease(input: InteractiveChoiceLease): Inte
 				"DELETE FROM household_interactive_choice_leases WHERE conversation_id = ? AND expires_at_ms <= ?",
 			)
 			.run(lease.conversationId, lease.createdAtMs);
-		if (deleted.changes === 1 && incumbent?.kind === "media_confirmation") {
-			recordHouseholdMetric("confirmation_expired", incumbent.bindingId, incumbent.expiresAtMs);
+		if (deleted.changes === 1 && incumbent) {
+			recordHouseholdMetric(
+				incumbent.kind === "reminder" ? "proposal_expired" : "confirmation_expired",
+				incumbent.bindingId,
+				incumbent.expiresAtMs,
+			);
 		}
 		getDb()
 			.prepare(

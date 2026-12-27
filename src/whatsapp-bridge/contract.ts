@@ -54,6 +54,8 @@ export type WhatsAppInboundBridgeEvent = {
 		readonly bytesBase64: string;
 		readonly scanState?: "pending" | "clean" | "blocked" | "failed";
 	}[];
+	/** The sender sent something that the bridge cannot hand over; the relay answers with a notice. */
+	readonly contentUndelivered?: true;
 	readonly receivedAtMs: number;
 };
 

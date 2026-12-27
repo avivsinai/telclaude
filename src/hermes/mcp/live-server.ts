@@ -20,6 +20,7 @@ import type {
 	TelclaudeMcpInboundTurnAuthorityResolver,
 	TelclaudeMcpOutboundConversationResolver,
 	TelclaudeMcpProviderSidecarApprovalTokenIssuer,
+	TelclaudeMcpProviderWriteExecuteResult,
 	TelclaudeMcpSideEffectApprovalTokenResolver,
 } from "./ledger-execute.js";
 import { createTelclaudeMcpLedgerExecuteDependencies } from "./ledger-execute.js";
@@ -102,6 +103,11 @@ export type TelclaudeLiveMcpRelayHttpServer = {
 		request: unknown,
 		context?: TelclaudeLiveMcpConnectionContext | null,
 	): Promise<TelclaudeLiveMcpJsonRpcResponse>;
+	/**
+	 * Runs a provider write that a human approved, without the agent. The request comes from
+	 * the ledger record, so the live checks are the turn, expiry, approval token and claim.
+	 */
+	executeApprovedProviderWrite(actionRef: string): Promise<TelclaudeMcpProviderWriteExecuteResult>;
 };
 
 export type CreateTelclaudeLiveMcpRelayHttpServerOptions = {
@@ -213,6 +219,38 @@ export function createTelclaudeLiveMcpRelayHttpServer(
 			networkName: requiredTrimmed(options.networkName, "networkName"),
 		},
 		dependencySurface: TELCLAUDE_LIVE_MCP_DEPENDENCY_SURFACE,
+
+		async executeApprovedProviderWrite(actionRef) {
+			const record = options.ledger.get(actionRef);
+			if (record?.kind !== "provider") {
+				return {
+					ok: false,
+					code: "effect_not_found",
+					reason: "provider write was not prepared",
+					retryable: false,
+				};
+			}
+			if (
+				record.turnConversationRef &&
+				options.isTurnBlocked?.(record.turnConversationRef, options.nowMs?.())
+			) {
+				return {
+					ok: false,
+					code: "effect_turn_blocked",
+					reason: "MCP turn is closed by relay control",
+					retryable: false,
+					record,
+				};
+			}
+			return ledgerExecute.providerExecuteWrite({
+				actorId: record.actorId,
+				profileId: record.profileId,
+				domain: record.domain,
+				...(record.turnConversationRef ? { turnConversationRef: record.turnConversationRef } : {}),
+				actionRef,
+				providerScopes: [record.providerId],
+			});
+		},
 
 		async handleJsonRpc(request, context) {
 			const parsedRequest = parseJsonRpcRequest(request);

@@ -11,12 +11,10 @@ import type { ChannelSendOutcome, OutboundDeliveryContext } from "./edge-channel
 import type { EdgeOutboundExecutorRegistry } from "./edge-outbound-executor-registry.js";
 
 /**
- * Outbound delivery dispatcher (CL-0 seam). This is the ONLY thing
- * `TelclaudeEdgeRuntime.executeOutbound` calls after authorization:
+ * Outbound delivery dispatcher (CL-0 seam). `executeOutboundDelivery` in
+ * `src/hermes/mcp/ledger-execute.ts` calls it after authorization.
  *
- *   if (this.deliver) return await this.deliver(prepared);
- *
- * It takes a {@link PreparedOutbound} ONLY (executeOutbound has no
+ * It takes a {@link PreparedOutbound} ONLY (the ledger record has no
  * RelayConversation to hand it). It resolves the conversation itself via the
  * injected {@link OutboundConversationContextResolver}, binds an owner-scoped
  * attachment resolver, dispatches to the channel connector, and maps the

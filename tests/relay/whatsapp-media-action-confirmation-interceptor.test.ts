@@ -59,6 +59,22 @@ describe("WhatsApp media action confirmation interceptor", () => {
 		);
 	});
 
+	it("tells the user to ask again when the confirmed action never started", async () => {
+		const fixture = armedFixture();
+		fixture.dispatcher.dispatch.mockResolvedValueOnce({
+			ok: false,
+			code: "whatsapp_inbound_turn_not_started",
+			reason: "Another task is still running",
+			retryable: true,
+		} as never);
+
+		const outcome = await fixture
+			.intercept({ event: inbound("1"), identity, conversation })
+			.catch((error: Error) => error.message);
+		expect(outcome).toEqual({ handled: true, templateId: "failed" });
+		expect(fixture.sendControl).toHaveBeenCalledTimes(1);
+	});
+
 	it("rejects without minting or dispatching an action turn", async () => {
 		const fixture = armedFixture();
 

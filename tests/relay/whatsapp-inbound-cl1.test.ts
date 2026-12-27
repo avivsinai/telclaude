@@ -408,7 +408,7 @@ describe("WhatsApp inbound CL-1 pipeline", () => {
 		expect(conversationStore.list({ channel: "whatsapp" })).toHaveLength(0);
 	});
 
-	it("suppresses duplicate message ids and replayed cursors before model delivery", async () => {
+	it("accepts a new message that arrives out of order and refuses a repeated message id", async () => {
 		const { createAttachmentQuarantineStore } = await import(
 			"../../src/relay/attachment-quarantine-store.js"
 		);
@@ -436,8 +436,8 @@ describe("WhatsApp inbound CL-1 pipeline", () => {
 		});
 		const first = whatsappEvent({ messageId: "wa-msg-1", cursorSequence: 1 });
 		const duplicate = whatsappEvent({ messageId: "wa-msg-1", cursorSequence: 2 });
-		const replay = whatsappEvent({ messageId: "wa-msg-2", cursorSequence: 1 });
-		const second = whatsappEvent({ messageId: "wa-msg-2", cursorSequence: 3 });
+		const overtaken = whatsappEvent({ messageId: "wa-msg-2", cursorSequence: 0 });
+		const replay = whatsappEvent({ messageId: "wa-msg-2", cursorSequence: 3 });
 		const timestampCursor = whatsappEvent({
 			messageId: "wa-msg-3",
 			cursorSequence: 1_718_197_200_000,
@@ -465,20 +465,16 @@ describe("WhatsApp inbound CL-1 pipeline", () => {
 		});
 		await expect(
 			pipeline.ingest({
+				event: overtaken,
+				signature: signWhatsAppInboundBridgeEvent(overtaken, SECRET),
+			}),
+		).resolves.toMatchObject({ ok: true, duplicate: false });
+		await expect(
+			pipeline.ingest({
 				event: replay,
 				signature: signWhatsAppInboundBridgeEvent(replay, SECRET),
 			}),
-		).resolves.toMatchObject({
-			ok: true,
-			duplicate: true,
-			duplicateHandling: "replayed",
-		});
-		await expect(
-			pipeline.ingest({
-				event: second,
-				signature: signWhatsAppInboundBridgeEvent(second, SECRET),
-			}),
-		).resolves.toMatchObject({ ok: true, duplicate: false });
+		).resolves.toMatchObject({ ok: true, duplicate: true, duplicateHandling: "duplicate" });
 		await expect(
 			pipeline.ingest({
 				event: timestampCursor,
@@ -565,8 +561,12 @@ describe("WhatsApp inbound CL-1 pipeline", () => {
 		);
 		expect(quarantine).not.toHaveBeenCalled();
 		expect(delivered).not.toHaveBeenCalled();
+		await expect(
+			pipeline.ingest({ event, signature: signWhatsAppInboundBridgeEvent(event, SECRET) }),
+		).resolves.toMatchObject({ ok: true, duplicate: true });
+		expect(intercept).toHaveBeenCalledTimes(1);
 		expect(conversationStore.inspect(seeded.token)).toMatchObject({
-			threadMessageIds: [],
+			threadMessageIds: ["otp-audio"],
 			inboundCursor: null,
 			auditIds: [],
 		});
@@ -641,6 +641,39 @@ describe("WhatsApp inbound CL-1 pipeline", () => {
 		await pipeline.ingest({ event, signature: signWhatsAppInboundBridgeEvent(event, SECRET) });
 		expect(emergency).toHaveBeenCalledTimes(2);
 		expect(delivered).toHaveBeenCalledTimes(2);
+	});
+
+	it("accepts a video of several MiB", async () => {
+		const { createAttachmentQuarantineStore } = await import(
+			"../../src/relay/attachment-quarantine-store.js"
+		);
+		const { createRelayConversationStore } = await import(
+			"../../src/hermes/relay-conversation-store.js"
+		);
+		const { createWhatsAppInboundCl1Pipeline, signWhatsAppInboundBridgeEvent } = await import(
+			"../../src/relay/whatsapp-inbound-cl1.js"
+		);
+		const pipeline = createWhatsAppInboundCl1Pipeline({
+			signatureSecret: SECRET,
+			conversationStore: createRelayConversationStore({ nowMs: () => NOW }),
+			quarantineStore: createAttachmentQuarantineStore({ now: () => NOW }),
+			resolveIdentity: () => householdIdentity(),
+			nowMs: () => NOW,
+			onInboundEvent: async () => {},
+		});
+		const event = whatsappEvent({
+			conversationKey: "15551234567@s.whatsapp.net",
+			attachments: [
+				{
+					mediaType: "video/mp4",
+					bytesBase64: Buffer.alloc(8 * 1024 * 1024, 7).toString("base64"),
+				},
+			],
+		});
+
+		await expect(
+			pipeline.ingest({ event, signature: signWhatsAppInboundBridgeEvent(event, SECRET) }),
+		).resolves.toMatchObject({ ok: true, duplicate: false, intercepted: false });
 	});
 
 	it("does not commit dedup state until attachments validate, so a corrected retry reaches Gabriel", async () => {
