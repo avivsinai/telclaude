@@ -134,6 +134,18 @@ export function isTransientNetworkError(err: unknown): boolean {
 }
 
 /**
+ * Check if a request failed before its connection opened, so that the server
+ * cannot have received it. A reset or a timeout later on is not such a proof.
+ */
+export function isConnectionNeverOpenedError(err: unknown): boolean {
+	return collectErrorCandidates(err).some((candidate) => {
+		if (candidate == null || typeof candidate !== "object") return false;
+		const { code, syscall } = candidate as { code?: unknown; syscall?: unknown };
+		return syscall === "connect" || syscall === "getaddrinfo" || code === "UND_ERR_CONNECT_TIMEOUT";
+	});
+}
+
+/**
  * Check if an error is an AbortError (expected during shutdown / cancellation).
  */
 export function isAbortError(err: unknown): boolean {

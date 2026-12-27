@@ -110,4 +110,6 @@ export type CronActionResult = {
 	ok: boolean;
 	message: string;
 	retryAtMs?: number;
+	/** The relay shut down before the job started, so the next relay start must run it. */
+	runAtNextStart?: boolean;
 };

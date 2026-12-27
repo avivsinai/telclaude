@@ -3,41 +3,48 @@ import { readEnv } from "../env.js";
 import { redactSecrets } from "../security/output-filter.js";
 import { sendApprovalCard } from "./cards/create-helpers.js";
 import { initCardSystem } from "./cards/init.js";
+import { TELEGRAM_REQUEST_TIMEOUT_SECONDS } from "./constants.js";
 
-export type HouseholdProviderApprovalNotification = {
+export type SideEffectApprovalNotification = {
 	readonly chatId: number;
 	readonly nonce: string;
+	readonly domain: string;
 	readonly service: string;
 	readonly action: string;
 };
 
 let configuredTelegramApi: Promise<Api> | null = null;
 
-export async function sendConfiguredHouseholdProviderApprovalNotificationCard(
-	input: HouseholdProviderApprovalNotification,
+export async function sendConfiguredSideEffectApprovalNotificationCard(
+	input: SideEffectApprovalNotification,
 ): Promise<void> {
 	if (!configuredTelegramApi) {
 		configuredTelegramApi = readEnv().then(({ telegramBotToken }) => {
 			initCardSystem();
-			return new Bot(telegramBotToken).api;
+			return new Bot(telegramBotToken, {
+				client: { timeoutSeconds: TELEGRAM_REQUEST_TIMEOUT_SECONDS },
+			}).api;
 		});
 	}
-	await sendHouseholdProviderApprovalNotificationCard(await configuredTelegramApi, input);
+	await sendSideEffectApprovalNotificationCard(await configuredTelegramApi, input);
 }
 
-export async function sendHouseholdProviderApprovalNotificationCard(
+export async function sendSideEffectApprovalNotificationCard(
 	api: Api,
-	input: HouseholdProviderApprovalNotification,
+	input: SideEffectApprovalNotification,
 ): Promise<void> {
 	const service = redactSecrets(input.service);
 	const action = redactSecrets(input.action);
 	const nonce = redactSecrets(input.nonce);
+	// A hex code can contain a digit run that looks like an identity number.
+	if (nonce !== input.nonce) throw new Error("approval code cannot be shown after redaction");
 	await sendApprovalCard(api, input.chatId, {
-		title: redactSecrets("Household provider approval required"),
+		title: redactSecrets("Approval required"),
 		body: redactSecrets(
 			[
-				`Administrative action: ${service}.${action}`,
-				"No medical details or account identifiers are shown on this card.",
+				`Domain: ${input.domain}`,
+				`Action: ${service}.${action}`,
+				"This card does not show message text, medical details, submitted values or account identifiers.",
 				`Approve with /approve ${nonce}`,
 			].join("\n"),
 		),

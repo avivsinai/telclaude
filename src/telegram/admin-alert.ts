@@ -12,6 +12,8 @@ import { escapeMarkdownV2 } from "./notification-sanitizer.js";
 
 const logger = getChildLogger({ module: "admin-alert" });
 
+let missingAdminLogged = false;
+
 export interface AdminAlert {
 	level: "info" | "warn" | "error";
 	title: string;
@@ -88,7 +90,12 @@ export async function sendAdminAlert(
 		? resolveRecipientChatIds({ telegram: { allowedChats: options.fallbackChats } })
 		: getAdminChatIds();
 	if (adminChatIds.length === 0) {
-		logger.warn("No admin chats found, cannot send alert");
+		// Most callers ignore the rejection, so this line is the only sign of the lost alert.
+		logger[missingAdminLogged ? "warn" : "error"](
+			{ title: alert.title },
+			"no admin is linked, admin alerts are not delivered",
+		);
+		missingAdminLogged = true;
 		throw new Error("No admin chats configured");
 	}
 

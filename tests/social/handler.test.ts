@@ -1,5 +1,11 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import fs from "node:fs";
+import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 
+const dataDir = vi.hoisted(() => {
+	const dir = `${process.env.TMPDIR ?? "/tmp"}/telclaude-social-handler-${process.pid}`;
+	process.env.TELCLAUDE_DATA_DIR = dir;
+	return dir;
+});
 const executeHermesQueryMock = vi.hoisted(() => vi.fn());
 const createEntriesMock = vi.hoisted(() => vi.fn());
 const getEntriesMock = vi.hoisted(() => vi.fn());
@@ -54,6 +60,7 @@ import {
 	handleSocialNotification,
 	queryPublicPersona,
 } from "../../src/social/handler.js";
+import { closeDb, getDb } from "../../src/storage/db.js";
 
 const SERVICE_ID = "moltbook";
 
@@ -98,8 +105,36 @@ function mockClient(overrides: Partial<SocialServiceClient> = {}): SocialService
 	};
 }
 
+function connectionResetError(): Error {
+	return new TypeError("fetch failed", {
+		cause: Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET", syscall: "read" }),
+	});
+}
+
+function promotedIdea(id: string, metadata?: Record<string, unknown>) {
+	return {
+		id,
+		category: "posts",
+		content: "A great idea",
+		...(metadata ? { metadata } : {}),
+		_provenance: {
+			source: "telegram",
+			trust: "trusted",
+			createdAt: 1,
+			promotedAt: 2,
+			promotedBy: "user",
+		},
+	};
+}
+
 describe("social handler", () => {
+	afterAll(() => {
+		closeDb();
+		fs.rmSync(dataDir, { recursive: true, force: true });
+	});
+
 	beforeEach(() => {
+		getDb().exec("DELETE FROM social_handled_notifications");
 		executeHermesQueryMock.mockReset();
 		createEntriesMock.mockReset();
 		getEntriesMock.mockReset();
@@ -141,6 +176,148 @@ describe("social handler", () => {
 		const res = await handleSocialHeartbeat(SERVICE_ID, client);
 		expect(res.ok).toBe(true);
 		expect(client.postReply).toHaveBeenCalledTimes(1);
+	});
+
+	it("heartbeat handles a notification once while the API keeps returning it", async () => {
+		const client = mockClient({
+			fetchNotifications: vi.fn().mockResolvedValue([
+				{ id: "answered", postId: "post-1" },
+				{ id: "ignored", postId: "post-2" },
+			]),
+		});
+		getEntriesMock.mockReturnValue([]);
+		executeHermesQueryMock.mockImplementation((_prompt: string, options: { poolKey?: string }) =>
+			mockStream(
+				options.poolKey?.endsWith(":answered")
+					? '{"action":"reply","body":"reply","rationale":"worth replying"}'
+					: '{"action":"ignore","rationale":"spam"}',
+			),
+		);
+		const notificationQueries = () =>
+			executeHermesQueryMock.mock.calls.filter(([, options]) =>
+				options.poolKey?.includes(":notification:"),
+			).length;
+
+		await handleSocialHeartbeat(SERVICE_ID, client);
+		expect(client.postReply).toHaveBeenCalledTimes(1);
+		expect(notificationQueries()).toBe(2);
+
+		await handleSocialHeartbeat(SERVICE_ID, client);
+		expect(client.postReply, "public replies after the second heartbeat").toHaveBeenCalledTimes(1);
+		expect(notificationQueries(), "model queries after the second heartbeat").toBe(2);
+
+		// Old rows are pruned, but not while the API still returns the notification.
+		vi.useFakeTimers({ toFake: ["Date"] });
+		try {
+			for (const days of [20, 40, 60]) {
+				vi.setSystemTime(Date.now() + 20 * 24 * 60 * 60 * 1000);
+				await handleSocialHeartbeat(SERVICE_ID, client);
+				expect(client.postReply, `public replies after ${days} days`).toHaveBeenCalledTimes(1);
+			}
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("heartbeat does not send a reply again when its outcome is unknown", async () => {
+		vi.useFakeTimers();
+		try {
+			const client = mockClient({
+				fetchNotifications: vi.fn().mockResolvedValue([{ id: "n1", postId: "post-1" }]),
+				postReply: vi.fn().mockRejectedValue(connectionResetError()),
+			});
+			getEntriesMock.mockReturnValue([]);
+			executeHermesQueryMock.mockImplementation(() =>
+				mockStream('{"action":"reply","body":"reply","rationale":"worth replying"}'),
+			);
+
+			for (let heartbeat = 0; heartbeat < 2; heartbeat++) {
+				const pending = handleSocialHeartbeat(SERVICE_ID, client);
+				await vi.runAllTimersAsync();
+				await pending;
+			}
+			expect(client.postReply).toHaveBeenCalledTimes(1);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("heartbeat sends a reply later when the first attempt was certainly not posted", async () => {
+		const client = mockClient({
+			fetchNotifications: vi.fn().mockResolvedValue([{ id: "n1", postId: "post-1" }]),
+			postReply: vi
+				.fn()
+				.mockResolvedValueOnce({ ok: false, status: 429, rateLimited: true })
+				.mockResolvedValue({ ok: true, status: 200 }),
+		});
+		getEntriesMock.mockReturnValue([]);
+		executeHermesQueryMock.mockImplementation(() =>
+			mockStream('{"action":"reply","body":"reply","rationale":"worth replying"}'),
+		);
+
+		await handleSocialHeartbeat(SERVICE_ID, client);
+		await handleSocialHeartbeat(SERVICE_ID, client);
+		await handleSocialHeartbeat(SERVICE_ID, client);
+		expect(client.postReply).toHaveBeenCalledTimes(2);
+	});
+
+	it.each([
+		{ kind: "post", method: "createPost", output: { action: "post", content: "New post" } },
+		{
+			kind: "quote",
+			method: "quotePost",
+			metadata: { action: "quote", targetPostId: "tweet-99" },
+		},
+		{
+			kind: "thread",
+			method: "createThread",
+			output: { action: "thread", tweets: ["Hook", "Body"] },
+		},
+	])("heartbeat does not publish a $kind again after a connection reset", async (testCase) => {
+		vi.useFakeTimers();
+		try {
+			const publish = vi.fn().mockRejectedValue(connectionResetError());
+			const client = mockClient({ [testCase.method]: publish });
+			getEntriesMock
+				.mockReturnValueOnce([promotedIdea("idea-reset", testCase.metadata)])
+				.mockReturnValue(sampleEntries);
+			executeHermesQueryMock.mockImplementation(() =>
+				mockStream("", true, undefined, testCase.output),
+			);
+
+			const pending = handleSocialHeartbeat(SERVICE_ID, client);
+			await vi.runAllTimersAsync();
+			await pending;
+
+			expect(publish).toHaveBeenCalledTimes(1);
+			expect(markEntryPostedMock).toHaveBeenCalledWith("idea-reset");
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("heartbeat keeps an idea queued when the connection was refused", async () => {
+		const client = mockClient({
+			createPost: vi.fn().mockRejectedValue(
+				new TypeError("fetch failed", {
+					cause: Object.assign(new Error("connect ECONNREFUSED"), {
+						code: "ECONNREFUSED",
+						syscall: "connect",
+					}),
+				}),
+			),
+		});
+		getEntriesMock
+			.mockReturnValueOnce([promotedIdea("idea-refused")])
+			.mockReturnValue(sampleEntries);
+		executeHermesQueryMock.mockImplementation(() =>
+			mockStream("", true, undefined, { action: "post", content: "New post" }),
+		);
+
+		await handleSocialHeartbeat(SERVICE_ID, client);
+
+		expect(client.createPost).toHaveBeenCalledTimes(1);
+		expect(markEntryPostedMock).not.toHaveBeenCalled();
 	});
 
 	it("heartbeat continues to proactive posting even when fetch fails", async () => {
@@ -193,6 +370,32 @@ describe("social handler", () => {
 			"moltbook_reply_target",
 			"social:moltbook:target:post-42",
 		);
+	});
+
+	it("heartbeat spends the target budget when an autonomous reply has an unknown outcome", async () => {
+		vi.useFakeTimers();
+		try {
+			const client = mockClient({
+				fetchTimeline: vi.fn().mockResolvedValue([{ id: "post-42", text: "Tell me more" }]),
+				postReply: vi.fn().mockRejectedValue(connectionResetError()),
+			});
+			getEntriesMock.mockReturnValueOnce([]).mockReturnValue(sampleEntries);
+			executeHermesQueryMock.mockReturnValueOnce(
+				mockStream('{"action":"reply","targetPostId":"post-42","body":"More.","rationale":"ok"}'),
+			);
+
+			const pending = handleSocialHeartbeat(SERVICE_ID, client);
+			await vi.runAllTimersAsync();
+			await pending;
+
+			expect(client.postReply).toHaveBeenCalledTimes(1);
+			expect(consumeMock).toHaveBeenCalledWith(
+				"moltbook_reply_target",
+				"social:moltbook:target:post-42",
+			);
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	it("heartbeat queues autonomous quote proposals with target metadata", async () => {

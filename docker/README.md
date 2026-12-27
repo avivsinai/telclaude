@@ -273,7 +273,7 @@ Telclaude uses a two-file config split to keep secrets out of runtime-capable su
 | `telclaude.json` | Relay and approved sidecars | Policy: providers, network rules, rate limits, Hermes/runtime config |
 | `telclaude-private.json` | Relay only | Relay-only: allowedChats, permissions, deprecated secret fields |
 
-`telclaude providers add|edit|remove|setup` and `telclaude dev network add|remove` store `providers` and `security.network.privateEndpoints` in `telclaude.runtime.json`, next to `telclaude.json`. A list in that file replaces the same list in `telclaude.json`; every other key in it is ignored. The container firewall reads only `telclaude.json`, so a private endpoint that needs a firewall rule must be in that file too.
+`telclaude providers add|edit|remove|setup` and `telclaude dev network add|remove` store `providers` and `security.network.privateEndpoints` in `telclaude.runtime.json`, next to `telclaude.json`. A list in that file replaces the same list in `telclaude.json`; every other key in it is ignored. The container firewall does not read it: a private endpoint that needs a firewall rule must be in `telclaude.json` too, and a provider host in `TELCLAUDE_INTERNAL_HOSTS` (see External Providers).
 
 The relay deep-merges private on top of policy and the runtime file (`TELCLAUDE_PRIVATE_CONFIG` env var). A missing private file is accepted, and so is the directory that Docker creates in its place. A private or runtime file that cannot be read or parsed stops startup with its path and position; a running relay keeps the last good version. Hermes receives scoped runtime authority from the relay, not raw policy files.
 
@@ -343,7 +343,7 @@ provider actions; provider writes still use prepare -> approval/TOTP -> execute.
 
 2. **Start your sidecar** - it should expose `/v1/{service}/{action}` endpoints.
 
-3. **The firewall auto-allows** provider hosts (parsed from config at startup).
+3. **The firewall allows** the hosts of `providers[]` and the hosts and ports in `security.network.privateEndpoints` of the mounted `telclaude.json` (read at start and at each refresh). A provider that you add with `telclaude providers` or from Telegram is stored in `telclaude.runtime.json`, which the firewall does not read: add its host to `TELCLAUDE_INTERNAL_HOSTS` (the variable replaces the default list, so keep the default hosts in it) and recreate the relay container.
 
 **OTP flow:** When a provider returns `challenge_pending`, the user completes verification via Telegram:
 ```
@@ -438,7 +438,7 @@ as advisory readiness without failing a minimal deployment.
 | `TELCLAUDE_HERMES_INFERENCE_MODEL` | No | Hermes inference model; when unset the entrypoint defaults it from the upstream mode (`local-qwen4` for the fleet gateway, `gpt-5.5` for the `chatgpt` opt-in) |
 | `TELCLAUDE_HERMES_LIVE_MCP_ENABLED` | No | Enable the relay live MCP bridge (default `0`) |
 | `TELCLAUDE_HERMES_RELAY_IP` / `TELCLAUDE_HERMES_SOCIAL_RELAY_IP` | No | Override the relay IP on the private/social networks (defaults `172.30.92.10` / `172.30.93.10`) |
-| `TELCLAUDE_HERMES_CONTAINED_IP` / `TELCLAUDE_HERMES_SOCIAL_IP` | No | Override private/social runtime IPs (defaults `172.30.92.11` / `172.30.93.11`) |
+| `TELCLAUDE_HERMES_CONTAINED_IP` / `TELCLAUDE_HERMES_SOCIAL_IP` | No | Override private/social runtime IPs (defaults `172.30.92.11` / `172.30.93.11`). The relay binds the authority of a turn to these addresses, so list the same ones in `TELCLAUDE_HERMES_LIVE_MCP_ALLOWED_PEERS` |
 | `TELCLAUDE_HERMES_RELAY_SUBNET` / `TELCLAUDE_HERMES_SOCIAL_RELAY_SUBNET` | No | Override the private/social internal network CIDRs (defaults `172.30.92.0/24` / `172.30.93.0/24`) |
 | `TELCLAUDE_HERMES_LIVE_MCP_ADDITIONAL_BINDS` | No | Extra relay live-MCP binds as `host@network` (default social bind `172.30.93.10@telclaude-hermes-social`) |
 
@@ -497,7 +497,9 @@ docker volume ls | grep telclaude
 
 ### Verification
 
-The firewall creates a sentinel file at `/run/telclaude/firewall-active` when successfully applied. Containers check for this file and fail if missing.
+The firewall creates a sentinel file at `/run/telclaude/firewall-active` when the default-deny rules are applied. Containers check for this file and fail if missing.
+
+A name that does not resolve gets no allow rule. The container still starts, closed for that name, and the sentinel file and the log list it (`no allow rule for: ...`). `firewall-refresh.sh` tries again after a few seconds, then with growing pauses up to 5 minutes, at most 30 times; after that it goes back to `FIREWALL_REFRESH_INTERVAL`. A refresh replaces all allow rules in one step. A name that stops resolving keeps its last addresses until it resolves again or leaves the list.
 
 ### IPv6
 

@@ -24,7 +24,12 @@ export interface SecretPattern {
 	pattern: RegExp;
 	severity: "critical" | "high";
 	description: string;
-	/** Optional semantic validator for regex candidates (for example, checksums). */
+	/**
+	 * Optional semantic validator for regex candidates (for example, checksums).
+	 * Patterns that need a far terminator also accept end-of-text and reject that
+	 * candidate here: one failed scan then consumes the text, instead of one scan
+	 * per repeated prefix, and the streaming redactor sees the match as still open.
+	 */
 	validate?: (match: string) => boolean;
 	/** Never retain prefix/suffix characters in FilterMatch.redactedMatch. */
 	redactMatchCompletely?: boolean;
@@ -44,6 +49,8 @@ function isChecksumValidIsraeliId(value: string): boolean {
 
 	return checksum % 10 === 0;
 }
+
+const GCP_PRIVATE_KEY_FIELD = /"private_key"\s*:/;
 
 /**
  * CORE secret patterns - NEVER configurable, NEVER removable.
@@ -88,18 +95,24 @@ export const CORE_SECRET_PATTERNS: SecretPattern[] = [
 	},
 
 	// === CRITICAL: Private keys ===
+	// Match through the END line, or to the end of the text when END is missing:
+	// redaction replaces the match, so a header-only match would leave the key.
 	{
 		name: "ssh_private_key",
-		pattern: /-----BEGIN\s+(RSA\s+|EC\s+|OPENSSH\s+|DSA\s+)?PRIVATE\s+KEY-----/,
+		pattern:
+			/-----BEGIN\s+(?:(?:RSA|EC|OPENSSH|DSA|ENCRYPTED)\s+)?PRIVATE\s+KEY-----[\s\S]*?(?:-----END\s+(?:(?:RSA|EC|OPENSSH|DSA|ENCRYPTED)\s+)?PRIVATE\s+KEY-----|$)/,
 		severity: "critical",
 		description: "SSH private key - would allow server compromise",
+		redactMatchCompletely: true,
 		core: true,
 	},
 	{
 		name: "pgp_private_key",
-		pattern: /-----BEGIN\s+PGP\s+PRIVATE\s+KEY\s+BLOCK-----/,
+		pattern:
+			/-----BEGIN\s+PGP\s+PRIVATE\s+KEY\s+BLOCK-----[\s\S]*?(?:-----END\s+PGP\s+PRIVATE\s+KEY\s+BLOCK-----|$)/,
 		severity: "critical",
 		description: "PGP private key - would allow decryption/impersonation",
+		redactMatchCompletely: true,
 		core: true,
 	},
 
@@ -148,9 +161,12 @@ export const CORE_SECRET_PATTERNS: SecretPattern[] = [
 	},
 	{
 		name: "gcp_service_account",
-		pattern: /"type"\s*:\s*"service_account"[\s\S]*?"private_key"\s*:/,
+		pattern:
+			/"type"\s*:\s*"service_account"[\s\S]*?(?:"private_key"\s*:\s*(?:"(?:[^"\\]+|\\[\s\S]?)*(?:"|$))?|$)/,
 		severity: "high",
 		description: "GCP service account key",
+		validate: (match) => GCP_PRIVATE_KEY_FIELD.test(match),
+		redactMatchCompletely: true,
 		core: true,
 	},
 
@@ -210,18 +226,20 @@ export const CORE_SECRET_PATTERNS: SecretPattern[] = [
 	// === HIGH: JWTs (can contain sensitive claims) ===
 	{
 		name: "jwt",
-		pattern: /\beyJ[a-zA-Z0-9_-]*\.eyJ[a-zA-Z0-9_-]*\.[a-zA-Z0-9_-]*/,
+		pattern: /\beyJ[a-zA-Z0-9_-]*(?:\.eyJ[a-zA-Z0-9_-]*\.[a-zA-Z0-9_-]*)?/,
 		severity: "high",
 		description: "JSON Web Token",
+		validate: (match) => match.includes("."),
 		core: true,
 	},
 
 	// === HIGH: Database connection strings with passwords ===
 	{
 		name: "connection_string_password",
-		pattern: /\b(mongodb|postgres|mysql|redis):\/\/[^:]+:([^@]+)@/,
+		pattern: /\b(mongodb|postgres|mysql|redis):\/\/[^:]+(?::[^@]*(?:@|$)|$)/,
 		severity: "high",
 		description: "Database connection string with password",
+		validate: (match) => /^\w+:\/\/[^:]+:[^@]+@$/.test(match),
 		core: true,
 	},
 
@@ -298,6 +316,97 @@ function redact(secret: string): string {
  * @returns Text with all detected secrets replaced
  */
 export function redactSecrets(text: string): string {
+	return redactCorePatterns(redactHiddenSecrets(text, findCoreSecrets));
+}
+
+/**
+ * Characters that a chat does not show (zero-width, joiners, direction marks, variation
+ * selectors). A secret that holds one matches no pattern, but the reader sees the whole secret.
+ */
+const HIDDEN_CHARACTERS = /[\p{Cf}\p{Default_Ignorable_Code_Point}]/gu;
+
+/** Matches a character that the reader sees. */
+export const VISIBLE_CHARACTER = /[^\s\p{Cf}\p{Default_Ignorable_Code_Point}]/u;
+
+/** The text as the reader sees it. */
+function withoutHiddenCharacters(text: string): string {
+	return text.replace(HIDDEN_CHARACTERS, "");
+}
+
+/** A range of the text; `label` names the secret in it. */
+interface Span {
+	start: number;
+	end: number;
+	label: string;
+}
+
+/** Find spans in the text and in the text as the reader sees it. All offsets refer to `text`. */
+function findInBothReadings(text: string, find: (text: string) => Span[]): Span[] {
+	const spans = find(text);
+	const offsets: number[] = [];
+	let visible = "";
+	let next = 0;
+	const keep = (end: number): void => {
+		visible += text.slice(next, end);
+		for (; next < end; next++) offsets.push(next);
+	};
+	for (const hidden of text.matchAll(HIDDEN_CHARACTERS)) {
+		keep(hidden.index);
+		next += hidden[0].length;
+	}
+	if (next === 0) return spans;
+	keep(text.length);
+	for (const { start, end, label } of find(visible)) {
+		spans.push({ start: offsets[start], end: offsets[end - 1] + 1, label });
+	}
+	return spans;
+}
+
+/**
+ * Redact the secrets of both readings when the text holds hidden characters. Each reading can
+ * miss a secret that the other one finds, or see only the first part of it.
+ */
+function redactHiddenSecrets(text: string, find: (text: string) => Span[]): string {
+	if (text.search(HIDDEN_CHARACTERS) === -1) return text;
+
+	const merged: Span[] = [];
+	for (const span of findInBothReadings(text, find).sort((a, b) => a.start - b.start)) {
+		const last = merged.at(-1);
+		if (!last || span.start >= last.end) {
+			merged.push({ ...span });
+			continue;
+		}
+		if (span.end - span.start > last.end - last.start) last.label = span.label;
+		last.end = Math.max(last.end, span.end);
+	}
+
+	let result = "";
+	let next = 0;
+	for (const { start, end, label } of merged) {
+		result += `${text.slice(next, start)}[REDACTED:${label}]`;
+		next = end;
+	}
+	return result + text.slice(next);
+}
+
+function findMatches(text: string, pattern: RegExp, label: string): Span[] {
+	const spans: Span[] = [];
+	for (const match of text.matchAll(pattern)) {
+		if (match[0].length === 0) continue;
+		spans.push({ start: match.index, end: match.index + match[0].length, label });
+	}
+	return spans;
+}
+
+function findCoreSecrets(text: string): Span[] {
+	return SECRET_PATTERNS.flatMap((secretPattern, i) =>
+		findMatches(text, COMPILED_GLOBAL_PATTERNS[i], secretPattern.name).filter(({ start, end }) =>
+			isAcceptedSecretMatch(secretPattern, text.slice(start, end)),
+		),
+	);
+}
+
+function redactCorePatterns(text: string): string {
 	let result = text;
 
 	for (let i = 0; i < SECRET_PATTERNS.length; i++) {
@@ -477,26 +586,22 @@ function deduplicateMatches(matches: FilterMatch[]): FilterMatch[] {
  * @returns FilterResult with blocked status and all matches
  */
 export function filterOutput(text: string): FilterResult {
-	const allMatches: FilterMatch[] = [];
+	return scanAlsoWithoutHiddenCharacters(text, scanCorePatterns);
+}
 
-	// Layer 1: Plain text patterns
-	allMatches.push(...scanPlainText(text));
+function scanAlsoWithoutHiddenCharacters(
+	text: string,
+	scan: (text: string) => FilterMatch[],
+): FilterResult {
+	const visible = withoutHiddenCharacters(text);
+	const matches = deduplicateMatches(
+		visible === text ? scan(text) : [...scan(text), ...scan(visible)],
+	);
+	return { blocked: matches.length > 0, matches };
+}
 
-	// Layer 2: Base64 encoded
-	allMatches.push(...scanBase64(text));
-
-	// Layer 3: Hex encoded
-	allMatches.push(...scanHex(text));
-
-	// Layer 4: URL encoded
-	allMatches.push(...scanUrlEncoded(text));
-
-	const uniqueMatches = deduplicateMatches(allMatches);
-
-	return {
-		blocked: uniqueMatches.length > 0,
-		matches: uniqueMatches,
-	};
+function scanCorePatterns(text: string): FilterMatch[] {
+	return [...scanPlainText(text), ...scanBase64(text), ...scanHex(text), ...scanUrlEncoded(text)];
 }
 
 /**
@@ -595,6 +700,8 @@ export function calculateEntropy(str: string): number {
 	return entropy;
 }
 
+const HIGH_ENTROPY_BLOB_PATTERN = /[=:]\s*['"]?([a-zA-Z0-9+/=]{32,}|[a-fA-F0-9]{32,})['"]?/g;
+
 /**
  * Detect high-entropy blobs that might be encoded secrets.
  * Looks for base64-like or hex-like strings with high randomness.
@@ -605,8 +712,7 @@ export function detectHighEntropyBlobs(
 	minLength: number,
 ): string[] {
 	const suspiciousBlobs: string[] = [];
-	const blobPattern = /[=:]\s*['"]?([a-zA-Z0-9+/=]{32,}|[a-fA-F0-9]{32,})['"]?/g;
-	for (const match of text.matchAll(blobPattern)) {
+	for (const match of text.matchAll(HIGH_ENTROPY_BLOB_PATTERN)) {
 		const blob = match[1];
 		if (blob && blob.length >= minLength) {
 			const entropy = calculateEntropy(blob);
@@ -618,6 +724,61 @@ export function detectHighEntropyBlobs(
 	return suspiciousBlobs;
 }
 
+/** Entropy detection with the user's settings (enabled by default), also behind hidden characters. */
+export function detectConfiguredHighEntropyBlobs(
+	text: string,
+	config?: SecretFilterConfig,
+): string[] {
+	if (config?.entropyDetection?.enabled === false) return [];
+	const visible = withoutHiddenCharacters(text);
+	return (visible === text ? [text] : [text, visible]).flatMap((reading) =>
+		detectHighEntropyBlobs(
+			reading,
+			config?.entropyDetection?.threshold ?? 4.5,
+			config?.entropyDetection?.minLength ?? 32,
+		),
+	);
+}
+
+/** Tokens, joined over whitespace next to `=` or `:` so a name stays with its value. */
+const TOKEN_OR_ASSIGNMENT_PATTERN = /\S+(?:(?:(?<=[=:])\s+|\s+(?=[=:]))\S+)*/g;
+
+/**
+ * Move `cut` left until it splits neither a token, an assignment nor a candidate
+ * match, so both sides can be redacted on their own.
+ *
+ * Validators are not applied: a candidate that is open at the end of the text
+ * can still become a secret when more text arrives.
+ */
+export function findRedactionSafeCut(
+	text: string,
+	cut: number,
+	config?: SecretFilterConfig,
+): number {
+	const patterns = [TOKEN_OR_ASSIGNMENT_PATTERN, ...COMPILED_GLOBAL_PATTERNS];
+	if (config) {
+		patterns.push(HIGH_ENTROPY_BLOB_PATTERN);
+		for (const { pattern } of config.additionalPatterns ?? []) {
+			try {
+				patterns.push(new RegExp(pattern, "g"));
+			} catch {
+				// Invalid regex pattern, skip
+			}
+		}
+	}
+
+	const spans = findInBothReadings(text, (reading) =>
+		patterns.flatMap((pattern) => findMatches(reading, pattern, "")),
+	);
+
+	let safeCut = cut;
+	for (const { start, end } of spans.sort((a, b) => b.end - a.end)) {
+		if (end <= safeCut) break;
+		if (start < safeCut) safeCut = start;
+	}
+	return safeCut;
+}
+
 /**
  * Filter output with user configuration.
  * Applies CORE patterns + additional patterns + entropy detection.
@@ -627,9 +788,11 @@ export function detectHighEntropyBlobs(
  * @returns FilterResult with blocked status and all matches
  */
 export function filterOutputWithConfig(text: string, config?: SecretFilterConfig): FilterResult {
-	// Start with CORE pattern detection
-	const result = filterOutput(text);
-	const allMatches = [...result.matches];
+	return scanAlsoWithoutHiddenCharacters(text, (part) => scanWithConfig(part, config));
+}
+
+function scanWithConfig(text: string, config?: SecretFilterConfig): FilterMatch[] {
+	const allMatches = scanCorePatterns(text);
 
 	// Apply user-defined additional patterns
 	if (config?.additionalPatterns) {
@@ -650,27 +813,16 @@ export function filterOutputWithConfig(text: string, config?: SecretFilterConfig
 		}
 	}
 
-	// Apply entropy detection (enabled by default)
-	if (config?.entropyDetection?.enabled !== false) {
-		const threshold = config?.entropyDetection?.threshold ?? 4.5;
-		const minLength = config?.entropyDetection?.minLength ?? 32;
-		const blobs = detectHighEntropyBlobs(text, threshold, minLength);
-		for (const blob of blobs) {
-			allMatches.push({
-				pattern: "HIGH_ENTROPY",
-				severity: "high",
-				description: "High-entropy blob detected (possible encoded secret)",
-				redactedMatch: redact(blob),
-			});
-		}
+	for (const blob of detectConfiguredHighEntropyBlobs(text, config)) {
+		allMatches.push({
+			pattern: "HIGH_ENTROPY",
+			severity: "high",
+			description: "High-entropy blob detected (possible encoded secret)",
+			redactedMatch: redact(blob),
+		});
 	}
 
-	const uniqueMatches = deduplicateMatches(allMatches);
-
-	return {
-		blocked: uniqueMatches.length > 0,
-		matches: uniqueMatches,
-	};
+	return allMatches;
 }
 
 /**
@@ -679,11 +831,23 @@ export function filterOutputWithConfig(text: string, config?: SecretFilterConfig
  *
  * @param text - The text to redact
  * @param config - Optional secret filter configuration
+ * @param knownBlobs - High-entropy blobs already seen elsewhere in the same stream
  * @returns Text with all detected secrets replaced
  */
-export function redactSecretsWithConfig(text: string, config?: SecretFilterConfig): string {
-	// Start with CORE pattern redaction
-	let result = redactSecrets(text);
+export function redactSecretsWithConfig(
+	text: string,
+	config?: SecretFilterConfig,
+	knownBlobs: Iterable<string> = [],
+): string {
+	const blobs = new Set(knownBlobs);
+	let result = redactCorePatterns(
+		redactHiddenSecrets(text, (reading) =>
+			findConfiguredSecrets(reading, config, [
+				...blobs,
+				...detectConfiguredHighEntropyBlobs(text, config),
+			]),
+		),
+	);
 
 	// Apply user-defined additional patterns
 	if (config?.additionalPatterns) {
@@ -697,17 +861,34 @@ export function redactSecretsWithConfig(text: string, config?: SecretFilterConfi
 		}
 	}
 
-	// Apply entropy detection (enabled by default)
-	if (config?.entropyDetection?.enabled !== false) {
-		const threshold = config?.entropyDetection?.threshold ?? 4.5;
-		const minLength = config?.entropyDetection?.minLength ?? 32;
-		const blobs = detectHighEntropyBlobs(result, threshold, minLength);
-		for (const blob of new Set(blobs)) {
-			// Replace ALL occurrences: detectHighEntropyBlobs only finds blobs
-			// preceded by [=:], but the same value can be echoed elsewhere too.
-			result = result.split(blob).join("[REDACTED:HIGH_ENTROPY]");
-		}
+	// Replace ALL occurrences: detectHighEntropyBlobs only finds blobs preceded by
+	// [=:], but the same value can be echoed elsewhere too. Longest first, so that
+	// a blob is not reduced to its tail by a shorter one that it starts with.
+	for (const blob of detectConfiguredHighEntropyBlobs(result, config)) blobs.add(blob);
+	for (const blob of [...blobs].sort((a, b) => b.length - a.length)) {
+		result = result.split(blob).join("[REDACTED:HIGH_ENTROPY]");
 	}
 
 	return result;
+}
+
+function findConfiguredSecrets(
+	text: string,
+	config: SecretFilterConfig | undefined,
+	blobs: Iterable<string>,
+): Span[] {
+	let spans = findCoreSecrets(text);
+	for (const { id, pattern } of config?.additionalPatterns ?? []) {
+		try {
+			spans = spans.concat(findMatches(text, new RegExp(pattern, "g"), `user:${id}`));
+		} catch {
+			// Invalid regex pattern, skip
+		}
+	}
+	for (const blob of blobs) {
+		for (let at = text.indexOf(blob); at !== -1; at = text.indexOf(blob, at + blob.length)) {
+			spans.push({ start: at, end: at + blob.length, label: "HIGH_ENTROPY" });
+		}
+	}
+	return spans;
 }

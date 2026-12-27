@@ -52,6 +52,7 @@ export type WhatsAppInboundForwardOutcome =
 				| "group"
 				| "unresolved_sender"
 				| "missing_id"
+				| "no_content"
 				| "inbound_unconfigured";
 	  }
 	| {

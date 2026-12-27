@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createLiveMcpProviderSidecarApprovalTokenIssuer } from "../../src/commands/relay.js";
 import { sortKeysDeep } from "../../src/crypto/canonical-hash.js";
 import { JtiStore, verifyApprovalToken } from "../../src/google-services/approval.js";
@@ -1541,7 +1541,7 @@ describe("Telclaude MCP ledger execute dependencies", () => {
 		);
 	});
 
-	it("leaves provider refs prepared when sidecar execution fails after approval verification", async () => {
+	it("closes a provider write when the provider refuses it", async () => {
 		const harness = createLedgerHarness();
 		const provider = harness.ledger.prepare(providerPrepareInput());
 		harness.accept("provider-token", provider);
@@ -1563,11 +1563,42 @@ describe("Telclaude MCP ledger execute dependencies", () => {
 			code: "provider_approval_required",
 			reason: "sidecar rejected approval",
 			retryable: false,
-			record: expect.objectContaining({ ref: provider.ref, status: "prepared" }),
+			record: expect.objectContaining({ ref: provider.ref, status: "failed" }),
 		});
-		expect(harness.ledger.get(provider.ref)).toEqual(
-			expect.objectContaining({ ref: provider.ref, status: "prepared" }),
-		);
+	});
+
+	it("ends an ambiguous provider write as failed with an unknown result and never sends it again", async () => {
+		const harness = createLedgerHarness();
+		const provider = harness.ledger.prepare(providerPrepareInput());
+		harness.accept("provider-token", provider);
+		const providerProxy = vi.fn(async () => ({
+			status: "error" as const,
+			errorCode: "provider_timeout",
+			error: "provider request timed out",
+		}));
+		const bridge = createBridge(harness, {
+			providerProxy,
+			providerApprovalTokenIssuer: () => "sidecar-token",
+		});
+		const execute = () => bridge.tc_provider_execute_write({ actionRef: provider.ref });
+
+		const first = await execute();
+		expect(harness.ledger.get(provider.ref)?.status).toBe("failed");
+		expect(first).toMatchObject({
+			ok: false,
+			code: "provider_result_unknown",
+			retryable: false,
+			record: { status: "failed" },
+		});
+
+		harness.accept("second-provider-token", provider);
+		await expect(execute()).resolves.toMatchObject({
+			ok: false,
+			code: "effect_failed",
+			reason: expect.stringContaining("provider_result_unknown"),
+			retryable: false,
+		});
+		expect(providerProxy).toHaveBeenCalledTimes(1);
 	});
 });
 

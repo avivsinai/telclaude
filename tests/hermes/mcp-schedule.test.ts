@@ -309,15 +309,15 @@ describe("Telclaude live MCP schedule tools", () => {
 			schedule: { kind: "at", at: futureJerusalemMinute(120) },
 			prompt: "להביא מסמכים והפניה",
 		})) as { status: string; confirmationPrompt: string };
-		expect(updated.status).toBe("paused_confirmation");
+		expect(updated.status).toBe("scheduled");
 		expect(updated.confirmationPrompt).toContain("1. אישור");
-		const expectDisabledWakeUp = () => {
+		const expectActiveWakeUp = () => {
 			const jobs = listCronJobs({ includeDisabled: true });
 			expect(jobs).toHaveLength(1);
 			expect(jobs[0]).toMatchObject({
 				id: `household-reminder:${created.reminderId}`,
-				enabled: false,
-				nextRunAtMs: null,
+				enabled: true,
+				nextRunAtMs: expect.any(Number),
 				ownerId: null,
 				deliveryTarget: { kind: "origin" },
 				action: {
@@ -333,7 +333,7 @@ describe("Telclaude live MCP schedule tools", () => {
 			});
 			expect(JSON.stringify(jobs[0])).not.toMatch(/להביא|תזכורת:|body|chatId|channel|subject/);
 		};
-		expectDisabledWakeUp();
+		expectActiveWakeUp();
 		const updateProposal = getPendingHouseholdReminderProposal(context.authority, context.binding);
 		if (!updateProposal) throw new Error("test household update proposal missing");
 		expect(
@@ -347,9 +347,9 @@ describe("Telclaude live MCP schedule tools", () => {
 			...stamp,
 			jobId: created.reminderId,
 		})) as { status: string; confirmationPrompt: string };
-		expect(cancelled.status).toBe("paused_confirmation");
+		expect(cancelled.status).toBe("scheduled");
 		expect(cancelled.confirmationPrompt).toContain("לאשר את ביטול התזכורת");
-		expectDisabledWakeUp();
+		expectActiveWakeUp();
 	});
 
 	it("directly cancels an appointment-derived reminder for the exact household authority", async () => {

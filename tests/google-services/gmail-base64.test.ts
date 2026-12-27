@@ -42,7 +42,7 @@ describe("handleGmail download_attachment", () => {
 	it("normalizes base64url attachment data to standard base64", async () => {
 		// Mock googleapis to return base64url-encoded data
 		const base64urlData = "SGVsbG8td29ybGRfZGF0YQ"; // contains - and _ chars
-		vi.doMock("googleapis", () => ({
+		vi.doMock("../../src/google-services/google-apis.js", () => ({
 			google: {
 				auth: {
 					OAuth2: vi.fn().mockImplementation(function () {

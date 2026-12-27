@@ -571,15 +571,14 @@ export type TelclaudeMcpSideEffectLedger = {
 	/**
 	 * Terminally closes a claimed (`executing`) record as `failed` after a pre-side-effect
 	 * failure (recapture threw, drift detected) or an ambiguous commit failure. The
-	 * consumed approval is NOT reopened; the operator must re-prepare. Browser-write uses
-	 * this so an irreversible commit is never re-attempted on the same ref.
+	 * consumed approval is NOT reopened; the operator must re-prepare. Browser-write and
+	 * provider writes use this so an irreversible action is never re-attempted on the same ref.
 	 */
 	markFailed(ref: string, reason?: string): TelclaudeMcpSideEffectClaimResult;
 	/**
 	 * Reverts a claimed (`executing`) record back to `prepared` after a retryable
-	 * post-claim failure. Used only by provider/outbound, whose sidecar/delivery failures
-	 * are designed to leave the ref retryable. Browser-write never reverts — it fails
-	 * terminally via `markFailed`.
+	 * post-claim failure: an outbound delivery failure, or a provider write that was not
+	 * sent. Browser-write never reverts — it fails terminally via `markFailed`.
 	 */
 	releaseExecuting(ref: string): TelclaudeMcpSideEffectClaimResult;
 	markExecuted(ref: string, approvalId?: string): TelclaudeMcpSideEffectAuthorizeResult;

@@ -79,6 +79,50 @@ describe("WhatsApp inbound relay forwarding", () => {
 		expect(clientFailure).toHaveBeenCalledTimes(1);
 	});
 
+	it("retries a relay that is busy", async () => {
+		const fetchImpl = vi
+			.fn<Parameters<typeof fetch>, ReturnType<typeof fetch>>()
+			.mockResolvedValueOnce(new Response(null, { status: 429 }))
+			.mockResolvedValue(new Response(null, { status: 202 }));
+
+		const response = await forwardWhatsAppInboundWithRetry(
+			"http://telclaude:8790/v1/whatsapp/inbound",
+			{ method: "POST", body: "SIGNED_BODY" },
+			{ fetchImpl, timeoutMs: 1_000, baseDelayMs: 0, maxDelayMs: 0, jitter: 0 },
+		);
+
+		expect(response.status).toBe(202);
+	});
+
+	it("gives up when the relay would no longer accept the signature", async () => {
+		const controller = new AbortController();
+		let now = 0;
+		const fetchImpl = vi.fn<Parameters<typeof fetch>, ReturnType<typeof fetch>>();
+		fetchImpl.mockImplementation(async () => {
+			now += 100;
+			if (fetchImpl.mock.calls.length === 10) controller.abort();
+			throw new TypeError("fetch failed");
+		});
+
+		await expect(
+			forwardWhatsAppInboundWithRetry(
+				"http://telclaude:8790/v1/whatsapp/inbound",
+				{ method: "POST", body: "SIGNED_BODY" },
+				{
+					fetchImpl,
+					timeoutMs: 1_000,
+					signal: controller.signal,
+					baseDelayMs: 0,
+					maxDelayMs: 0,
+					jitter: 0,
+					deadlineMs: 300,
+					nowMs: () => now,
+				},
+			),
+		).rejects.toThrow("fetch failed");
+		expect(fetchImpl).toHaveBeenCalledTimes(3);
+	});
+
 	it("stops retrying when the bridge is shutting down", async () => {
 		const controller = new AbortController();
 		const fetchImpl = vi.fn<Parameters<typeof fetch>, ReturnType<typeof fetch>>();

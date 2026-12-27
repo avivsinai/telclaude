@@ -10,10 +10,12 @@ import {
 } from "../config/profiles.js";
 import { stripRuntimeOverlay } from "../config/runtime-overlay.js";
 import { executeCronAction } from "../cron/actions.js";
+import { sendCronFailureAlert } from "../cron/failure-alert.js";
 import { startCronScheduler } from "../cron/scheduler.js";
 import {
 	getCronCoverage,
 	getCronStatusSummary,
+	resetRunningCronJobs,
 	syncHouseholdMetricsDigestCron,
 } from "../cron/store.js";
 import { readEnv } from "../env.js";
@@ -53,6 +55,7 @@ import { createSideEffectHumanApprovalController } from "../hermes/mcp/side-effe
 import { createTelclaudeMcpSideEffectLedger } from "../hermes/mcp/side-effect-ledger.js";
 import { setHermesPrivateRuntimeMcpAuthorityActivation } from "../hermes/private-execute.js";
 import { createRelayConversationStore } from "../hermes/relay-conversation-store.js";
+import { hermesTurnQueue } from "../hermes/turn-queue.js";
 import { createHouseholdMetricsDigestExecutor } from "../household-metrics/digest.js";
 import { configureHouseholdMetrics } from "../household-metrics/store.js";
 import { resolveHouseholdReminderContext } from "../household-reminders/binding.js";
@@ -178,7 +181,7 @@ import { getServiceRevision, getServiceVersion } from "../system-metadata.js";
 import { sendAdminAlert } from "../telegram/admin-alert.js";
 import { type MonitorOptions, monitorTelegramProvider } from "../telegram/auto-reply.js";
 import { handlePrivateHeartbeat } from "../telegram/heartbeat.js";
-import { sendConfiguredHouseholdProviderApprovalNotificationCard } from "../telegram/side-effect-approval-notification.js";
+import { sendConfiguredSideEffectApprovalNotificationCard } from "../telegram/side-effect-approval-notification.js";
 import { CONFIG_DIR } from "../utils.js";
 import { isVaultAvailable, VaultClient } from "../vault-daemon/index.js";
 import { startWebhookServer } from "../webhooks/server.js";
@@ -489,7 +492,7 @@ export function registerRelayCommand(program: Command): void {
 							: "  tc_browse: enabled (broker wired; cookie-less — no session store key)",
 					);
 				}
-				// S3 interactive browser acts (tc_browse_act / _prepare / _execute). The
+				// S3 interactive browser acts (tc_browse_act_prepare / _execute). The
 				// executor drives the SAME hardened tc-browser endpoint as the read-only
 				// broker, but through a PERSISTENT context that survives the async approval
 				// (createBrowserActDriverFactory). The commitment secret is an HKDF subkey of
@@ -522,10 +525,10 @@ export function registerRelayCommand(program: Command): void {
 					: undefined;
 				const liveMcpBrowserWriteCommitter = liveMcpBrowserActExecutor?.committer();
 				if (liveMcpBrowserActSurface) {
-					console.log("  tc_browse_act: enabled (interactive write surface + committer wired)");
+					console.log("  tc_browse_act_*: enabled (interactive write surface + committer wired)");
 				} else if (liveMcpBrowserBrokerConfig && !liveMcpBrowserWriteApproverActorId) {
 					console.log(
-						"  tc_browse_act: disabled (TELCLAUDE_HERMES_BROWSER_WRITE_APPROVER_ACTOR_ID unset)",
+						"  tc_browse_act_*: disabled (TELCLAUDE_HERMES_BROWSER_WRITE_APPROVER_ACTOR_ID unset)",
 					);
 				}
 				const liveMcpAttachmentQuarantineStore = createAttachmentQuarantineStore({
@@ -964,12 +967,6 @@ export function registerRelayCommand(program: Command): void {
 							}
 						: {}),
 					createRelayClients: ({ ledger }) => {
-						if (liveMcpSideEffectApprovals) {
-							setTelclaudeLiveMcpSideEffectApprovalBinding({
-								ledger,
-								controller: liveMcpSideEffectApprovals.controller,
-							});
-						}
 						return createTelclaudeLiveMcpRelayClients({
 							ledger,
 							conversationStore: liveMcpConversationStore,
@@ -991,14 +988,7 @@ export function registerRelayCommand(program: Command): void {
 										requestTelclaudeLiveMcpSideEffectApproval(
 											liveMcpSideEffectApprovals.controller,
 											record,
-											async (approval) => {
-												await sendConfiguredHouseholdProviderApprovalNotificationCard({
-													chatId: approval.chatId,
-													nonce: approval.nonce,
-													service: approval.record.service,
-													action: approval.record.action,
-												});
-											},
+											sendConfiguredSideEffectApprovalNotificationCard,
 										)
 								: undefined,
 							...(mediaActionConfirmationStore &&
@@ -1034,6 +1024,13 @@ export function registerRelayCommand(program: Command): void {
 					admin: createTelclaudeLiveMcpProbeAdminStarter(liveMcpAdminConfig),
 				});
 				if (liveMcpRuntime.enabled && liveMcpRuntime.endpoint) {
+					if (liveMcpSideEffectApprovals && liveMcpRuntime.executeApprovedProviderWrite) {
+						setTelclaudeLiveMcpSideEffectApprovalBinding({
+							ledger: liveMcpLedger,
+							controller: liveMcpSideEffectApprovals.controller,
+							executeApprovedProviderWrite: liveMcpRuntime.executeApprovedProviderWrite,
+						});
+					}
 					setHermesPrivateRuntimeMcpAuthorityActivation({
 						activate: (input) => liveMcpRuntime.activateRuntimeAuthority(input),
 						revoke: (id, reason, nowMs) => liveMcpRuntime.revokeRuntimeAuthority(id, reason, nowMs),
@@ -1103,6 +1100,7 @@ export function registerRelayCommand(program: Command): void {
 								executeHouseholdReminder: householdReminderFireExecutor,
 								executeHouseholdMetricsDigest: householdMetricsDigestExecutor,
 							}),
+						notifyFailure: (job, reason) => sendCronFailureAlert(job, reason, cfg),
 					});
 					schedulerHandles.push(scheduler);
 
@@ -1112,6 +1110,7 @@ export function registerRelayCommand(program: Command): void {
 						`  Cron scheduler: enabled (${summary.enabledJobs}/${summary.totalJobs} jobs, poll ${cfg.cron.pollIntervalSeconds}s)`,
 					);
 				} else {
+					resetRunningCronJobs();
 					console.log("  Cron scheduler: disabled in config");
 				}
 
@@ -1317,6 +1316,7 @@ export function registerRelayCommand(program: Command): void {
 
 				const shutdown = async () => {
 					console.log("\nShutting down...");
+					hermesTurnQueue.close();
 					abortController.abort();
 
 					for (const scheduler of schedulerHandles) {

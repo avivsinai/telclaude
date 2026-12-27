@@ -11,7 +11,11 @@ import {
 	TELCLAUDE_MCP_AUTHORITY_PROFILE_HEADER,
 	TELCLAUDE_MCP_AUTHORITY_SESSION_KEY_HEADER,
 } from "../../src/hermes/mcp/authority-registry.js";
-import type { HermesRuntimeRequest } from "../../src/hermes/private-runtime.js";
+import {
+	executeHermesPrivateRuntime,
+	type HermesRuntimeRequest,
+} from "../../src/hermes/private-runtime.js";
+import { HermesSessionMap } from "../../src/hermes/session-map.js";
 
 describe("HermesApiRuntimeAdapter", () => {
 	it("starts a Hermes run and maps structured SSE events", async () => {
@@ -175,6 +179,52 @@ describe("HermesApiRuntimeAdapter", () => {
 		expect(serializedBody).not.toContain("endpoint-private");
 		expect(serializedBody).not.toContain("netns-private");
 		expect(serializedBody).not.toContain(TELCLAUDE_MCP_AUTHORITY_HEADER);
+	});
+
+	it("redacts secrets split over message deltas on the private-runtime text stream", async () => {
+		const filler = Array.from({ length: 40 }, (_, i) => (i * 7919 + 104_729).toString(36)).join("");
+		const armor = (edge: string) => `-----${edge} PRIVATE ${"KEY"}-----`;
+		const secrets: Array<[name: string, secret: string]> = [
+			["anthropic_api_key", `sk-ant-api03-${filler.slice(0, 95)}`],
+			["jwt", `eyJ${filler.slice(0, 40)}.eyJ${filler.slice(0, 120)}.${filler.slice(20, 63)}`],
+			["env_secret", `PASSWORD = ${filler.slice(0, 24)}`],
+			["ssh_private_key", `${armor("BEGIN")}\n${filler}\n${filler}\n${armor("END")}`],
+		];
+		const before = "Ordinary prose fills the overlap window of the redactor. ".repeat(3);
+		const after = `\nDone. ${"More ordinary prose follows the value. ".repeat(3)}`;
+
+		for (const [name, secret] of secrets) {
+			const text = `${before}${secret}${after}`;
+			for (const size of [4, 20, 80]) {
+				for (let offset = 1; offset <= size; offset++) {
+					const deltas = [text.slice(0, offset)];
+					for (let i = offset; i < text.length; i += size) deltas.push(text.slice(i, i + size));
+					const adapter = new HermesApiRuntimeAdapter({
+						baseUrl: "http://hermes.local",
+						apiKey: "api-key",
+						fetch: async (url) =>
+							url === "http://hermes.local/v1/runs"
+								? jsonResponse({ run_id: "run-1" }, 202)
+								: sseResponse([
+										...deltas.map((delta) => sse({ event: "message.delta", delta })),
+										sse({ event: "run.completed" }),
+									]),
+					});
+					const chunks = await collect(
+						executeHermesPrivateRuntime({
+							runtime: adapter,
+							sessions: new HermesSessionMap(),
+							request: { ...baseRequest(), mcpAuthority: false },
+						}),
+					);
+
+					const streamed = chunks.map((chunk) => (chunk.type === "text" ? chunk.content : ""));
+					const expected = `${before}[REDACTED:${name}]${after}`;
+					expect(streamed.join("")).toBe(expected);
+					expect(chunks.at(-1)).toMatchObject({ type: "done", result: { response: expected } });
+				}
+			}
+		}
 	});
 
 	it("redacts failed run-start responses", async () => {
@@ -382,6 +432,31 @@ describe("HermesApiRuntimeAdapter", () => {
 			},
 		]);
 		expect(calls.map((call) => call.url)).toContain("http://hermes.local/v1/runs/run-1/stop");
+	});
+
+	it("stops the Hermes run when its event stream breaks before the run ends", async () => {
+		const urls: string[] = [];
+		const adapter = new HermesApiRuntimeAdapter({
+			baseUrl: "http://hermes.local",
+			apiKey: "api-key",
+			fetch: async (url) => {
+				urls.push(url);
+				if (url.endsWith("/v1/runs")) return jsonResponse({ run_id: "run-1" }, 202);
+				if (url.endsWith("/events")) {
+					return streamingResponse([
+						() => {
+							throw new Error("connection reset");
+						},
+					]);
+				}
+				return jsonResponse({ stopped: true }, 200);
+			},
+		});
+
+		const events = await collect(adapter.run(baseRequest()));
+
+		expect(events.at(-1)).toMatchObject({ success: false, error: "connection reset" });
+		expect(urls).toContain("http://hermes.local/v1/runs/run-1/stop");
 	});
 
 	it("keeps concurrent runs isolated by run_id and session_id", async () => {

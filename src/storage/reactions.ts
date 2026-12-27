@@ -28,8 +28,8 @@ export type ReactionSummary = {
  * Call this after successfully sending a message.
  */
 export function recordBotMessage(chatId: number, messageId: number): void {
-	const db = getDb();
 	try {
+		const db = getDb();
 		db.prepare(
 			`INSERT OR REPLACE INTO bot_messages (chat_id, message_id, sent_at)
 			 VALUES (?, ?, ?)`,

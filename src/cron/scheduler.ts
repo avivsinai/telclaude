@@ -1,9 +1,14 @@
+import { TURN_WAIT_LIMIT_MS } from "../hermes/turn-queue.js";
 import { getChildLogger } from "../logging.js";
 import {
 	claimCronJobById,
 	claimDueCronJobs,
 	completeClaimedCronJob,
+	HERMES_TURN_ACTIONS,
+	listDueCronAlerts,
+	releaseCronClaim,
 	resetRunningCronJobs,
+	settleCronAlert,
 } from "./store.js";
 import type { CronActionResult, CronJob } from "./types.js";
 
@@ -26,15 +31,21 @@ export type CronExecutor = (job: CronJob, signal: AbortSignal) => Promise<CronAc
  */
 /** Grace period after abort signal before we forcefully reject (10s). */
 const ABORT_GRACE_MS = 10_000;
+const ALERT_RETRY_MS = 10 * 60_000;
+const ALERT_MAX_AGE_MS = 24 * 60 * 60_000;
 
 async function runWithTimeout(
 	executor: CronExecutor,
 	job: CronJob,
-	timeoutMs: number,
+	actionTimeoutMs: number,
 ): Promise<CronActionResult> {
-	if (timeoutMs <= 0) {
+	if (actionTimeoutMs <= 0) {
 		return executor(job, new AbortController().signal);
 	}
+	// A turn has its own time limit, which starts after the queue.
+	const timeoutMs = HERMES_TURN_ACTIONS.includes(job.action.kind)
+		? actionTimeoutMs + TURN_WAIT_LIMIT_MS
+		: actionTimeoutMs;
 
 	const controller = new AbortController();
 
@@ -79,6 +90,12 @@ async function executeClaimedJob(
 	const startedAtMs = Date.now();
 	try {
 		const result = await runWithTimeout(executor, job, timeoutMs);
+		if (result.runAtNextStart) {
+			// Without this, the next start would take the claim for a run that was interrupted.
+			releaseCronClaim(job.id);
+			logger.info({ jobId: job.id }, "cron job left for the next relay start");
+			return result;
+		}
 		completeClaimedCronJob({
 			job,
 			startedAtMs,
@@ -128,24 +145,62 @@ export function startCronScheduler(options: {
 	pollIntervalMs: number;
 	executor: CronExecutor;
 	timeoutMs: number;
+	/** Tells the owner about a failed or interrupted job. Must throw when nobody was told. */
+	notifyFailure: (job: CronJob, reason: string) => Promise<void>;
 	maxJobsPerTick?: number;
 }): CronScheduler {
 	const pollIntervalMs = Math.max(5_000, options.pollIntervalMs);
 	const maxJobsPerTick = Math.max(1, options.maxJobsPerTick ?? 10);
-	let running = false;
+	const createLane = (hermesTurns: boolean) => {
+		let running = false;
+		return async () => {
+			if (running) {
+				return;
+			}
+			running = true;
+			try {
+				// Claim one job at a time: after a restart, `running` must mean "was started".
+				for (let count = 0; count < maxJobsPerTick; count += 1) {
+					const [job] = claimDueCronJobs(Date.now(), 1, { hermesTurns });
+					if (!job) break;
+					const result = await executeClaimedJob(job, options.executor, options.timeoutMs);
+					if (result.runAtNextStart) break;
+				}
+			} finally {
+				running = false;
+			}
+		};
+	};
+	// A Hermes turn can wait long in the turn queue. Other jobs, such as reminders, do not wait
+	// for it.
+	const lanes = [createLane(true), createLane(false)];
+	const tick = () => {
+		for (const runLane of lanes) void runLane();
+	};
 
-	const tick = async () => {
-		if (running) {
+	let alerting = false;
+	const sendAlerts = async () => {
+		if (alerting) {
 			return;
 		}
-		running = true;
+		alerting = true;
 		try {
-			const dueJobs = claimDueCronJobs(Date.now(), maxJobsPerTick);
-			for (const job of dueJobs) {
-				await executeClaimedJob(job, options.executor, options.timeoutMs);
+			for (const alert of listDueCronAlerts(Date.now())) {
+				try {
+					await options.notifyFailure(alert.job, alert.reason);
+					settleCronAlert(alert, null);
+				} catch (err) {
+					const nowMs = Date.now();
+					const giveUp = nowMs - alert.raisedAtMs >= ALERT_MAX_AGE_MS;
+					logger.error(
+						{ jobId: alert.job.id, error: String(err), giveUp },
+						"cron failure alert was not delivered",
+					);
+					settleCronAlert(alert, giveUp ? null : nowMs + ALERT_RETRY_MS);
+				}
 			}
 		} finally {
-			running = false;
+			alerting = false;
 		}
 	};
 
@@ -155,11 +210,13 @@ export function startCronScheduler(options: {
 	}
 
 	const timer = setInterval(() => {
-		void tick();
+		tick();
+		void sendAlerts();
 	}, pollIntervalMs);
 	timer.unref();
 
-	void tick();
+	tick();
+	void sendAlerts();
 
 	return {
 		stop: () => {

@@ -58,7 +58,7 @@ export type MemoryRpcResult<T> =
 const MAX_UPDATES_PER_REQUEST = 5;
 const MAX_ID_LENGTH = 128;
 const MAX_CHAT_ID_LENGTH = 64;
-const MAX_QUERY_LIMIT = 500;
+export const MAX_QUERY_LIMIT = 500;
 const DEFAULT_QUERY_LIMIT = 200;
 const HOUR_MS = 60 * 60 * 1000;
 

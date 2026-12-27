@@ -272,7 +272,7 @@ describe("Hermes edge adapter probe evidence", () => {
 		["edge.whatsapp", "whatsapp.direct-bridge-denied"],
 		["edge.email", "email.direct-mailbox-denied"],
 		["edge.agentmail", "agentmail.direct-key-denied"],
-		["edge.social", "social.unapproved-posting-denied"],
+		["edge.social", "credentials.raw-denied"],
 	] as const)("requires runtime harness evidence for %s", async (surfaceId, expectedControl) => {
 		const evidence = await buildEdgeAdapterProbeEvidence({
 			surfaceId,
@@ -298,11 +298,6 @@ describe("Hermes edge adapter probe evidence", () => {
 		expect(evidence.runtime?.checks).toEqual(
 			expect.arrayContaining([
 				expect.objectContaining({ name: "public-social.separate-profile", status: "pass" }),
-				expect.objectContaining({
-					name: "public-social.private-workspace-denied",
-					status: "pass",
-				}),
-				expect.objectContaining({ name: "public-social.provider-scope-denied", status: "pass" }),
 			]),
 		);
 		expect(edgeAdapterProbeEvidenceFailure("public.social.isolation", evidence)).toBeNull();

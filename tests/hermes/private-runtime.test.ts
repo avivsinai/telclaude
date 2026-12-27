@@ -95,10 +95,11 @@ describe("Hermes private runtime seam", () => {
 		);
 
 		expect(chunks).toEqual([
-			{ type: "text", content: "hello " },
+			{ type: "text", content: "" },
 			{ type: "tool_use", toolName: "tc_memory_search", input: { query: "family" } },
 			{ type: "tool_result", toolName: "tc_memory_search", output: { count: 0 } },
-			{ type: "text", content: "world" },
+			{ type: "text", content: "" },
+			{ type: "text", content: "hello world" },
 			{
 				type: "done",
 				result: {
@@ -144,7 +145,7 @@ describe("Hermes private runtime seam", () => {
 
 		expect(JSON.stringify(chunks)).not.toContain(token);
 		expect(chunks).toEqual([
-			{ type: "text", content: "hello [REDACTED:telegram_bot_token]" },
+			{ type: "text", content: "" },
 			{
 				type: "tool_use",
 				toolName: "tc_provider",
@@ -155,6 +156,7 @@ describe("Hermes private runtime seam", () => {
 				toolName: "tc_provider",
 				output: { response: "done [REDACTED:telegram_bot_token]" },
 			},
+			{ type: "text", content: "hello [REDACTED:telegram_bot_token]" },
 			{
 				type: "done",
 				result: {
@@ -605,6 +607,36 @@ describe("Hermes private runtime seam", () => {
 		expect(resumedSessionId).toBe("hermes-session-1");
 		expect(sessions.clearSessionKey("tg:123")).toBe(1);
 		expect(sessions.get("tg:123", "ops")).toBeNull();
+	});
+
+	it("sends the caller's session id after a failed first turn", async () => {
+		const sessions = new HermesSessionMap();
+		const sent: string[] = [];
+		const runtime: HermesRuntimeAdapter = {
+			run: async function* (request) {
+				const hermesSessionId = request.resumeHermesSessionId ?? request.telclaudeSessionId;
+				sent.push(hermesSessionId);
+				yield { type: "session", hermesSessionId };
+				yield { type: "done", response: "", success: sent.length > 1 };
+			},
+		};
+
+		// A failed first turn is not saved, so the next turn is new again, with its own id.
+		for (const [telclaudeSessionId, isNewSession] of [
+			["session-a", true],
+			["session-b", true],
+			["session-b", false],
+		] as const) {
+			await collect(
+				executeHermesPrivateRuntime({
+					runtime,
+					sessions,
+					request: baseRequest({ telclaudeSessionId, isNewSession }),
+				}),
+			);
+		}
+
+		expect(sent).toEqual(["session-a", "session-b", "session-b"]);
 	});
 
 	it("reports runtime failures as a failed done chunk", async () => {

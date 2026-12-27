@@ -264,6 +264,15 @@ function initializeSchema(database: Database.Database): void {
 		);
 		CREATE INDEX IF NOT EXISTS idx_bot_messages_chat ON bot_messages(chat_id, sent_at DESC);
 
+		-- Telegram turns that run now; rows left at start-up were interrupted (no message text)
+		CREATE TABLE IF NOT EXISTS chat_turns (
+			chat_id INTEGER NOT NULL,
+			message_id TEXT NOT NULL,
+			placeholder_id INTEGER,
+			started_at INTEGER NOT NULL,
+			PRIMARY KEY (chat_id, message_id)
+		);
+
 		-- Message reactions (emoji reactions on bot messages)
 		CREATE TABLE IF NOT EXISTS message_reactions (
 			chat_id INTEGER NOT NULL,
@@ -640,6 +649,20 @@ function initializeSchema(database: Database.Database): void {
 			 WHERE confirmation_id = OLD.owner_ref AND status = 'pending';
 		END;
 
+		CREATE TRIGGER IF NOT EXISTS expire_household_reminder_proposal_with_lease
+		AFTER DELETE ON household_interactive_choice_leases
+		WHEN OLD.owner_kind = 'reminder'
+		BEGIN
+			UPDATE household_reminders
+			 SET status = 'cancelled', updated_at_ms = OLD.expires_at_ms
+			 WHERE status = 'pending_confirmation' AND (id, revision) IN (
+			  SELECT reminder_id, base_revision FROM household_reminder_proposals
+			   WHERE ref = OLD.owner_ref AND action = 'create' AND status = 'pending');
+			UPDATE household_reminder_proposals
+			 SET status = 'expired', resolved_at_ms = expires_at_ms
+			 WHERE ref = OLD.owner_ref AND status = 'pending';
+		END;
+
 		CREATE TABLE IF NOT EXISTS household_reminder_interception_receipts (
 			receipt_id TEXT PRIMARY KEY,
 			event_id_hash TEXT NOT NULL,
@@ -881,24 +904,13 @@ function initializeSchema(database: Database.Database): void {
 		CREATE INDEX IF NOT EXISTS idx_curator_items_kind ON curator_items(kind, status);
 		CREATE INDEX IF NOT EXISTS idx_curator_items_source ON curator_items(source, status);
 
-		-- Skill invocation telemetry (metadata only; no args, outputs, or skill bodies)
-		CREATE TABLE IF NOT EXISTS skill_invocations (
-			id INTEGER PRIMARY KEY AUTOINCREMENT,
-			session_key TEXT NOT NULL,
-			turn_index INTEGER,
-			skill_name TEXT NOT NULL,
-			decision TEXT NOT NULL CHECK(decision IN ('allow', 'deny')),
-			deny_reason TEXT,
-			source TEXT NOT NULL CHECK(source IN ('telegram', 'social')),
-			service_id TEXT,
-			duration_ms INTEGER,
-			result_status TEXT CHECK(result_status IN ('success', 'error', 'unknown') OR result_status IS NULL),
-			created_at INTEGER NOT NULL
+		-- Social notifications that were answered or ignored (ids only)
+		CREATE TABLE IF NOT EXISTS social_handled_notifications (
+			service_id TEXT NOT NULL,
+			notification_id TEXT NOT NULL,
+			last_seen_at INTEGER NOT NULL,
+			PRIMARY KEY (service_id, notification_id)
 		);
-		CREATE INDEX IF NOT EXISTS idx_skill_invocations_session_created
-			ON skill_invocations(session_key, created_at);
-		CREATE INDEX IF NOT EXISTS idx_skill_invocations_skill_source_created
-			ON skill_invocations(skill_name, source, created_at);
 
 		-- Signed inbound webhooks (definitions only; HMAC secrets live in vault/secrets storage)
 		CREATE TABLE IF NOT EXISTS webhooks (
@@ -1011,6 +1023,24 @@ function initializeSchema(database: Database.Database): void {
 	);
 	ensureColumn(
 		database,
+		"cron_jobs",
+		"alert_due_at",
+		"ALTER TABLE cron_jobs ADD COLUMN alert_due_at INTEGER",
+	);
+	ensureColumn(
+		database,
+		"cron_jobs",
+		"alert_raised_at",
+		"ALTER TABLE cron_jobs ADD COLUMN alert_raised_at INTEGER",
+	);
+	ensureColumn(
+		database,
+		"cron_jobs",
+		"alert_reason",
+		"ALTER TABLE cron_jobs ADD COLUMN alert_reason TEXT",
+	);
+	ensureColumn(
+		database,
 		"hermes_relay_conversations",
 		"human_pairing_provenance",
 		"ALTER TABLE hermes_relay_conversations ADD COLUMN human_pairing_provenance INTEGER NOT NULL DEFAULT 0 CHECK(human_pairing_provenance IN (0,1))",
@@ -1041,6 +1071,7 @@ function initializeSchema(database: Database.Database): void {
 		"ALTER TABLE plan_approvals ADD COLUMN turn_conversation_ref TEXT",
 	);
 	ensureHouseholdReminderColumns(database);
+	releasePausedHouseholdReminders(database);
 	ensureMediaActionConfirmationColumns(database);
 	ensureMemoryEntriesColumns(database);
 	migrateDefaultTelegramMemorySource(database);
@@ -1072,6 +1103,65 @@ function ensureMediaActionConfirmationColumns(database: Database.Database): void
 			ON household_media_action_confirmations(fresh_turn_ref)
 			WHERE fresh_turn_ref IS NOT NULL;
 	`);
+}
+
+/**
+ * An earlier version paused a reminder while a change or cancel question was
+ * open, and never resumed it when nobody answered. Resume those reminders. One
+ * whose time passed while it was paused is not sent late: it becomes a failure
+ * that the owner is told about.
+ */
+function releasePausedHouseholdReminders(database: Database.Database): void {
+	const nowMs = Date.now();
+	database.transaction(() => {
+		database
+			.prepare(
+				`UPDATE cron_jobs
+				 SET enabled = schedule_at > @nowMs,
+				     next_run_at = CASE WHEN schedule_at > @nowMs THEN schedule_at END,
+				     last_status = CASE WHEN schedule_at > @nowMs THEN last_status ELSE 'error' END,
+				     last_error = CASE WHEN schedule_at > @nowMs THEN last_error
+				      ELSE @missedReason END,
+				     alert_due_at = CASE WHEN schedule_at > @nowMs THEN alert_due_at ELSE @nowMs END,
+				     alert_raised_at = CASE WHEN schedule_at > @nowMs THEN alert_raised_at ELSE @nowMs END,
+				     alert_reason = CASE WHEN schedule_at > @nowMs THEN alert_reason ELSE @missedReason END,
+				     updated_at = @nowMs
+				 WHERE action_kind = 'household-reminder' AND EXISTS (
+				  SELECT 1 FROM household_reminders reminder
+				   WHERE reminder.id = cron_jobs.action_reminder_id
+				     AND reminder.revision = cron_jobs.action_reminder_revision
+				     AND reminder.status = 'paused_confirmation')`,
+			)
+			.run({
+				nowMs,
+				missedReason: "reminder time passed while it was paused by an unanswered question",
+			});
+		database
+			.prepare(
+				`UPDATE household_reminders
+				 SET status = CASE WHEN resolved_at_ms > @nowMs THEN 'scheduled' ELSE 'failed_terminal' END,
+				     updated_at_ms = @nowMs
+				 WHERE status = 'paused_confirmation'`,
+			)
+			.run({ nowMs });
+		// A question whose lease another question already took can never be answered.
+		const orphaned = `status = 'pending' AND ref NOT IN (
+			SELECT owner_ref FROM household_interactive_choice_leases WHERE owner_kind = 'reminder')`;
+		database
+			.prepare(
+				`UPDATE household_reminders SET status = 'cancelled', updated_at_ms = @nowMs
+				 WHERE status = 'pending_confirmation' AND (id, revision) IN (
+				  SELECT reminder_id, base_revision FROM household_reminder_proposals
+				   WHERE action = 'create' AND ${orphaned})`,
+			)
+			.run({ nowMs });
+		database
+			.prepare(
+				`UPDATE household_reminder_proposals SET status = 'expired', resolved_at_ms = @nowMs
+				 WHERE ${orphaned}`,
+			)
+			.run({ nowMs });
+	})();
 }
 
 function ensureHouseholdReminderColumns(database: Database.Database): void {
@@ -1316,14 +1406,14 @@ function ensureApprovalsColumns(database: Database.Database): void {
 }
 
 /**
- * Clean up expired entries from all tables.
+ * Clean up expired entries from all tables except rate_limits: RateLimiter.cleanup()
+ * owns that table because day counters must outlive hour counters.
  * Call periodically to prevent database bloat.
  */
 export function cleanupExpired(): {
 	approvals: number;
 	planApprovals: number;
 	linkCodes: number;
-	rateLimits: number;
 	totpSessions: number;
 	adminClaims: number;
 	pendingTotpMessages: number;
@@ -1336,16 +1426,13 @@ export function cleanupExpired(): {
 	pairingLockouts: number;
 	backgroundJobs: number;
 	approvalAllowlist: number;
-	skillInvocations: number;
 	webhookHits: number;
 	webhookDeliveries: number;
 } {
 	const database = getDb();
 	const now = Date.now();
-	const oneHourAgo = now - 3600 * 1000;
 	const oneDayAgo = now - 24 * 3600 * 1000;
 	const thirtyDaysAgo = now - 30 * 24 * 3600 * 1000;
-	const oneYearAgo = now - 365 * 24 * 3600 * 1000;
 
 	const run = database.transaction(() => {
 		const approvalsResult = database.prepare("DELETE FROM approvals WHERE expires_at < ?").run(now);
@@ -1355,9 +1442,6 @@ export function cleanupExpired(): {
 		const linkCodesResult = database
 			.prepare("DELETE FROM pending_link_codes WHERE expires_at < ?")
 			.run(now);
-		const rateLimitsResult = database
-			.prepare("DELETE FROM rate_limits WHERE window_start < ?")
-			.run(oneHourAgo);
 		const totpSessionsResult = database
 			.prepare("DELETE FROM totp_sessions WHERE expires_at < ?")
 			.run(now);
@@ -1424,9 +1508,6 @@ export function cleanupExpired(): {
 		const webhookHitsResult = database
 			.prepare("DELETE FROM webhook_hits WHERE created_at < ?")
 			.run(thirtyDaysAgo);
-		const skillInvocationsResult = database
-			.prepare("DELETE FROM skill_invocations WHERE created_at < ?")
-			.run(oneYearAgo);
 
 		// W1 graduated approval allowlist:
 		//   - delete anything past its expiry
@@ -1451,7 +1532,6 @@ export function cleanupExpired(): {
 			approvals: approvalsResult.changes,
 			planApprovals: planApprovalsResult.changes,
 			linkCodes: linkCodesResult.changes,
-			rateLimits: rateLimitsResult.changes,
 			totpSessions: totpSessionsResult.changes,
 			adminClaims: adminClaimsResult.changes,
 			pendingTotpMessages: pendingTotpResult.changes,
@@ -1467,7 +1547,6 @@ export function cleanupExpired(): {
 				allowlistExpiredResult.changes +
 				allowlistStaleOnceResult.changes +
 				allowlistStaleAlwaysResult.changes,
-			skillInvocations: skillInvocationsResult.changes,
 			webhookHits: webhookHitsResult.changes,
 			webhookDeliveries: webhookDeliveriesResult.changes,
 		};

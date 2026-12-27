@@ -71,7 +71,6 @@ export type TelclaudeMcpProviderPrepareWriteRequest = TelclaudeMcpAuthorityStamp
 	service: string;
 	action: string;
 	params: Record<string, unknown>;
-	idempotencyKey?: string;
 };
 
 export type TelclaudeMcpProviderExecuteWriteRequest = TelclaudeMcpAuthorityStamp & {
@@ -137,22 +136,8 @@ export type TelclaudeMcpBrowserActVerb =
 	"click" | "fill" | "selectOption" | "press" | "goto" | "type";
 
 /**
- * Legacy inline browser-act request shape. The runtime names only the typed
- * action + the entry url; the relay server-stamps authority and resolves the
- * session/host/origin scope just like tc_browse. Production now refuses inline
- * mutation and requires prepare/approval/execute for every interaction.
- */
-export type TelclaudeMcpBrowserActRequest = TelclaudeMcpAuthorityStamp & {
-	url: string;
-	verb: TelclaudeMcpBrowserActVerb;
-	target?: string;
-	submittedValues?: unknown;
-	timeoutMs?: number;
-};
-
-/**
- * Stage an interactive browser act for human approval WITHOUT firing it. Same
- * server-stamped authority + relay session resolution as the legacy inline act.
+ * Stage an interactive browser act for human approval WITHOUT firing it. The relay
+ * server-stamps authority and resolves the session/host/origin scope like tc_browse.
  * Returns only an opaque actionRef + a
  * redacted display summary — never the raw target/values or any token.
  */
@@ -246,7 +231,6 @@ export type TelclaudeMcpBridgeDependencies = {
 	webFetch(request: TelclaudeMcpWebFetchRequest): Promise<unknown>;
 	webSearch(request: TelclaudeMcpWebSearchRequest): Promise<unknown>;
 	browse(request: TelclaudeMcpBrowseRequest): Promise<unknown>;
-	browseAct(request: TelclaudeMcpBrowserActRequest): Promise<unknown>;
 	browseActPrepare(request: TelclaudeMcpBrowserActPrepareRequest): Promise<unknown>;
 	browseActExecute(request: TelclaudeMcpBrowserActExecuteRequest): Promise<unknown>;
 	imageGenerate(request: TelclaudeMcpImageGenerateRequest): Promise<unknown>;
@@ -276,7 +260,6 @@ export type TelclaudeMcpBridge = {
 	tc_web_fetch(input: unknown): Promise<unknown>;
 	tc_web_search(input: unknown): Promise<unknown>;
 	tc_browse(input: unknown): Promise<unknown>;
-	tc_browse_act(input: unknown): Promise<unknown>;
 	tc_browse_act_prepare(input: unknown): Promise<unknown>;
 	tc_browse_act_execute(input: unknown): Promise<unknown>;
 	tc_image_generate(input: unknown): Promise<unknown>;
@@ -313,7 +296,6 @@ const ProviderPrepareWriteInputSchema = z
 		service: NonEmptyString,
 		action: NonEmptyString,
 		params: JsonObjectSchema.optional(),
-		idempotencyKey: NonEmptyString.max(128).optional(),
 	})
 	.strip();
 
@@ -416,18 +398,6 @@ const BrowseInputSchema = z
 const BrowserActVerbSchema = z.enum(["click", "fill", "selectOption", "press", "goto", "type"]);
 const BrowserActTargetSchema = NonEmptyString.max(2048);
 
-const BrowserActInputSchema = z
-	.object({
-		url: z.url({ protocol: /^https?$/ }).max(2048),
-		verb: BrowserActVerbSchema,
-		target: BrowserActTargetSchema.optional(),
-		// Any JSON value the relay evidence layer normalizes/validates; never an
-		// authority field (the live server strips those before we get here).
-		submittedValues: z.unknown().optional(),
-		timeoutMs: z.number().int().min(1_000).max(120_000).optional(),
-	})
-	.strip();
-
 // `forceConfirm` is RELAY-set + escalate-only and is intentionally NOT part of
 // the runtime-facing input: the contained runtime may never escalate (or suppress)
 // its own confirmation. `.strip()` drops any runtime-supplied forceConfirm
@@ -438,6 +408,8 @@ const BrowserActPrepareInputSchema = z
 		url: z.url({ protocol: /^https?$/ }).max(2048),
 		verb: BrowserActVerbSchema,
 		target: BrowserActTargetSchema.optional(),
+		// Any JSON value the relay evidence layer normalizes/validates; never an
+		// authority field (the live server strips those before we get here).
 		submittedValues: z.unknown().optional(),
 		timeoutMs: z.number().int().min(1_000).max(120_000).optional(),
 	})
@@ -629,7 +601,6 @@ export function createTelclaudeMcpBridge(
 			return dependencies.providerPrepareWrite({
 				...stamp,
 				...operation,
-				...(parsed.idempotencyKey ? { idempotencyKey: parsed.idempotencyKey } : {}),
 			});
 		},
 
@@ -753,25 +724,6 @@ export function createTelclaudeMcpBridge(
 				...stamp,
 				url: parsed.url,
 				...(parsed.maxChars !== undefined ? { maxChars: parsed.maxChars } : {}),
-				...(parsed.timeoutMs !== undefined ? { timeoutMs: parsed.timeoutMs } : {}),
-			});
-		},
-
-		async tc_browse_act(input) {
-			assertNoClientTurnAuthority(input);
-			assertCapabilityScope(
-				normalizedAuthority,
-				TELCLAUDE_MCP_TOOL_CAPABILITY_SCOPES.tc_browse_act,
-			);
-			const parsed = BrowserActInputSchema.parse(input);
-			return dependencies.browseAct({
-				...stamp,
-				url: parsed.url,
-				verb: parsed.verb,
-				...(parsed.target !== undefined ? { target: parsed.target } : {}),
-				...(parsed.submittedValues !== undefined
-					? { submittedValues: parsed.submittedValues }
-					: {}),
 				...(parsed.timeoutMs !== undefined ? { timeoutMs: parsed.timeoutMs } : {}),
 			});
 		},

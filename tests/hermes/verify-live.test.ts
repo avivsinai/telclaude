@@ -328,12 +328,15 @@ function fakeRuntime(
 	};
 }
 
-function successfulTurnEvents(toolNames: readonly string[]): HermesRuntimeEvent[] {
+function successfulTurnEvents(
+	toolNames: readonly string[],
+	toolOutput: unknown = { ok: true },
+): HermesRuntimeEvent[] {
 	return [
 		{ type: "session", hermesSessionId: "hermes-session-1" },
 		...toolNames.flatMap((toolName): HermesRuntimeEvent[] => [
 			{ type: "tool_use", toolName, input: {} },
-			{ type: "tool_result", toolName, output: { ok: true } },
+			{ type: "tool_result", toolName, output: toolOutput },
 		]),
 		{ type: "text_delta", text: HERMES_VERIFY_LIVE_SENTINEL },
 		{
@@ -463,6 +466,28 @@ describe("runHermesVerifyLiveTurnChecks", () => {
 		});
 		expect(statuses(withProvider)["runtime.provider_read"]).toBe("pass");
 		expect(openInputs[0]).toMatchObject({ providerScopes: ["google"] });
+	});
+
+	it("fails the tool checks when the canary tool calls return an error", async () => {
+		const checks = await runHermesVerifyLiveTurnChecks({
+			runtime: fakeRuntime(() =>
+				successfulTurnEvents(["tc_memory_search", "tc_provider_read"], {
+					duration: 0.1,
+					error: true,
+				}),
+			),
+			timeoutMs: 5_000,
+			providerCanary: { providerId: "google", service: "calendar", action: "list_events" },
+			canaryWindow: fakeCanaryWindow().client,
+		});
+		expect(statuses(checks)).toMatchObject({
+			"runtime.turn_completes": "pass",
+			"runtime.mcp_tool_invoked": "fail",
+			"runtime.provider_read": "fail",
+		});
+		const providerRead = checks.find((check) => check.id === "runtime.provider_read");
+		expect(providerRead?.detail).toContain("returned an error");
+		expect(providerRead?.detail).toContain("login may have expired");
 	});
 
 	it("includes the provider step in the canary prompt only when configured", () => {

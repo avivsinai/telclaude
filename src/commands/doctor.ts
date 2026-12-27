@@ -83,7 +83,7 @@ export async function runDoctor(cwd: string = process.cwd()): Promise<DoctorRepo
 			status: "fail",
 			summary: "config failed to parse",
 			detail: err instanceof Error ? err.message : String(err),
-			remediation: "telclaude onboard",
+			remediation: "correct the file that the error names, then run: telclaude doctor",
 		});
 		return buildReport(checks);
 	}
@@ -216,7 +216,7 @@ export function registerDoctorCommand(program: Command): void {
 					process.exitCode = exitCodeFromReport(report);
 				} catch (err) {
 					logger.error({ error: String(err) }, "doctor command failed");
-					console.error(`Error: ${err}`);
+					console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
 					process.exit(1);
 				}
 			},

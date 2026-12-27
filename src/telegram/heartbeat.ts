@@ -38,7 +38,7 @@ export type PrivateHeartbeatResult = {
 };
 
 /**
- * Run a private heartbeat for the Telegram persona.
+ * Run a private heartbeat for the Telegram persona. Throws when Hermes does not complete the turn.
  */
 export async function handlePrivateHeartbeat(
 	config: TelclaudeConfig,
@@ -81,71 +81,65 @@ export async function handlePrivateHeartbeat(
 		hermesProviderContext ? `\n\n${hermesProviderContext.systemPromptAppend}` : "",
 	].join("\n");
 
-	try {
-		const stream = executeHermesQuery(prompt, {
-			cwd: process.cwd(),
-			tier: "WRITE_LOCAL",
-			poolKey: POOL_KEY,
-			telclaudeSessionId: POOL_KEY,
-			profileId: "default",
-			userId: USER_ID,
-			enableSkills: true,
-			timeoutMs: PRIVATE_HEARTBEAT_TIMEOUT_MS,
-			compiledMemoryMd: memoryBundle.compiledMemoryMd,
-			mcpAuthority: {
-				providerScopes: hermesProviderContext.providerScopes,
-				...(hermesProviderContext.capabilityScopes.length
-					? { capabilityScopes: hermesProviderContext.capabilityScopes }
-					: {}),
-				...(hermesProviderContext.outboundChannels.length
-					? { outboundChannels: hermesProviderContext.outboundChannels }
-					: {}),
-			},
-		});
+	const stream = executeHermesQuery(prompt, {
+		cwd: process.cwd(),
+		tier: "WRITE_LOCAL",
+		poolKey: POOL_KEY,
+		telclaudeSessionId: POOL_KEY,
+		profileId: "default",
+		userId: USER_ID,
+		enableSkills: true,
+		timeoutMs: PRIVATE_HEARTBEAT_TIMEOUT_MS,
+		compiledMemoryMd: memoryBundle.compiledMemoryMd,
+		mcpAuthority: {
+			providerScopes: hermesProviderContext.providerScopes,
+			...(hermesProviderContext.capabilityScopes.length
+				? { capabilityScopes: hermesProviderContext.capabilityScopes }
+				: {}),
+			...(hermesProviderContext.outboundChannels.length
+				? { outboundChannels: hermesProviderContext.outboundChannels }
+				: {}),
+		},
+	});
 
-		let responseText = "";
-		for await (const chunk of stream as AsyncGenerator<StreamChunk, void, unknown>) {
-			if (chunk.type === "text") {
-				responseText += chunk.content;
-			} else if (chunk.type === "done") {
-				if (!chunk.result.success) {
-					logger.warn({ error: chunk.result.error }, "private heartbeat query failed");
-					return { acted: false, summary: "" };
-				}
-				if (chunk.result.response) {
-					responseText = chunk.result.response;
-				}
+	let responseText = "";
+	for await (const chunk of stream as AsyncGenerator<StreamChunk, void, unknown>) {
+		if (chunk.type === "text") {
+			responseText += chunk.content;
+		} else if (chunk.type === "done") {
+			if (!chunk.result.success) {
+				throw new Error(chunk.result.error ?? "Hermes did not complete the turn");
+			}
+			if (chunk.result.response) {
+				responseText = chunk.result.response;
 			}
 		}
+	}
 
-		const trimmed = responseText.trim();
+	const trimmed = responseText.trim();
 
-		if (!trimmed || trimmed === "[IDLE]" || trimmed.toUpperCase().includes("[IDLE]")) {
-			logger.debug("private heartbeat: idle");
-			return { acted: false, summary: "" };
-		}
-
-		// Keep first paragraph — notification sanitizer enforces the final length limit.
-		const summaryLine = trimmed.split(/\n\n/)[0];
-		logger.info({ summary: summaryLine }, "private heartbeat completed with activity");
-
-		// Send notification if configured
-		const notifyOnActivity = config.telegram?.heartbeat?.notifyOnActivity !== false;
-		if (notifyOnActivity) {
-			try {
-				await sendAdminAlert({
-					level: "info",
-					title: "private heartbeat",
-					message: sanitizeNotificationText(summaryLine),
-				});
-			} catch (err) {
-				logger.debug({ error: String(err) }, "private heartbeat notification failed");
-			}
-		}
-
-		return { acted: true, summary: summaryLine };
-	} catch (err) {
-		logger.error({ error: String(err) }, "private heartbeat failed");
+	if (!trimmed || trimmed === "[IDLE]" || trimmed.toUpperCase().includes("[IDLE]")) {
+		logger.debug("private heartbeat: idle");
 		return { acted: false, summary: "" };
 	}
+
+	// Keep first paragraph — notification sanitizer enforces the final length limit.
+	const summaryLine = trimmed.split(/\n\n/)[0];
+	logger.info({ summary: summaryLine }, "private heartbeat completed with activity");
+
+	// Send notification if configured
+	const notifyOnActivity = config.telegram?.heartbeat?.notifyOnActivity !== false;
+	if (notifyOnActivity) {
+		try {
+			await sendAdminAlert({
+				level: "info",
+				title: "private heartbeat",
+				message: sanitizeNotificationText(summaryLine),
+			});
+		} catch (err) {
+			logger.debug({ error: String(err) }, "private heartbeat notification failed");
+		}
+	}
+
+	return { acted: true, summary: summaryLine };
 }

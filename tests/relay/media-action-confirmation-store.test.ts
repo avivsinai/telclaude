@@ -273,6 +273,7 @@ describe("media action confirmation store", () => {
 		expect(metrics.collectHouseholdMetricRollups()).toEqual([
 			{ bindingKey: "parent-a", metricKind: "confirmation_expired", count: 1 },
 			{ bindingKey: "parent-a", metricKind: "confirmation_shown", count: 1 },
+			{ bindingKey: "parent-a", metricKind: "proposal_expired", count: 1 },
 		]);
 	});
 

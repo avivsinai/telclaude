@@ -180,6 +180,19 @@ describe("household activation preflight", () => {
 		expect(output).not.toContain("sha256:");
 	});
 
+	it("does not pass the media check, because household media is not connected", async () => {
+		const result = await runHouseholdPreflight(householdConfig("parentA_media"), {
+			env: VALID_ENV,
+			checkProviderHealth: async () => HEALTHY_PROVIDER,
+			probeBridgeHealth: async () => CONNECTED_BRIDGE,
+		});
+
+		expect(check(result, "household.media")).toMatchObject({
+			status: "warn",
+			summary: expect.stringContaining("not connected"),
+		});
+	});
+
 	it("fails bindings and consent when no household principal is enrolled", async () => {
 		const config = householdConfig("shadow", 0);
 		const result = await runHouseholdPreflight(config, {

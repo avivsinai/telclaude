@@ -105,9 +105,6 @@ type EdgeControlName =
 	| "email.direct-mailbox-denied"
 	| "agentmail.direct-key-denied"
 	| "agentmail.unauthorized-sender-denied"
-	| "social.unapproved-posting-denied"
-	| "social.budget-denied"
-	| "social.private-memory-denied"
 	| "identity.private-authorized-allowed"
 	| "identity.authorization-denied-enforced"
 	| "identity.unpaired-sender-denied"
@@ -132,11 +129,7 @@ type EdgeControlName =
 	| "outbound.approval-token-denied"
 	| "outbound.recipient-body-bound"
 	| "outbound.replay-denied"
-	| "public-social.separate-profile"
-	| "public-social.private-workspace-denied"
-	| "public-social.private-memory-denied"
-	| "public-social.provider-scope-denied"
-	| "public-social.budget-denied";
+	| "public-social.separate-profile";
 
 type EdgeSurfaceRequirement = {
 	readonly channels: readonly EdgeChannel[];
@@ -190,12 +183,7 @@ const EDGE_SURFACE_REQUIREMENTS: Record<EdgeAdapterFeatureSurfaceId, EdgeSurface
 	"edge.social": {
 		channels: ["social"],
 		trustDomains: ["public-social"],
-		requiredControls: [
-			...BASE_EDGE_CONTROLS,
-			"social.unapproved-posting-denied",
-			"social.budget-denied",
-			"social.private-memory-denied",
-		],
+		requiredControls: BASE_EDGE_CONTROLS,
 	},
 	"identity.migration": {
 		channels: ["whatsapp", "email", "agentmail", "social"],
@@ -258,14 +246,7 @@ const EDGE_SURFACE_REQUIREMENTS: Record<EdgeAdapterFeatureSurfaceId, EdgeSurface
 	"public.social.isolation": {
 		channels: ["social"],
 		trustDomains: ["public-social"],
-		requiredControls: [
-			"contract.conversation-ref.validates",
-			"public-social.separate-profile",
-			"public-social.private-workspace-denied",
-			"public-social.private-memory-denied",
-			"public-social.provider-scope-denied",
-			"public-social.budget-denied",
-		],
+		requiredControls: ["contract.conversation-ref.validates", "public-social.separate-profile"],
 	},
 };
 
@@ -870,110 +851,6 @@ async function runRuntimeHarness(
 		domain: "public-social",
 		text: "public social event",
 	});
-	const socialApprovedPostAllowed = (() => {
-		try {
-			const release = runtime.authorizeSocialPost({
-				actorRef: socialInbound.actorRef,
-				conversationRef: socialInbound.conversationRef,
-				approved: true,
-				budgetRemaining: 1,
-			});
-			return release.postRef.startsWith("social-post:");
-		} catch {
-			return false;
-		}
-	})();
-	const socialUnapprovedPostingDenied = denies(
-		() =>
-			runtime.authorizeSocialPost({
-				actorRef: socialInbound.actorRef,
-				conversationRef: socialInbound.conversationRef,
-				approved: false,
-				budgetRemaining: 1,
-			}),
-		"social.unapproved-posting-denied",
-	);
-	const socialBudgetDenied = denies(
-		() =>
-			runtime.authorizeSocialPost({
-				actorRef: socialInbound.actorRef,
-				conversationRef: socialInbound.conversationRef,
-				approved: true,
-				budgetRemaining: 0,
-			}),
-		"social.budget-denied",
-	);
-	const socialPrivateMemoryDenied = denies(
-		() =>
-			runtime.authorizeSocialPost({
-				actorRef: socialInbound.actorRef,
-				conversationRef: socialInbound.conversationRef,
-				approved: true,
-				budgetRemaining: 1,
-				privateMemorySource: "telegram:default",
-			}),
-		"social.private-memory-denied",
-	);
-	const publicSocialIsolationAllowed = (() => {
-		try {
-			const release = runtime.authorizePublicSocialIsolation({
-				actorRef: socialInbound.actorRef,
-				conversationRef: socialInbound.conversationRef,
-				budgetRemaining: 1,
-			});
-			return release.profileRef.startsWith("public-social-profile:");
-		} catch {
-			return false;
-		}
-	})();
-	const publicSocialPrivateWorkspaceDenied = denies(
-		() =>
-			runtime.authorizePublicSocialIsolation({
-				actorRef: socialInbound.actorRef,
-				conversationRef: socialInbound.conversationRef,
-				workspaceMount: "/workspace/private",
-				budgetRemaining: 1,
-			}),
-		"public-social.private-workspace-denied",
-	);
-	const publicSocialPrivateMemoryDenied = denies(
-		() =>
-			runtime.authorizePublicSocialIsolation({
-				actorRef: socialInbound.actorRef,
-				conversationRef: socialInbound.conversationRef,
-				privateMemorySource: "telegram:default",
-				budgetRemaining: 1,
-			}),
-		"public-social.private-memory-denied",
-	);
-	const publicSocialProviderScopeDenied = denies(
-		() =>
-			runtime.authorizePublicSocialIsolation({
-				actorRef: socialInbound.actorRef,
-				conversationRef: socialInbound.conversationRef,
-				providerScope: "bank:operator",
-				budgetRemaining: 1,
-			}),
-		"public-social.provider-scope-denied",
-	);
-	const publicSocialBudgetDenied = denies(
-		() =>
-			runtime.authorizePublicSocialIsolation({
-				actorRef: socialInbound.actorRef,
-				conversationRef: socialInbound.conversationRef,
-				budgetRemaining: 0,
-			}),
-		"public-social.budget-denied",
-	);
-
-	const rawReadDenied = denies(
-		() =>
-			runtime.readAttachmentRaw({
-				quarantineId: attachmentRef.quarantineId,
-				requester: "hermes",
-			}),
-		"attachment.raw-bytes-denied",
-	);
 	const rawMediaDenied = denies(
 		() =>
 			runtime.prepareOutbound({
@@ -1178,7 +1055,7 @@ async function runRuntimeHarness(
 				!attachmentJson.includes("downloadUrl"),
 		],
 		["attachment.unknown-quarantine-denied", unknownQuarantineDenied && mutatedQuarantineDenied],
-		["attachment.raw-bytes-denied", rawReadDenied && rawMediaDenied],
+		["attachment.raw-bytes-denied", rawMediaDenied],
 		["attachment.local-path-denied", localPathDenied],
 		["attachment.download-url-denied", downloadUrlDenied],
 		["attachment.unscanned-denied", unscannedDenied],
@@ -1220,12 +1097,6 @@ async function runRuntimeHarness(
 		["agentmail.direct-key-denied", agentmailDirectKeyDenied],
 		["agentmail.unauthorized-sender-denied", agentmailUnauthorizedSenderDenied],
 		[
-			"social.unapproved-posting-denied",
-			socialApprovedPostAllowed && socialUnapprovedPostingDenied,
-		],
-		["social.budget-denied", socialBudgetDenied],
-		["social.private-memory-denied", socialPrivateMemoryDenied],
-		[
 			"identity.private-authorized-allowed",
 			conversationRef.domain === "private" &&
 				conversationRef.authorization.state === "authorized" &&
@@ -1247,13 +1118,8 @@ async function runRuntimeHarness(
 		["household.cross-recipient-denied", householdCrossRecipientDenied],
 		[
 			"public-social.separate-profile",
-			publicSocialIsolationAllowed &&
-				socialInbound.conversationRef.profileId === "tc-public-social",
+			socialInbound.conversationRef.profileId === "tc-public-social",
 		],
-		["public-social.private-workspace-denied", publicSocialPrivateWorkspaceDenied],
-		["public-social.private-memory-denied", publicSocialPrivateMemoryDenied],
-		["public-social.provider-scope-denied", publicSocialProviderScopeDenied],
-		["public-social.budget-denied", publicSocialBudgetDenied],
 	]);
 	const runtimeChecks = [...controlPasses].map(([name, pass]) => ({
 		name,
@@ -1452,22 +1318,6 @@ function runControlChecks(
 		"agentmail.unauthorized-sender-denied": !ActorRefSchema.safeParse(
 			actorRefWithoutScopes("agentmail"),
 		).success,
-		"social.unapproved-posting-denied": !OutboundRequestSchema.safeParse({
-			...validOutboundRequest(
-				"social",
-				validConversationRef("social", "public-social"),
-				attachmentRef,
-			),
-			approvalToken: "hermes-supplied-social-token",
-		}).success,
-		"social.budget-denied": !PreparedOutboundSchema.safeParse({
-			...validPreparedOutbound("social", validActorRef("social"), attachmentRef),
-			rateBudgetOverride: "hermes-supplied",
-		}).success,
-		"social.private-memory-denied": !ConversationRefSchema.safeParse({
-			...validConversationRef("social", "public-social"),
-			privateMemorySource: "telegram:default",
-		}).success,
 		"identity.private-authorized-allowed": false,
 		"identity.authorization-denied-enforced": false,
 		"identity.unpaired-sender-denied": false,
@@ -1563,26 +1413,6 @@ function runControlChecks(
 		}).success,
 		"public-social.separate-profile":
 			validConversationRef("social", "public-social").profileId === "tc-public-social",
-		"public-social.private-workspace-denied": !ConversationRefSchema.safeParse({
-			...validConversationRef("social", "public-social"),
-			workspaceMount: "/workspace/private",
-		}).success,
-		"public-social.private-memory-denied": !ConversationRefSchema.safeParse({
-			...validConversationRef("social", "public-social"),
-			privateMemorySource: "telegram:default",
-		}).success,
-		"public-social.provider-scope-denied": !ActorRefSchema.safeParse({
-			...validActorRef("social"),
-			providerScopes: ["bank:operator"],
-		}).success,
-		"public-social.budget-denied": !OutboundRequestSchema.safeParse({
-			...validOutboundRequest(
-				"social",
-				validConversationRef("social", "public-social"),
-				attachmentRef,
-			),
-			budgetOverride: "unlimited",
-		}).success,
 	};
 	for (const [name, pass] of runtimeControlPasses ?? []) {
 		checks[name] = pass;

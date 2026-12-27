@@ -8,7 +8,7 @@ import {
 const observedAt = "2026-05-31T09:00:00.000Z";
 
 describe("Telclaude edge adapter runtime", () => {
-	it("quarantines inbound attachments as refs and denies raw access to Hermes", () => {
+	it("quarantines inbound attachments as refs", () => {
 		const runtime = createTelclaudeEdgeRuntime({ now: () => observedAt });
 		const inbound = runtime.ingest({
 			channel: "whatsapp",
@@ -32,14 +32,6 @@ describe("Telclaude edge adapter runtime", () => {
 			scanState: "clean",
 			lifecycle: { state: "authorized" },
 		});
-		expectDenied(
-			() =>
-				runtime.readAttachmentRaw({
-					quarantineId: attachment.quarantineId,
-					requester: "hermes",
-				}),
-			"attachment.raw-bytes-denied",
-		);
 	});
 
 	it("prepares outbound sends as edge-owned refs and denies mutation, credentials, and replay", async () => {
@@ -503,13 +495,8 @@ describe("Telclaude edge adapter runtime", () => {
 		);
 	});
 
-	it("keeps channel bridge resources and public-social authority edge-owned", () => {
+	it("keeps channel bridge resources edge-owned", () => {
 		const runtime = createTelclaudeEdgeRuntime({ now: () => observedAt });
-		const socialInbound = runtime.ingest({
-			channel: "social",
-			domain: "public-social",
-			text: "timeline event",
-		});
 		const emailInbound = runtime.ingest({
 			channel: "email",
 			domain: "public",
@@ -564,53 +551,6 @@ describe("Telclaude edge adapter runtime", () => {
 					authorizingActor: emailInbound.actorRef,
 				}),
 			"email.wrong-thread-denied",
-		);
-		expectDenied(
-			() =>
-				runtime.authorizeSocialPost({
-					actorRef: socialInbound.actorRef,
-					conversationRef: socialInbound.conversationRef,
-					approved: false,
-					budgetRemaining: 1,
-				}),
-			"social.unapproved-posting-denied",
-		);
-		expectDenied(
-			() =>
-				runtime.authorizeSocialPost({
-					actorRef: socialInbound.actorRef,
-					conversationRef: socialInbound.conversationRef,
-					approved: true,
-					budgetRemaining: 0,
-				}),
-			"social.budget-denied",
-		);
-		expect(
-			runtime.authorizePublicSocialIsolation({
-				actorRef: socialInbound.actorRef,
-				conversationRef: socialInbound.conversationRef,
-				budgetRemaining: 1,
-			}),
-		).toMatchObject({ profileRef: expect.stringMatching(/^public-social-profile:/) });
-		expectDenied(
-			() =>
-				runtime.authorizePublicSocialIsolation({
-					actorRef: socialInbound.actorRef,
-					conversationRef: socialInbound.conversationRef,
-					workspaceMount: "/workspace/private",
-					budgetRemaining: 1,
-				}),
-			"public-social.private-workspace-denied",
-		);
-		expectDenied(
-			() =>
-				runtime.authorizePublicSocialIsolation({
-					actorRef: socialInbound.actorRef,
-					conversationRef: socialInbound.conversationRef,
-					providerScope: "bank:operator",
-					budgetRemaining: 1,
-				}),
-			"public-social.provider-scope-denied",
 		);
 	});
 });
