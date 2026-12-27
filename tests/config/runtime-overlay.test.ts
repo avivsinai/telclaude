@@ -28,12 +28,10 @@ import { addConfiguredProvider } from "../../src/commands/providers.js";
 import { registerRelayCommand } from "../../src/commands/relay.js";
 import { loadConfig, resetConfigCache } from "../../src/config/config.js";
 import { resetConfigPath, setConfigPath } from "../../src/config/path.js";
-import { stripRuntimeOverlay } from "../../src/config/runtime-overlay.js";
 import { closeLogger } from "../../src/logging.js";
 
 const policyPath = path.join(dataDir, "telclaude.json");
 const overlayPath = path.join(dataDir, "telclaude.runtime.json");
-const copyPath = `${overlayPath}.before-cleanup`;
 const logPath = path.join(dataDir, "logs", "telclaude.log");
 
 const policy = {
@@ -80,7 +78,6 @@ describe("runtime overlay", () => {
 		vi.spyOn(console, "log").mockImplementation(() => {});
 		vi.spyOn(console, "error").mockImplementation(() => {});
 		fs.rmSync(overlayPath, { force: true });
-		fs.rmSync(copyPath, { force: true });
 		setConfigPath(policyPath);
 		writeJson(policyPath, policy);
 	});
@@ -126,7 +123,7 @@ describe("runtime overlay", () => {
 		expect(labels).toEqual(["provider-added"]);
 	});
 
-	it("strips policy copies from an existing overlay at relay start and logs only key names", async () => {
+	it("ignores policy copies in an existing overlay, keeps the file and logs only key names", async () => {
 		const state = {
 			providers: [
 				...policy.providers,
@@ -134,12 +131,16 @@ describe("runtime overlay", () => {
 			],
 			security: { network: { privateEndpoints: [{ label: "provider-added", host: "127.0.0.1" }] } },
 		};
-		writeJson(overlayPath, {
-			...policy,
-			...state,
-			security: { ...policy.security, ...state.security },
-		});
+		const old = { ...policy, ...state, security: { ...policy.security, ...state.security } };
+		writeJson(overlayPath, old);
 		writeJson(policyPath, editedPolicy);
+		const cfg = loadConfig();
+		expect([cfg.security.profile, cfg.cron.enabled, cfg.telegram.allowedChats]).toEqual([
+			"strict",
+			false,
+			[222],
+		]);
+		expect(cfg.providers.map((provider) => provider.id)).toEqual(["svc", "added"]);
 		vi.stubEnv("TELCLAUDE_VAULT_SOCKET", path.join(dataDir, "no-vault.sock"));
 		// Without live MCP, --probe-no-telegram stops the relay right after it loads its config.
 		vi.spyOn(process, "exit").mockImplementation(() => {
@@ -151,7 +152,7 @@ describe("runtime overlay", () => {
 			program.parseAsync(["relay", "--probe-no-telegram"], { from: "user" }),
 		).rejects.toThrow("exit");
 
-		expect(readJson(overlayPath)).toEqual(state);
+		expect(readJson(overlayPath)).toEqual(old);
 		const entry = fs
 			.readFileSync(logPath, "utf8")
 			.trim()
@@ -167,30 +168,5 @@ describe("runtime overlay", () => {
 			"security.permissions.users",
 		]);
 		expect(JSON.stringify(entry)).not.toContain("770011122");
-	});
-
-	it("removes keys from the overlay only when it can keep a copy of the old file", async () => {
-		const old = { ...policy, providers: [], cron: { enabled: false } };
-		writeJson(overlayPath, old);
-		const oldText = fs.readFileSync(overlayPath, "utf8");
-
-		fs.writeFileSync(copyPath, "earlier copy");
-		stripRuntimeOverlay();
-		expect(fs.readFileSync(copyPath, "utf8")).toBe("earlier copy");
-		expect(fs.readFileSync(overlayPath, "utf8")).toBe(oldText);
-		await network("remove", "nas");
-		expect(readJson(overlayPath).cron, "key without a copy after a CLI write").toEqual(old.cron);
-
-		writeJson(overlayPath, old);
-		fs.rmSync(copyPath);
-		stripRuntimeOverlay();
-		expect(fs.readFileSync(copyPath, "utf8")).toBe(oldText);
-		expect(fs.statSync(copyPath).mode & 0o777).toBe(0o600);
-		expect(Object.keys(readJson(overlayPath))).toEqual(["providers", "security"]);
-		const entries = fs.readFileSync(logPath, "utf8").trim().split("\n");
-		expect(JSON.parse(entries.at(-1) ?? "{}")).toMatchObject({
-			copyPath,
-			changedKeys: ["cron.enabled"],
-		});
 	});
 });
