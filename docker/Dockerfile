@@ -12,57 +12,38 @@
 # ─────────────────────────────────────────────────────────────────────────────────
 # Stage 1: Builder
 # ─────────────────────────────────────────────────────────────────────────────────
+# Keep the builder through compilation identical across the five Node images.
+# BuildKit can then run this work once even on a cold Compose build.
 FROM node:22-bookworm-slim AS builder
 
-# Install build dependencies for native modules
 RUN apt-get update && apt-get install -y --no-install-recommends \
     python3 \
     make \
     g++ \
     git \
-    # For better-sqlite3
     libsqlite3-dev \
-    # For keytar (libsecret backend) - needed for TOTP
     libsecret-1-dev \
     pkg-config \
     && rm -rf /var/lib/apt/lists/*
 
-# Install pnpm via npm (corepack not available in all Node versions)
 RUN npm install -g pnpm@9.15.0
-
 WORKDIR /build
-
-# Copy package files first (better layer caching)
-# Include .npmrc for pnpm config (disables link-workspace-packages)
 COPY package.json pnpm-lock.yaml .npmrc ./
 
-# Install dependencies
-# --ignore-scripts prevents the "prepare" hook from running (which tries to build
-# before source files are copied)
-RUN pnpm install --frozen-lockfile --ignore-scripts
+# Reuse packages across lockfile changes. Delay prepare until the source is present.
+RUN --mount=type=cache,id=telclaude-pnpm-v9,target=/root/.local/share/pnpm/store,sharing=locked \
+    pnpm install --frozen-lockfile --ignore-scripts
 
-# Copy source code
 COPY . .
-
-# Stamp revision from build arg (git metadata excluded from Docker context by .dockerignore)
-ARG GIT_COMMIT=unknown
-RUN if [ ! -s .revision ] || grep -q unknown .revision; then echo "$GIT_COMMIT" > .revision; fi
-
-# Build the project (prebuild script preserves .revision when git is unavailable)
-# tsc needs more than Node's memory-derived default heap (~2 GB on an 8 GB VM),
-# and `pnpm rebuild` below re-runs it via the "prepare" hook. Pin the heap for the
-# builder stage only so the build does not depend on host RAM; the runtime stage
-# is a separate FROM and does not inherit this.
 ENV NODE_OPTIONS=--max-old-space-size=4096
-RUN pnpm run build
-
-# Rebuild native modules (they weren't compiled during install due to --ignore-scripts)
-# This compiles better-sqlite3, sharp, keytar, etc.
-RUN pnpm rebuild
+# pnpm rebuild runs the native install scripts and our prepare hook (tsc).
+# Fail here if the hook stops producing the compiled entry point.
+RUN pnpm rebuild && test -s dist/index.js
 
 # Prune dev dependencies for production
 # --ignore-scripts prevents the "prepare" hook from running (typescript already removed)
-RUN pnpm prune --prod --ignore-scripts \
+RUN --mount=type=cache,id=telclaude-pnpm-v9,target=/root/.local/share/pnpm/store,sharing=locked \
+    pnpm prune --prod --ignore-scripts \
     # Remove packages not needed in Docker
     && rm -rf node_modules/keytar node_modules/.pnpm/keytar* \
     # Remove TypeScript type definitions (pulled as transitive deps but not needed at runtime)
@@ -75,6 +56,10 @@ RUN pnpm prune --prod --ignore-scripts \
 # runtime SQLite binding after pruning and fail the image build if it is absent.
 RUN pnpm rebuild better-sqlite3 \
     && node -e "require('better-sqlite3'); console.log('better-sqlite3 OK')"
+
+# The revision is read at runtime. Vary it after shared compilation and native builds.
+ARG GIT_COMMIT=unknown
+RUN if [ ! -s .revision ] || grep -q unknown .revision; then echo "$GIT_COMMIT" > .revision; fi
 
 # ─────────────────────────────────────────────────────────────────────────────────
 # Stage 2: Claude CLI
