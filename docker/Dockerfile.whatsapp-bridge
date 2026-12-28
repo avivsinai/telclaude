@@ -10,6 +10,8 @@
 # wrapping. This container owns only WhatsApp Web session state and transport.
 # ═══════════════════════════════════════════════════════════════════════════════
 
+# Keep the builder through compilation identical across the five Node images.
+# BuildKit can then run this work once even on a cold Compose build.
 FROM node:22-bookworm-slim AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -17,17 +19,24 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     make \
     g++ \
     git \
+    libsqlite3-dev \
+    libsecret-1-dev \
+    pkg-config \
     && rm -rf /var/lib/apt/lists/*
 
 RUN npm install -g pnpm@9.15.0
-
 WORKDIR /build
-
 COPY package.json pnpm-lock.yaml .npmrc ./
-RUN pnpm install --ignore-scripts
+
+# Reuse packages across lockfile changes. Delay prepare until the source is present.
+RUN --mount=type=cache,id=telclaude-pnpm-v9,target=/root/.local/share/pnpm/store,sharing=locked \
+    pnpm install --frozen-lockfile --ignore-scripts
 
 COPY . .
-RUN pnpm run build
+ENV NODE_OPTIONS=--max-old-space-size=4096
+# pnpm rebuild runs the native install scripts and our prepare hook (tsc).
+# Fail here if the hook stops producing the compiled entry point.
+RUN pnpm rebuild && test -s dist/index.js
 RUN mkdir -p /bridge-dist/crypto /bridge-dist/whatsapp-bridge /bridge-dist/infra \
     && cp dist/crypto/canonical-hash.js /bridge-dist/crypto/ \
     && cp dist/whatsapp-bridge/*.js /bridge-dist/whatsapp-bridge/ \
@@ -35,7 +44,8 @@ RUN mkdir -p /bridge-dist/crypto /bridge-dist/whatsapp-bridge /bridge-dist/infra
 
 RUN node -e "const fs=require('node:fs'); const root=JSON.parse(fs.readFileSync('package.json','utf8')); const wanted=['@whiskeysockets/baileys','better-sqlite3','pino','qrcode-terminal']; const dependencies=Object.fromEntries(wanted.map((name)=>[name,root.dependencies[name]])); console.log(JSON.stringify({type:root.type,packageManager:root.packageManager,dependencies},null,2));" > /tmp/whatsapp-bridge-package.json
 
-RUN mkdir -p /bridge-runtime \
+RUN --mount=type=cache,id=telclaude-pnpm-v9,target=/root/.local/share/pnpm/store,sharing=locked \
+    mkdir -p /bridge-runtime \
     && cp pnpm-lock.yaml .npmrc /tmp/whatsapp-bridge-package.json /bridge-runtime/ \
     && mv /bridge-runtime/whatsapp-bridge-package.json /bridge-runtime/package.json \
     && cd /bridge-runtime \
