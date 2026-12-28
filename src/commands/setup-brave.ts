@@ -113,9 +113,11 @@ export function registerSetupBraveCommand(program: Command): void {
 				console.log("you do not need to set TELCLAUDE_BRAVE_SEARCH_API_KEY.");
 
 				logger.info({ provider: providerName }, "Brave Search API key stored");
-			} catch (err) {
-				logger.error({ error: String(err) }, "setup-brave command failed");
-				console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
+			} catch {
+				logger.error("setup-brave command failed");
+				console.error(
+					"Error: Brave Search key setup failed. Check access to the vault or OS keychain.",
+				);
 				process.exit(1);
 			}
 		});

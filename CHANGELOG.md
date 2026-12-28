@@ -7,6 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- OpenAI and Brave Search setup failures no longer print provider error details. Keychain logs omit secret identifiers and provider errors.
 - Telegram: when a plan preview is blocked by the secret filter or cannot be sent, its approval is withdrawn. Before, the reminder asked the user to approve a plan that they never saw, and the audit log said `success`.
 - Security: do not quote malformed vault JSON in client errors, request logs or decrypted-entry errors.
 - Daily usage caps hold for the whole UTC day: the 60-second cleanup no longer deletes the day counters.

@@ -130,9 +130,9 @@ export function registerSetupOpenAICommand(program: Command): void {
 				console.log("The key is loaded automatically - no need to set OPENAI_API_KEY.");
 
 				logger.info({ provider: providerName }, "OpenAI API key stored");
-			} catch (err) {
-				logger.error({ error: String(err) }, "setup-openai command failed");
-				console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
+			} catch {
+				logger.error("setup-openai command failed");
+				console.error("Error: OpenAI key setup failed. Check access to the vault or OS keychain.");
 				process.exit(1);
 			}
 		});

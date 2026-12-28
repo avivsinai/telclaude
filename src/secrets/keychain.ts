@@ -48,7 +48,7 @@ class KeytarProvider implements SecretsStorageProvider {
 
 	async store(key: string, value: string): Promise<void> {
 		await this.keytarStore.store(key, value);
-		logger.debug({ key, provider: this.name }, "stored secret");
+		logger.debug({ provider: this.name }, "stored secret");
 	}
 
 	async get(key: string): Promise<string | null> {
@@ -58,7 +58,7 @@ class KeytarProvider implements SecretsStorageProvider {
 	async delete(key: string): Promise<boolean> {
 		const deleted = await this.keytarStore.delete(key);
 		if (deleted) {
-			logger.info({ key, provider: this.name }, "deleted secret");
+			logger.info({ provider: this.name }, "deleted secret");
 		}
 		return deleted;
 	}
@@ -128,10 +128,10 @@ class VaultProvider implements SecretsStorageProvider {
 				credential: { type: "opaque", value },
 				label: key,
 			});
-			logger.debug({ key, provider: this.name }, "stored secret in vault");
+			logger.debug({ provider: this.name }, "stored secret in vault");
 			return;
-		} catch (err) {
-			logger.warn({ key, error: String(err) }, "vault store failed, using fallback");
+		} catch {
+			logger.warn({ fallback: this.fallback.name }, "vault store failed, using fallback");
 		}
 		await this.fallback.store(key, value);
 	}
@@ -143,8 +143,8 @@ class VaultProvider implements SecretsStorageProvider {
 			if (response.ok && response.type === "get-secret") {
 				return response.value;
 			}
-		} catch (err) {
-			logger.debug({ key, error: String(err) }, "vault get failed, trying fallback");
+		} catch {
+			logger.debug({ fallback: this.fallback.name }, "vault get failed, trying fallback");
 		}
 		return this.fallback.get(key);
 	}
@@ -210,7 +210,7 @@ async function getStorageProvider(): Promise<SecretsStorageProvider> {
 		baseProvider = provider;
 	} catch (err) {
 		baseProviderError = err;
-		logger.debug({ error: String(err) }, "keytar not available; relying on vault");
+		logger.debug("keytar not available; relying on vault");
 	}
 
 	// Wrap with the vault provider when the vault is reachable. If keytar is
