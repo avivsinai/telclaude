@@ -73,6 +73,7 @@ services:
       - TELCLAUDE_CODEX_UPSTREAM_ORIGIN=${TELCLAUDE_CODEX_UPSTREAM_ORIGIN:-}
       - TELCLAUDE_CODEX_UPSTREAM_BASE_PATH=${TELCLAUDE_CODEX_UPSTREAM_BASE_PATH:-}
       - TELCLAUDE_FLEET_LLM_VAULT_TARGET=${TELCLAUDE_FLEET_LLM_VAULT_TARGET:-}
+      - TELCLAUDE_FLEET_LLM_FIRST_TOKEN_MS=${TELCLAUDE_FLEET_LLM_FIRST_TOKEN_MS:-}
       # Gateway-only Unix socket transport for the relay proxy. The relay
       # sandbox firewall blocks CGNAT/RFC1918 egress by design, so the
       # tailnet-served gateway is unreachable from this container; the gateway

@@ -184,6 +184,7 @@ function gatewaySocketDispatcher(socketPath: string): Agent {
 const PROXY_TOKEN_ENV = "TELCLAUDE_OPENAI_CODEX_PROXY_TOKEN";
 const HERMES_MCP_RELAY_TOKEN_ENV = "TELCLAUDE_HERMES_MCP_RELAY_TOKEN";
 const HERMES_ALLOWED_PEERS_ENV = "TELCLAUDE_HERMES_LIVE_MCP_ALLOWED_PEERS";
+const FIRST_TOKEN_HEADER = "x-fleet-first-token-ms";
 const RATE_LIMIT_PER_MINUTE = Number(process.env.TELCLAUDE_OPENAI_CODEX_PROXY_RPM ?? 120);
 const UPSTREAM_HEADERS_TIMEOUT_MS = Number(
 	process.env.TELCLAUDE_OPENAI_CODEX_PROXY_HEADERS_TIMEOUT_MS ?? 60_000,
@@ -248,6 +249,7 @@ export async function handleOpenAiCodexProxyRequest(
 	req: http.IncomingMessage,
 	res: http.ServerResponse,
 ): Promise<void> {
+	const startedAt = performance.now();
 	rateLimiter.startCleanup();
 
 	const remoteAddress = normalizeRemoteAddress(req.socket.remoteAddress ?? null);
@@ -396,6 +398,21 @@ export async function handleOpenAiCodexProxyRequest(
 	};
 	res.once("close", onClientClose);
 
+	const isGeneration =
+		method === "POST" &&
+		new URL(normalizedPath, CODEX_ORIGIN).pathname === `${CODEX_BASE_PATH}/responses`;
+	const budget =
+		isGeneration && tokenVerification.lane === "hermes" && upstreamConfig.mode === "gateway"
+			? firstTokenBudgetMs()
+			: undefined;
+	const metadata = budget && requestBody ? codexRequestMetadata(requestBody) : undefined;
+	if (budget && metadata?.localStream) {
+		// Include time spent authenticating and buffering. An elapsed target asks
+		// for the earliest placement, without cancelling an accepted generation.
+		const remaining = Math.floor(budget - (performance.now() - startedAt));
+		headers[FIRST_TOKEN_HEADER] = String(Math.max(1, remaining));
+	}
+
 	let upstream: Response;
 	try {
 		// The socket transport pairs undici's Agent with undici's own fetch:
@@ -436,12 +453,7 @@ export async function handleOpenAiCodexProxyRequest(
 	}
 
 	res.statusCode = upstream.status;
-	if (
-		method === "POST" &&
-		new URL(normalizedPath, CODEX_ORIGIN).pathname === `${CODEX_BASE_PATH}/responses` &&
-		observedPeerAddress &&
-		requestBody
-	) {
+	if (isGeneration && observedPeerAddress && requestBody) {
 		try {
 			latestResponseProofByPeer.set(
 				observedPeerAddress,
@@ -449,6 +461,7 @@ export async function handleOpenAiCodexProxyRequest(
 					observedPeerAddress,
 					upstreamStatus: upstream.status,
 					requestBody,
+					model: (metadata ?? codexRequestMetadata(requestBody)).model,
 				}),
 			);
 		} catch (error) {
@@ -682,6 +695,7 @@ function buildCodexRelayProof(input: {
 	observedPeerAddress: string;
 	upstreamStatus: number;
 	requestBody: Buffer;
+	model: string;
 }): CodexRelayProof {
 	const proofToken = extractOpenAiCodexRelayProofToken(input.requestBody.toString("utf8"));
 	return signOpenAiCodexRelayProof({
@@ -692,7 +706,7 @@ function buildCodexRelayProof(input: {
 		path: OPENAI_CODEX_RESPONSES_PATH,
 		observedPeerAddress: input.observedPeerAddress,
 		upstreamStatus: input.upstreamStatus,
-		model: extractCodexRequestModel(input.requestBody),
+		model: input.model,
 		requestBodySha256: `sha256:${crypto
 			.createHash("sha256")
 			.update(input.requestBody)
@@ -702,17 +716,29 @@ function buildCodexRelayProof(input: {
 	});
 }
 
-function extractCodexRequestModel(body: Buffer): string {
+function firstTokenBudgetMs(): number | undefined {
+	const raw = process.env.TELCLAUDE_FLEET_LLM_FIRST_TOKEN_MS?.trim();
+	if (!raw || !/^[1-9]\d{0,9}$/.test(raw)) return undefined;
+	const ms = Number(raw);
+	return ms <= 0xffff_ffff ? ms : undefined;
+}
+
+function codexRequestMetadata(body: Buffer): { model: string; localStream: boolean } {
 	try {
 		const parsed = JSON.parse(body.toString("utf8")) as Record<string, unknown>;
 		for (const key of ["model", "model_slug", "modelSlug"]) {
 			const value = parsed[key];
-			if (typeof value === "string" && value.trim()) return value.trim();
+			if (typeof value === "string" && value.trim()) {
+				return {
+					model: value.trim(),
+					localStream: parsed.model === "local-qwen4" && parsed.stream === true,
+				};
+			}
 		}
 	} catch {
 		// Keep the proof non-secret and explicit if the body cannot be parsed.
 	}
-	return "unknown";
+	return { model: "unknown", localStream: false };
 }
 
 async function readRequestBodyLimited(
@@ -884,6 +910,7 @@ function isAllowedCodexProxyRequest(method: string, normalizedPath: string): boo
 }
 
 const CODEX_EXTRA_BLOCKED_HEADERS = new Set([
+	FIRST_TOKEN_HEADER,
 	"chatgpt-account-id",
 	"openai-organization",
 	"openai-project",
