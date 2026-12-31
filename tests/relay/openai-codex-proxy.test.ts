@@ -57,6 +57,7 @@ const ORIGINAL_ENV = {
 	TELCLAUDE_FLEET_LLM_VAULT_TARGET: process.env.TELCLAUDE_FLEET_LLM_VAULT_TARGET,
 	TELCLAUDE_FLEET_LLM_API_KEY: process.env.TELCLAUDE_FLEET_LLM_API_KEY,
 	TELCLAUDE_FLEET_LLM_GATEWAY_SOCKET: process.env.TELCLAUDE_FLEET_LLM_GATEWAY_SOCKET,
+	TELCLAUDE_FLEET_LLM_FIRST_TOKEN_MS: process.env.TELCLAUDE_FLEET_LLM_FIRST_TOKEN_MS,
 };
 const DEFAULT_CODEX_ACCESS_TOKEN = fakeCodexJwt("acct_123");
 
@@ -74,6 +75,7 @@ describe("OpenAI Codex relay proxy", () => {
 		process.env.TELCLAUDE_CODEX_UPSTREAM = "chatgpt";
 		delete process.env.TELCLAUDE_FLEET_LLM_API_KEY;
 		delete process.env.TELCLAUDE_FLEET_LLM_GATEWAY_SOCKET;
+		delete process.env.TELCLAUDE_FLEET_LLM_FIRST_TOKEN_MS;
 		isVaultAvailableMock.mockReset().mockResolvedValue(true);
 		vaultClientMock.getToken.mockReset();
 		vaultClientMock.getToken.mockResolvedValue({
@@ -110,6 +112,7 @@ describe("OpenAI Codex relay proxy", () => {
 		restoreEnv("TELCLAUDE_FLEET_LLM_VAULT_TARGET");
 		restoreEnv("TELCLAUDE_FLEET_LLM_API_KEY");
 		restoreEnv("TELCLAUDE_FLEET_LLM_GATEWAY_SOCKET");
+		restoreEnv("TELCLAUDE_FLEET_LLM_FIRST_TOKEN_MS");
 		resetOpenAiCodexProxyState();
 		vi.unstubAllGlobals();
 	});
@@ -831,6 +834,68 @@ describe("OpenAI Codex relay proxy", () => {
 			expect(vaultClientMock.getToken).not.toHaveBeenCalled();
 		});
 
+		it("sends only the remaining relay budget and preserves the original bytes", async () => {
+			process.env.TELCLAUDE_FLEET_LLM_FIRST_TOKEN_MS = "10000";
+			const body = '{ "stream":true, "model":"local-qwen4", "input":"hello" }';
+			let now = 5;
+			const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
+			vaultClientMock.getSecret.mockImplementationOnce(async () => {
+				now += 101.25;
+				return { type: "get-secret", ok: true, value: "gateway-client-key" };
+			});
+			const fetchSpy = vi.fn(
+				async (_url: RequestInfo | URL, _init?: RequestInit) => new Response("{}"),
+			);
+			vi.stubGlobal("fetch", fetchSpy);
+			try {
+				const result = await makeRequest(
+					baseUrl,
+					"/v1/openai-codex-proxy/responses?trace=1",
+					body,
+					"POST",
+					relayAuthHeaders({ "X-Fleet-First-Token-Ms": ["1", "2"] }, "hermes"),
+				);
+				expect(result.status).toBe(200);
+				const init = fetchSpy.mock.calls[0]?.[1];
+				expect(new Headers(init?.headers).get("x-fleet-first-token-ms")).toBe("9898");
+				expect(init?.body).toEqual(Buffer.from(body));
+			} finally {
+				clock.mockRestore();
+			}
+		});
+
+		it.each([
+			["", "hermes", "gateway", "local-qwen4", true],
+			["0", "hermes", "gateway", "local-qwen4", true],
+			["1e4", "hermes", "gateway", "local-qwen4", true],
+			["4294967296", "hermes", "gateway", "local-qwen4", true],
+			["10000", "hermes", "gateway", "local-qwen4", false],
+			["10000", "hermes", "gateway", "other", true],
+			["10000", "cli", "gateway", "local-qwen4", true],
+			["10000", "hermes", "chatgpt", "local-qwen4", true],
+		] as const)(
+			"drops untrusted hints for %s, %s, %s, %s, stream=%s",
+			async (budget, lane, mode, model, stream) => {
+				process.env.TELCLAUDE_FLEET_LLM_FIRST_TOKEN_MS = budget;
+				process.env.TELCLAUDE_CODEX_UPSTREAM = mode;
+				const fetchSpy = vi.fn(
+					async (_url: RequestInfo | URL, _init?: RequestInit) => new Response("{}"),
+				);
+				vi.stubGlobal("fetch", fetchSpy);
+				const result = await makeRequest(
+					baseUrl,
+					"/v1/openai-codex-proxy/responses",
+					JSON.stringify({ model, stream }),
+					"POST",
+					relayAuthHeaders({ "X-Fleet-First-Token-Ms": "9" }, lane),
+				);
+				expect(result.status).toBe(200);
+				expect(
+					new Headers(fetchSpy.mock.calls[0]?.[1]?.headers).has("x-fleet-first-token-ms"),
+				).toBe(false);
+			},
+		);
+
 		it("maps /responses onto the gateway endpoint and keeps the logical relay proof path", async () => {
 			const requestBody = JSON.stringify({ model: "local-qwen4", input: "reply ok" });
 			const fetchSpy = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -1076,6 +1141,7 @@ describe("OpenAI Codex relay proxy", () => {
 			method: string;
 			path: string;
 			authorization: string | null;
+			firstTokenMs?: string;
 		}> = [];
 
 		function startSocketGateway(): Promise<void> {
@@ -1107,6 +1173,9 @@ describe("OpenAI Codex relay proxy", () => {
 						method: method ?? "",
 						path: requestPath ?? "",
 						authorization,
+						firstTokenMs: headerLines
+							.find((line) => /^x-fleet-first-token-ms:/i.test(line))
+							?.split(": ")[1],
 					});
 					const body = JSON.stringify({ data: [{ id: "local-qwen4" }] });
 					socket.end(
@@ -1167,6 +1236,21 @@ describe("OpenAI Codex relay proxy", () => {
 			});
 			expect(vaultClientMock.getSecret).toHaveBeenCalledWith("fleet-llm-router");
 			expect(vaultClientMock.getToken).not.toHaveBeenCalled();
+		});
+
+		it("sends the operator hint over the gateway socket only for generation", async () => {
+			process.env.TELCLAUDE_FLEET_LLM_GATEWAY_SOCKET = socketPath;
+			process.env.TELCLAUDE_FLEET_LLM_FIRST_TOKEN_MS = "10000";
+			const headers = relayAuthHeaders({ "X-Fleet-First-Token-Ms": "120000" }, "hermes");
+			const prefix = "/v1/openai-codex-proxy";
+			await makeRequest(baseUrl, `${prefix}/models`, undefined, "GET", headers);
+			const body = JSON.stringify({ model: "local-qwen4", stream: true });
+			await makeRequest(baseUrl, `${prefix}/responses`, body, "POST", headers);
+			expect(upstreamRequests).toHaveLength(2);
+			expect(upstreamRequests[0]?.firstTokenMs).toBeUndefined();
+			const ms = Number(upstreamRequests[1]?.firstTokenMs);
+			expect(ms).toBeGreaterThan(0);
+			expect(ms).toBeLessThanOrEqual(10000);
 		});
 
 		it("fails closed when the configured socket is missing, without any upstream call", async () => {
